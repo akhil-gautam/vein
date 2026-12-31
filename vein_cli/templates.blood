@@ -1,0 +1,251 @@
+/// The files Vein writes. `{{name}}` marks what `fill` replaces.
+namespace vein_cli
+
+/// `template` with every `{{key}}` replaced by its value.
+pub fn fill(template: str, values: [(str, str)]) -> str {
+    let out: str = template.clone()
+    for pair in values { out = out.replace("{{${pair.0}}}", pair.1) }
+    out
+}
+
+pub const GITIGNORE: str = ".blood/\n/bin/\n*.db\n*.db-wal\n*.db-shm\n"
+
+pub const PACKAGE: str = r##"/// {{app}}: a REST API built with Vein.
+Package {
+    name: "{{app}}"
+    entry: "{{app}}.main"
+    toolchain: "{{toolchain}}"
+    deps: [
+        Dep { name: "vein", source: .Git { url: "{{url}}", tag: "v{{version}}", path: "vein" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
+"##
+
+/// Tells a coding agent working in a generated project what it can't guess about Vein.
+pub const AGENTS: str = r##"# {{app}}
+
+A JSON REST API in Blood, built with [Vein](https://github.com/akhil-gautam/vein) {{version}}, a Rails-like framework. Blood and Vein are both new, so don't guess an API from another language: read the reference first.
+
+- Vein's whole API, for agents: https://raw.githubusercontent.com/akhil-gautam/vein/v{{version}}/docs/agents.md
+- Blood itself: `blood guide`, `blood guide list`, and `blood show SYMBOL` for any signature (`blood show vein.Ctx.render`)
+
+## Commands
+
+```sh
+blood check                            # type-check
+blood test                             # run every test, on in-memory SQLite
+blood lint
+vein g scaffold post title:str 'subtitle:str?' author:references
+vein g model|controller|migration ...  # see: vein help
+blood run {{app}}.main -- routes       # print the route table
+blood run {{app}}.main -- db:migrate   # run pending migrations
+blood run {{app}}.main                 # serve on port 3000
+```
+
+## Where things go
+
+- `routes.blood`: the route table
+- `controllers/NAME.blood`: `call` picks the action, one function per action
+- `models/NAME.blood`: a struct with derives, plus `impl vein.Model`: `blank`, `assign` (the attributes a request may set) and `validate`
+- `db/migrations.blood`: schema changes, oldest first
+- `main.blood`: sends each controller name to its `call`, and lists the middleware
+- `tests/NAME_tests.blood`: request tests
+
+## Rules
+
+- Generate with `vein g` instead of writing these files by hand: it also updates routes, dispatch and migrations.
+- Keep the `// vein:routes`, `// vein:controllers` and `// vein:migrations` comments. The generators insert above them.
+- Never edit a migration that has run. Add one with `vein g migration NAME "SQL"`, then change the model to match.
+- A new column needs four edits: the migration, the struct field, `blank` and, if requests may set it, `assign`.
+- A server that is already running doesn't pick up new code: restart it.
+- Before finishing, run `blood check`, `blood test` and `blood lint`.
+"##
+
+pub const MAIN: str = r##"/// Wires {{app}} together and runs its commands: server, routes, db:migrate and db:status.
+namespace {{app}}
+
+/// Sends each request to its controller.
+pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
+    fn routes(mut r: vein.Routes) { draw(mut r) }
+
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        match c.controller {
+            // vein:controllers
+            _ => fail c.no_action(),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path = vein.env("DATABASE_PATH", "{{app}}.db")
+        try {
+            provide {
+                std.Log.Null, log.Stderr(format: .Auto),
+                sql.sqlite.Open(path, .{}),
+                App, vein.Rack, vein.RequestLog,
+            } {
+                vein.run(migrations())
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: can't open the database $path: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
+"##
+
+pub const ROUTES: str = r##"/// The route table. `blood run {{app}}.main -- routes` prints it.
+namespace {{app}}
+
+pub fn draw(mut r: vein.Routes) {
+    // vein:routes
+}
+"##
+
+pub const MIGRATIONS: str = r##"/// Schema changes, oldest first. Never edit one that has run: add another.
+namespace {{app}}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        // vein:migrations
+    ]
+}
+"##
+
+pub const MIGRATION: str = r###"        sql.Migration { version: {{version}}, name: "{{name}}", up: r##"
+{{sql}}
+"## },
+"###
+
+pub const MODEL: str = r##"/// A row of `{{many}}`.
+namespace {{app}}
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "{{many}}")
+pub struct {{model}} {
+    pub id: i64,
+{{fields}}    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for {{model}} {
+    fn blank() -> {{model}} {
+        {{model}} {
+            id: 0,
+{{blanks}}            created_at: "",
+            updated_at: "",
+        }
+    }
+
+    /// The attributes a request may set.
+    fn assign(mut {{one}}: {{model}}, mut p: vein.Params) {
+{{permits}}    }
+
+    fn validate({{one}}: {{model}}, mut errors: vein.Errors) {
+{{validations}}    }
+}
+"##
+
+pub const SCAFFOLD_CONTROLLER: str = r##"/// REST actions for `{{many}}`.
+namespace {{app}}.{{many}}
+
+pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => index(c)?,
+        "show" => show(c)?,
+        "create" => create(c)?,
+        "update" => update(c)?,
+        "destroy" => destroy(c)?,
+        _ => fail c.no_action(),
+    }
+}
+
+/// `?page=`, `?per_page=` and `?sort=` work here.
+priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    let order = c.sort(["id", "created_at", "updated_at"], "id")?
+    c.paginate(vein.from<{{app}}.{{model}}>().order(order))?
+}
+
+priv fn show(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    c.render(200, vein.find<{{app}}.{{model}}>(c.id()?)?)
+}
+
+priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let p = c.params("{{one}}")?
+    let {{one}} = vein.create(vein.build<{{app}}.{{model}}>(mut p)?)?
+    c.created({{one}}, {{one}}.id)
+}
+
+priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let {{one}} = vein.find<{{app}}.{{model}}>(c.id()?)?
+    let p = c.params("{{one}}")?
+    vein.assign(mut {{one}}, mut p)?
+    c.render(200, vein.save({{one}})?)
+}
+
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    vein.destroy<{{app}}.{{model}}>(c.id()?)?
+    c.no_content()
+}
+"##
+
+pub const CONTROLLER: str = r##"/// Actions for `{{many}}`.
+namespace {{app}}.{{many}}
+
+pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+{{arms}}        _ => fail c.no_action(),
+    }
+}
+{{actions}}"##
+
+pub const ACTION: str = r##"
+priv fn {{action}}(c: vein.Ctx) -> http.Response {
+    c.render(200, "{{many}}#{{action}}")
+}
+"##
+
+pub const TEST: str = r##"/// The `{{many}}` API, tested on in-memory SQLite with no sockets.
+namespace {{app}}.{{many}}
+
+test "{{many}} can be created, read, updated and destroyed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: {{app}}.migrations()), {{app}}.App, vein.Rack } {
+        let body = r#"{"{{one}}":{{{sample}}}}"#
+        let created = vein.request(.Post, "/{{many}}", body: body.clone())
+        assert created.status == 201
+        assert created.header("Location") == .Some("/{{many}}/1")
+        assert vein.request(.Get, "/{{many}}").header("X-Total-Count") == .Some("1")
+        assert vein.request(.Patch, "/{{many}}/1", body: body).status == 200
+        assert vein.request(.Get, "/{{many}}/1").status == 200
+        assert vein.request(.Delete, "/{{many}}/1").status == 204
+        assert vein.request(.Get, "/{{many}}/1").status == 404
+    }
+}
+"##
+
+/// For a model with `references`: its parents have to exist before a row can, so creating one is
+/// left to you.
+pub const TEST_CHILD: str = r##"/// The `{{many}}` API, tested on in-memory SQLite with no sockets.
+namespace {{app}}.{{many}}
+
+test "{{many}} are listed, and one without its parent is refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: {{app}}.migrations()), {{app}}.App, vein.Rack } {
+        assert vein.request(.Get, "/{{many}}").header("X-Total-Count") == .Some("0")
+        let orphan = vein.request(.Post, "/{{many}}", body: r#"{"{{one}}":{{{sample}}}}"#)
+        assert orphan.status == 409
+    }
+}
+"##

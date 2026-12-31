@@ -1,0 +1,55 @@
+/// Validation helpers with Rails' names and messages, called from `Model.validate`.
+namespace vein
+
+/// Bounds for `Errors.length`.
+@derive(Copy)
+pub struct LengthOptions {
+    pub min: u64 = 0,
+    pub max: u64 = std.u64.MAX,
+}
+
+/// Bounds for `Errors.range`, both inclusive.
+@derive(Copy)
+pub struct RangeOptions {
+    pub min: i64 = std.i64.MIN,
+    pub max: i64 = std.i64.MAX,
+}
+
+/// Requires something other than spaces.
+pub fn Errors.presence(mut e: Errors, field: str, value: str) {
+    if value.trim().is_empty() { e.add(field, "can't be blank") }
+}
+
+/// Requires `min..=max` characters: `errors.length("title", post.title, max: 120)`.
+pub fn Errors.length(mut e: Errors, field: str, value: str, options: LengthOptions) {
+    let n: u64 = 0
+    for _ in value.chars() { n += 1 }
+    if n < options.min { e.add(field, "is too short (minimum is ${options.min} characters)") }
+    if n > options.max { e.add(field, "is too long (maximum is ${options.max} characters)") }
+}
+
+/// Requires a number in `min..=max`: `errors.range("rating", review.rating, min: 1, max: 5)`.
+pub fn Errors.range(mut e: Errors, field: str, value: i64, options: RangeOptions) {
+    if value < options.min { e.add(field, "must be greater than or equal to ${options.min}") }
+    if value > options.max { e.add(field, "must be less than or equal to ${options.max}") }
+}
+
+/// Requires one of `allowed`.
+pub fn Errors.inclusion(mut e: Errors, field: str, value: str, allowed: [str]) {
+    for option in allowed {
+        if option == value { return }
+    }
+    e.add(field, "is not included in the list")
+}
+
+/// Requires something shaped like an email address: one `@` with text around it and no spaces.
+pub fn Errors.email(mut e: Errors, field: str, value: str) {
+    let parts: Vec<str> = value.split("@")
+    let ok = parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && !value.contains(" ")
+    if !ok { e.add(field, "is not an email address") }
+}
+
+/// Requires `ok`, with your own message.
+pub fn Errors.check(mut e: Errors, field: str, ok: bool, message: str) {
+    if !ok { e.add(field, message) }
+}

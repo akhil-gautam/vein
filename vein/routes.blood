@@ -1,0 +1,117 @@
+/// The route table: `resources`, `namespace`, nested resources and single routes.
+namespace vein
+
+/// One line of the route table.
+@derive(Eq, Show)
+pub struct Route {
+    pub method: http.Method,
+    pub pattern: str,
+    pub controller: str,
+    pub action: str,
+}
+
+/// Narrows the five REST actions `Routes.resources` draws. An empty `only` means all of them.
+pub struct ResourceOptions {
+    pub only: Vec<str> = [],
+    pub except: Vec<str> = [],
+}
+
+/// The table an application draws in `Application.routes`:
+///
+///     r.namespace("/api/v1") { mut r =>
+///         r.resources("posts")
+///         r.nested("posts", "post_id") { mut r => r.resources("comments", only: ["index", "create"]) }
+///         r.post("/posts/{id}/publish", "posts#publish")
+///     }
+pub struct Routes {
+    priv items: Vec<Route>,
+    priv prefix: str,
+    priv bad: Vec<str>,
+}
+
+pub fn Routes.new() -> Routes { Routes { items: [], prefix: "", bad: [] } }
+
+/// Every route drawn so far, in order.
+pub fn Routes.items(r: Routes) -> [Route] from { r } { r.items.view_of() }
+
+/// Draws `method pattern` to `target`, written `"controller#action"`.
+pub fn Routes.route(mut r: Routes, method: http.Method, pattern: str, target: str) {
+    let parts: Vec<str> = target.split("#")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        r.bad.push(target.clone())
+        return
+    }
+    let full = if pattern == "/" && !r.prefix.is_empty() { r.prefix.clone() } else { "${r.prefix}$pattern" }
+    r.items.push(Route { method, pattern: full, controller: parts[0].clone(), action: parts[1].clone() })
+}
+
+pub fn Routes.get(mut r: Routes, pattern: str, target: str) { r.route(.Get, pattern, target) }
+
+pub fn Routes.post(mut r: Routes, pattern: str, target: str) { r.route(.Post, pattern, target) }
+
+pub fn Routes.put(mut r: Routes, pattern: str, target: str) { r.route(.Put, pattern, target) }
+
+pub fn Routes.patch(mut r: Routes, pattern: str, target: str) { r.route(.Patch, pattern, target) }
+
+pub fn Routes.delete(mut r: Routes, pattern: str, target: str) { r.route(.Delete, pattern, target) }
+
+/// Draws the REST actions of `name`: `index`, `create`, `show`, `update` (`PATCH` and `PUT`) and
+/// `destroy`. Rails' `new` and `edit` are forms, so an API has no use for them.
+pub fn Routes.resources(mut r: Routes, name: str, options: ResourceOptions = ResourceOptions {}) {
+    if draws(options, "index") { r.get("/$name", "$name#index") }
+    if draws(options, "create") { r.post("/$name", "$name#create") }
+    if draws(options, "show") { r.get("/$name/{id}", "$name#show") }
+    if draws(options, "update") {
+        r.patch("/$name/{id}", "$name#update")
+        r.put("/$name/{id}", "$name#update")
+    }
+    if draws(options, "destroy") { r.delete("/$name/{id}", "$name#destroy") }
+}
+
+priv fn draws(o: ResourceOptions, action: str) -> bool {
+    (o.only.is_empty() || o.only.contains(action)) && !o.except.contains(action)
+}
+
+/// Prefixes every route drawn by `draw` with `path`, such as `"/api/v1"`.
+pub fn Routes.namespace(mut r: Routes, path: str, draw: |mut Routes| -> () from { draw }) {
+    let outer: str = r.prefix.clone()
+    r.prefix.push(path)
+    draw(mut r)
+    r.prefix = outer
+}
+
+/// Draws the routes of `draw` below one `parent`: `r.nested("posts", "post_id") { .. }` prefixes
+/// them with `/posts/{post_id}`.
+pub fn Routes.nested(mut r: Routes, parent: str, param: str, draw: |mut Routes| -> () from { draw }) {
+    let outer: str = r.prefix.clone()
+    r.prefix.push("/$parent/{$param}")
+    draw(mut r)
+    r.prefix = outer
+}
+
+/// The names in `pattern`, in order: `["post_id", "id"]` for `/posts/{post_id}/comments/{id}`.
+pub fn param_names(pattern: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for segment in pattern.split("/") {
+        if segment.starts_with("{") && segment.ends_with("}") {
+            names.push(segment[1..segment.len() - 1].clone())
+        }
+    }
+    names
+}
+
+/// The table as `vein routes` prints it.
+pub fn Routes.to_text(r: Routes) -> str {
+    let width: u64 = 0
+    for item in r.items { width = std.num.max(width, item.pattern.len()) }
+    let out: str = ""
+    for item in r.items {
+        let verb: str = http.method_name(item.method)
+        out.push(verb)
+        for _ in verb.len()..8 { out.push(" ") }
+        out.push(item.pattern)
+        for _ in item.pattern.len()..width + 2 { out.push(" ") }
+        out.push("${item.controller}#${item.action}\n")
+    }
+    out
+}

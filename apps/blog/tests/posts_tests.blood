@@ -1,0 +1,16 @@
+/// The `posts` API, tested on in-memory SQLite with no sockets.
+namespace blog.posts
+
+test "posts can be created, read, updated and destroyed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+        let body = r#"{"post":{"title":"example","body":"example","subtitle":"example","published":true}}"#
+        let created = vein.request(.Post, "/posts", body: body.clone())
+        assert created.status == 201
+        assert created.header("Location") == .Some("/posts/1")
+        assert vein.request(.Get, "/posts").header("X-Total-Count") == .Some("1")
+        assert vein.request(.Patch, "/posts/1", body: body).status == 200
+        assert vein.request(.Get, "/posts/1").status == 200
+        assert vein.request(.Delete, "/posts/1").status == 204
+        assert vein.request(.Get, "/posts/1").status == 404
+    }
+}

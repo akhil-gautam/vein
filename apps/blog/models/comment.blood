@@ -1,0 +1,41 @@
+/// A row of `comments`.
+namespace blog
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "comments")
+pub struct Comment {
+    pub id: i64,
+    pub post_id: i64,
+    pub author: str,
+    pub body: str,
+    pub rating: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for Comment {
+    fn blank() -> Comment {
+        Comment {
+            id: 0,
+            post_id: 0,
+            author: "",
+            body: "",
+            rating: 0,
+            created_at: "",
+            updated_at: "",
+        }
+    }
+
+    /// The attributes a request may set.
+    fn assign(mut comment: Comment, mut p: vein.Params) {
+        p.set("post_id", mut comment.post_id)
+        p.set("author", mut comment.author)
+        p.set("body", mut comment.body)
+        p.set("rating", mut comment.rating)
+    }
+
+    fn validate(comment: Comment, mut errors: vein.Errors) {
+        errors.presence("author", comment.author)
+        errors.presence("body", comment.body)
+    }
+}

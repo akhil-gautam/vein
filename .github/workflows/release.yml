@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-15, platform: macos-arm64 }
+          - { os: ubuntu-24.04, platform: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - name: Build
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir -p out dist
+          blood build vein_cli.main -o out/vein
+          test "$(out/vein version)" = "vein $version" || { echo "the tag is $version but the code says $(out/vein version)"; exit 1; }
+          grep -q "version: \"$version\"" vein/package.blood || { echo "vein/package.blood has another version"; exit 1; }
+          file out/vein
+          cp LICENSE out/
+          tar -czf "dist/vein-$version-$PLATFORM.tar.gz" -C out vein LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          # This version's section of the changelog.
+          awk -v start="## $version " 'index($0, start) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no notes for $version"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Vein $version" --notes-file notes.md

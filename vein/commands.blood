@@ -1,0 +1,114 @@
+/// The commands every app's `main` answers to: `server`, `routes`, `db:migrate` and `db:status`.
+namespace vein
+
+/// How `vein.run` serves.
+@derive(Copy)
+pub struct Config {
+    /// The port, unless `PORT` is set.
+    pub port: u16 = 3000,
+    /// Listens on every interface instead of only this machine. `HOST=0.0.0.0` does the same.
+    pub public: bool = false,
+}
+
+/// The environment variable `name`, or `default` when it is unset or empty.
+pub fn env(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => v,
+        _ => default.clone(),
+    }
+}
+
+priv const USAGE: str = "usage: blood run <app>.main -- [command]\n\n  server       serve the API (default)\n  routes       print the route table\n  db:migrate   run pending migrations\n  db:status    list migrations and whether each has run\n"
+
+/// Runs the command in the program's first argument and returns its exit code.
+pub fn run(migrations: [sql.Migration], config: Config = Config {}) -> u8
+    needs {
+        Application, http.App, sql.Db, std.sys.Env, std.sys.Stdio,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+{
+    let args: Vec<str> = std.os.args()
+    let command: str = if args.is_empty() { "server" } else { args[0].clone() }
+    try {
+        match command {
+            "server" => serve(migrations, config)?,
+            "routes" => say(draw().to_text())?,
+            "db:migrate" => say("${sql.migrate(migrations)?} migration(s) applied\n")?,
+            "db:status" => say(status_text(migrations, applied()?))?,
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            },
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => complain("$command: ${std.text.show(kind)}"),
+        Pending { count } => complain("$count pending migration(s): run db:migrate first"),
+        BadPort { text } => complain("PORT must be a number from 1 to 65535, not \"$text\""),
+        http.RouteConflict.Duplicate { method, path, .. } => complain("two routes match ${http.method_name(method)} $path"),
+        http.RouteConflict.InvalidPattern { path, reason, .. } => complain("bad route \"$path\": $reason"),
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. }
+            | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => complain("$first_path and $second_path name the same parameter differently"),
+        http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => complain("the route table can't be compiled"),
+        e => complain("database: ${std.text.show(e)}"),
+    }
+}
+
+@derive(Copy)
+priv struct Pending { count: u64 }
+
+priv struct BadPort { text: str }
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    1
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+
+/// The versions in `schema_migrations`, or none before the first `db:migrate`.
+priv fn applied() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)", [])?
+    sql.column<i64>(sql"SELECT version FROM schema_migrations ORDER BY version")?
+}
+
+priv fn status_text(migrations: [sql.Migration], done: Vec<i64>) -> str {
+    let out: str = ""
+    for m in migrations {
+        out.push(if done.contains(m.version) { "up    " } else { "down  " })
+        out.push("${m.version}  ${m.name}\n")
+    }
+    out
+}
+
+priv fn parse_port(text: str) -> u16 fails { BadPort } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    match n {
+        .Some(p) if p > 0 && p <= 65_535 => p.to_u16(),
+        _ => fail BadPort { text: text.clone() },
+    }
+}
+
+/// Serves until SIGINT or SIGTERM, then finishes the requests in flight.
+priv fn serve(migrations: [sql.Migration], config: Config)
+    needs {
+        http.App, sql.Db, std.sys.Env, std.sys.Stdio,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+    fails { std.sys.IoError, http.RouteConflict, sql.Error, Pending, BadPort }
+{
+    let done = applied()?
+    let count: u64 = 0
+    for m in migrations {
+        if !done.contains(m.version) { count += 1 }
+    }
+    if count > 0 { fail Pending { count } }
+    let port = parse_port(env("PORT", "${config.port}"))?
+    let public = config.public || env("HOST", "127.0.0.1") == "0.0.0.0"
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let listener = http.listen_on(if public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    defer std.sys.Net.close(move listener)?
+    std.sys.Stdio.eprintln("Listening on http://${if public { "0.0.0.0" } else { "127.0.0.1" }}:$port (Ctrl-C to stop)")
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+}

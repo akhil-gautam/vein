@@ -1,0 +1,31 @@
+/// Layers that wrap the whole app. List them after `vein.Rack`; the last one sees a request first:
+///
+///     provide { MyApp, vein.Rack, vein.Cors(cors), vein.RequestLog } { .. }
+namespace vein
+
+/// Logs one line per request to `std.Log`: method, path, status and milliseconds. Query strings
+/// stay out of the log because they can carry secrets.
+pub layer RequestLog: http.App needs { http.App, std.Log, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let began: u64 = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        let ms: f64 = (std.sys.Clock.now() - began).to_f64() / 1_000_000.0
+        let path: str = std.bytes.to_str(req.path()) ?? "?"
+        std.Log.info("${http.method_name(req.method())} $path ${res.status}", [.Float("ms", ms)])
+        res
+    }
+}
+
+/// Answers CORS preflights and adds CORS headers to every response, errors included.
+pub layer Cors(move config: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.cors_preflight(config) is .Some(pre) { return pre }
+        let res = http.App.handle(mut req)
+        req.apply_cors(mut res, config)
+        res
+    }
+}

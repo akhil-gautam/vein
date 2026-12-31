@@ -1,0 +1,13 @@
+/// The route table. `blood run store.main -- routes` prints it.
+namespace store
+
+pub fn draw(mut r: vein.Routes) {
+    r.namespace("/api/v1") { mut r =>
+        r.resources("products")
+        r.post("/products/{id}/archive", "products#archive")
+        r.nested("products", "product_id") { mut r =>
+            r.resources("orders", only: ["index", "create"])
+        }
+    }
+    // vein:routes
+}

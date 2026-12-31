@@ -1,0 +1,53 @@
+/// REST actions for `products`, plus `archive`. Anyone can read; changes need the admin token.
+namespace store.products
+
+pub fn call(c: vein.Ctx, admin_token: str) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    // What a `before_action` is in Rails.
+    if c.action != "index" && c.action != "show" { c.require_token(admin_token)? }
+    match c.action {
+        "index" => index(c)?,
+        "show" => c.render(200, vein.find<store.Product>(c.id()?)?),
+        "create" => create(c)?,
+        "update" => update(c)?,
+        "archive" => archive(c)?,
+        "destroy" => {
+            vein.destroy<store.Product>(c.id()?)?
+            c.no_content()
+        },
+        _ => fail c.no_action(),
+    }
+}
+
+/// `?max_price=` narrows the list, on top of `?page=`, `?per_page=` and `?sort=`.
+priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    let rows = store.on_sale().order(c.sort(["name", "price_cents"], "-created_at")?)
+    if c.query("max_price") is .Some(raw) {
+        let limit = std.num.parse_i64(raw) catch {
+            _ => fail vein.Error.BadRequest { detail: "`max_price` must be an integer" },
+        }
+        rows = rows.where(sql"price_cents <= $limit")
+    }
+    c.paginate(move rows)?
+}
+
+priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let p = c.params("product")?
+    let product = vein.create(vein.build<store.Product>(mut p)?)?
+    c.created(product, product.id)
+}
+
+priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let product = vein.find<store.Product>(c.id()?)?
+    let p = c.params("product")?
+    vein.assign(mut product, mut p)?
+    c.render(200, vein.save(product)?)
+}
+
+priv fn archive(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let product = vein.find<store.Product>(c.id()?)?
+    product.archived = true
+    c.render(200, vein.save(product)?)
+}

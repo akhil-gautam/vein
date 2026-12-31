@@ -1,0 +1,93 @@
+/// Chainable queries: `vein.from<Post>().where_eq("author_id", 7).order("-created_at").all()?`.
+namespace vein
+
+/// A query over `T`'s table that runs when you ask for rows. Column names are checked and quoted,
+/// and values are always bound, never pasted into the SQL.
+pub struct Relation<T> {
+    priv filters: Vec<sql.Query>,
+    priv orders: Vec<sql.Query>,
+    priv limit: Option<u64>,
+    priv offset: u64,
+}
+
+/// Starts a query over every `T`.
+pub fn from<T: sql.Table>() -> Relation<T> {
+    Relation { filters: [], orders: [], limit: .None, offset: 0 }
+}
+
+/// Keeps rows whose `column` is `value`. Several filters must all hold.
+pub fn Relation.where_eq<T, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    r.filters.push(sql.eq(sql.ident(column), value))
+    r
+}
+
+/// Keeps rows matching any condition: `.where(sql"views > $n")`.
+pub fn Relation.where<T>(move r: Relation<T>, move condition: sql.Query) -> Relation<T> {
+    r.filters.push(condition)
+    r
+}
+
+/// Sorts by `column`, or in reverse by `"-column"`. Later calls break ties.
+pub fn Relation.order<T>(move r: Relation<T>, column: str) -> Relation<T> {
+    if column.starts_with("-") {
+        r.orders.push(sql.desc(sql.ident(column[1..column.len()].clone())))
+    } else {
+        r.orders.push(sql.asc(sql.ident(column)))
+    }
+    r
+}
+
+pub fn Relation.limit<T>(move r: Relation<T>, n: u64) -> Relation<T> {
+    r.limit = .Some(n)
+    r
+}
+
+pub fn Relation.offset<T>(move r: Relation<T>, n: u64) -> Relation<T> {
+    r.offset = n
+    r
+}
+
+priv fn Relation.select<T: sql.Table + sql.Row>(r: Relation<T>) -> sql.Query {
+    let table: sql.Query = sql.Table.table<T>()
+    let columns: sql.Query = sql.Table.cols<T>()
+    let filter = sql.where_all(r.filters)
+    // Ties broken by id keep pages from repeating or skipping rows.
+    let orders: Vec<sql.Query> = r.orders.clone()
+    orders.push(sql.asc(sql.ident(sql.Table.pk_column<T>())))
+    let order = sql.order_by(orders)
+    let limit: i64 = match r.limit {
+        .Some(n) => std.num.min(n, std.i64.MAX.to_u64()).to_i64(),
+        .None => std.i64.MAX,
+    }
+    let offset: i64 = std.num.min(r.offset, std.i64.MAX.to_u64()).to_i64()
+    sql"SELECT $columns FROM $table $filter $order LIMIT $limit OFFSET $offset"
+}
+
+pub fn Relation.all<T: sql.Table + sql.Row>(r: Relation<T>) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    r.select().query_as<T>()?
+}
+
+pub fn Relation.first<T: sql.Table + sql.Row>(move r: Relation<T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    r.limit(1).select().query_opt<T>()?
+}
+
+/// Like `first`, failing with `Error.NotFound` when nothing matches.
+pub fn Relation.first_or_fail<T: sql.Table + sql.Row>(move r: Relation<T>) -> T
+    needs { sql.Db }
+    fails { Error, sql.Error }
+{
+    let found: Option<T> = r.first()?
+    let .Some(record) = found else { fail not_found<T>() }
+    record
+}
+
+/// How many rows match, whatever `limit` and `offset` say.
+pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let filter = sql.where_all(r.filters)
+    sql"SELECT count(*) FROM $table $filter".scalar<i64>()?
+}
+
+pub fn Relation.exists<T: sql.Table>(r: Relation<T>) -> bool needs { sql.Db } fails { sql.Error } {
+    r.count()? > 0
+}

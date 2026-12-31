@@ -1,0 +1,67 @@
+/// The store API, tested on in-memory SQLite with no sockets.
+namespace store.tests
+
+const ADMIN: str = "Authorization: Bearer s3cret"
+
+fn add_product(sku: str, price: i64, stock: i64) -> http.Response needs { http.App } {
+    let body = "{\"sku\":\"$sku\",\"name\":\"Lamp $sku\",\"price_cents\":$price,\"stock\":$stock}"
+    vein.request(.Post, "/api/v1/products", body: body, headers: ADMIN)
+}
+
+test "changing products needs the admin token, reading them doesn't" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App("s3cret"), vein.Rack } {
+        assert vein.request(.Post, "/api/v1/products", body: "{}").status == 401
+        assert add_product("L1", 4000, 3).status == 201
+        assert vein.request(.Get, "/api/v1/products/1").status == 200
+        assert vein.request(.Delete, "/api/v1/products/1").status == 401
+        assert add_product("L1", 4000, 3).status == 409
+    }
+}
+
+test "an unset admin token locks everyone out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App(""), vein.Rack } {
+        assert vein.request(.Post, "/api/v1/products", body: "{}", headers: "Authorization: Bearer ").status == 401
+    }
+}
+
+test "the list leaves out archived and pricier products" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App("s3cret"), vein.Rack } {
+        for i: i64 in 1..=3 { assert add_product("L$i", i * 1000, 1).status == 201 }
+        assert vein.request(.Post, "/api/v1/products/1/archive", headers: ADMIN).status == 200
+        assert vein.request(.Get, "/api/v1/products").header("X-Total-Count") == .Some("2")
+        assert vein.request(.Get, "/api/v1/products?max_price=2500").header("X-Total-Count") == .Some("1")
+        assert vein.request(.Get, "/api/v1/products?max_price=cheap").status == 400
+    }
+}
+
+test "an order takes stock, and one that fails takes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App("s3cret"), vein.Rack } {
+        let _ = add_product("L1", 4000, 3)
+        let orders = "/api/v1/products/1/orders"
+        let placed = vein.request(.Post, orders, body: r#"{"email":"ann@example.com","quantity":2}"#)
+        assert placed.status == 201
+        assert !vein.body_text(placed).contains("ann@example.com")
+        assert vein.request(.Post, orders, body: r#"{"email":"bob@example.com","quantity":2}"#).status == 409
+        assert vein.request(.Post, orders, body: r#"{"email":"bob"}"#).status == 422
+        assert vein.request(.Post, "/api/v1/products/9/orders", body: "{}").status == 404
+        assert vein.find<store.Product>(1)?.stock == 1
+        assert vein.from<store.Order>().count()? == 1
+    }
+}
+
+test "a failure after the stock was taken puts it back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App("s3cret"), vein.Rack } {
+        let _ = add_product("L1", 4000, 3)
+        // An invalid email passes the stock check, then fails when the order itself is saved.
+        let bad = store.Order { product_id: 1, email: "nobody", ..vein.Model.blank<store.Order>() }
+        let refused = try { let _ = store.place(bad)?; false } catch { vein.Error.Invalid { .. } => true, _ => ? }
+        assert refused
+        assert vein.find<store.Product>(1)?.stock == 3
+    }
+}
+
+test "every response says no-store" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: store.migrations()), store.App("s3cret"), vein.Rack, store.NoStore } {
+        assert vein.request(.Get, "/nope").header("Cache-Control") == .Some("no-store")
+    }
+}

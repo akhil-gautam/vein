@@ -1,0 +1,41 @@
+/// A row of `posts`.
+namespace blog
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "posts")
+pub struct Post {
+    pub id: i64,
+    pub title: str,
+    pub body: str,
+    pub subtitle: Option<str>,
+    pub published: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for Post {
+    fn blank() -> Post {
+        Post {
+            id: 0,
+            title: "",
+            body: "",
+            subtitle: .None,
+            published: false,
+            created_at: "",
+            updated_at: "",
+        }
+    }
+
+    /// The attributes a request may set.
+    fn assign(mut post: Post, mut p: vein.Params) {
+        p.set("title", mut post.title)
+        p.set("body", mut post.body)
+        p.set("subtitle", mut post.subtitle)
+        p.set("published", mut post.published)
+    }
+
+    fn validate(post: Post, mut errors: vein.Errors) {
+        errors.presence("title", post.title)
+        errors.presence("body", post.body)
+    }
+}

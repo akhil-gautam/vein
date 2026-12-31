@@ -1,0 +1,41 @@
+/// REST actions for `comments`.
+namespace blog.comments
+
+pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => index(c)?,
+        "show" => show(c)?,
+        "create" => create(c)?,
+        "update" => update(c)?,
+        "destroy" => destroy(c)?,
+        _ => fail c.no_action(),
+    }
+}
+
+/// `?page=`, `?per_page=` and `?sort=` work here.
+priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    let order = c.sort(["id", "created_at", "updated_at"], "id")?
+    c.paginate(vein.from<blog.Comment>().order(order))?
+}
+
+priv fn show(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    c.render(200, vein.find<blog.Comment>(c.id()?)?)
+}
+
+priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let p = c.params("comment")?
+    let comment = vein.create(vein.build<blog.Comment>(mut p)?)?
+    c.created(comment, comment.id)
+}
+
+priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let comment = vein.find<blog.Comment>(c.id()?)?
+    let p = c.params("comment")?
+    vein.assign(mut comment, mut p)?
+    c.render(200, vein.save(comment)?)
+}
+
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    vein.destroy<blog.Comment>(c.id()?)?
+    c.no_content()
+}

@@ -1,0 +1,93 @@
+/// The bridge from an application's routes and controllers to an `http.App`.
+namespace vein
+
+/// Your application: what `config/routes.rb` and the controllers are to Rails.
+pub service Application {
+    /// Draws the route table. Runs once at startup.
+    fn routes(mut r: Routes)
+    /// Runs `c.controller` and `c.action`. A failure becomes a problem+json response.
+    fn call(c: Ctx) -> http.Response fails { Error, sql.Error }
+}
+
+/// The table `Application.routes` draws.
+pub fn draw() -> Routes needs { Application } {
+    let r = Routes.new()
+    Application.routes(mut r)
+    r
+}
+
+/// Answers `GET /up` with 200 while the process runs, for load balancers.
+priv const HEALTH_PATH: str = "/up"
+
+/// Serves the provided `Application` as an `http.App`, adding `GET /up`.
+pub layer Rack: http.App needs { Application, std.Log } {
+    let table: Routes = draw()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // `Routes.route` can't fail, so a malformed target surfaces here, before the server listens.
+        for target in table.bad {
+            fail http.RouteConflict.InvalidPattern {
+                index: 0,
+                path: target.clone(),
+                reason: "a route target must be written \"controller#action\"",
+            }
+        }
+        for i in 0..table.items.len() {
+            b.add(table.items[i].method, table.items[i].pattern, i.to_u32())?
+        }
+        b.add(.Get, HEALTH_PATH, table.items.len().to_u32())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 405 {
+            return problem(405, "Method Not Allowed", "").with_header("Allow", req.allow)
+        }
+        let index: u64 = req.route_id().to_u64()
+        if index == table.items.len() { return http.Response.json(200, Health {}) }
+        if index > table.items.len() { return problem(404, "Not Found", "No route matches this path") }
+        run_action(table.items[index], req)
+    }
+}
+
+@derive(std.Json)
+priv struct Health { status: str = "ok" }
+
+/// Runs one action and turns whatever it fails with into a response, logging the server's own faults.
+priv fn run_action(route: Route, req: http.Request) -> http.Response needs { Application, std.Log } {
+    let c = Ctx {
+        request: req,
+        controller: route.controller.clone(),
+        action: route.action.clone(),
+        names: param_names(route.pattern),
+    }
+    try {
+        Application.call(c)?
+    } catch {
+        sql.Error.Connection => database_failure(route, .Connection),
+        sql.Error.Busy => database_failure(route, .Busy),
+        sql.Error.Timeout => database_failure(route, .Timeout),
+        sql.Error.UniqueViolation => database_failure(route, .UniqueViolation),
+        sql.Error.ForeignKeyViolation => database_failure(route, .ForeignKeyViolation),
+        sql.Error.Constraint => database_failure(route, .Constraint),
+        sql.Error.Syntax { at } => database_failure(route, .Syntax { at }),
+        sql.Error.NotFound => database_failure(route, .NotFound),
+        sql.Error.Decode => database_failure(route, .Decode),
+        sql.Error.Transaction => database_failure(route, .Transaction),
+        sql.Error.MigrationMismatch { version } => database_failure(route, .MigrationMismatch { version }),
+        sql.Error.Usage => database_failure(route, .Usage),
+        sql.Error.Internal => database_failure(route, .Internal),
+        e => {
+            if e is .NoAction { name } { std.Log.error("no controller handles the action", [.Str("action", name)]) }
+            e.to_response()
+        },
+    }
+}
+
+priv fn database_failure(route: Route, e: sql.Error) -> http.Response needs { std.Log } {
+    if is_server_fault(e) {
+        let action = "${route.controller}#${route.action}"
+        let cause: str = std.text.show(e)
+        std.Log.error("database failure", [.Str("action", action), .Str("cause", cause)])
+    }
+    database_response(e)
+}

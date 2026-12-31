@@ -1,0 +1,17 @@
+/// Helpers for testing an app without opening a socket.
+namespace vein
+
+/// Sends one request to the provided app and returns its response:
+/// `vein.request(.Post, "/posts", body: r#"{"title":"Hi"}"#)`.
+pub struct RequestOptions {
+    pub body: str = "",
+    /// Extra header lines, such as `"Authorization: Bearer t0ken"`.
+    pub headers: str = "",
+}
+
+pub fn request(method: http.Method, target: str, options: RequestOptions = RequestOptions {}) -> http.Response needs { http.App } {
+    http.call(method, target, options.headers, options.body)
+}
+
+/// The body of `res` as text.
+pub fn body_text(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }

@@ -1,0 +1,42 @@
+/// Wires store together and runs its commands: server, routes, db:migrate and db:status.
+namespace store
+
+/// Sends each request to its controller. Layers take parameters, so configuration arrives here once
+/// and reaches the controllers that need it as an ordinary argument.
+pub layer App(admin_token: str): vein.Application needs { sql.Db, std.sys.Clock } {
+    fn routes(mut r: vein.Routes) { draw(mut r) }
+
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        match c.controller {
+            "products" => store.products.call(c, admin_token)?,
+            "orders" => store.orders.call(c)?,
+            // vein:controllers
+            _ => fail c.no_action(),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path = vein.env("DATABASE_PATH", "store.db")
+        let admin_token = vein.env("ADMIN_TOKEN", "")
+        let cors = http.CorsConfig {
+            allow_origins: [vein.env("WEB_ORIGIN", "http://localhost:5173")],
+            allow_headers: "Authorization, Content-Type",
+        }
+        try {
+            provide {
+                std.Log.Null, log.Stderr(format: .Auto),
+                sql.sqlite.Open(path, .{}),
+                App(admin_token), vein.Rack, NoStore, vein.Cors(move cors), vein.RequestLog,
+            } {
+                vein.run(migrations(), vein.Config { port: 4000 })
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: can't open the database $path: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}

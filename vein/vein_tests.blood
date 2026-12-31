@@ -1,0 +1,290 @@
+/// Drives a small blog API through `http.App`, on in-memory SQLite and with no sockets.
+namespace vein.tests
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "posts")
+pub struct Post {
+    pub id: i64,
+    pub title: str,
+    pub views: i64,
+    pub subtitle: Option<str>,
+    pub published: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for Post {
+    fn blank() -> Post {
+        Post { id: 0, title: "", views: 0, subtitle: .None, published: false, created_at: "", updated_at: "" }
+    }
+    fn assign(mut post: Post, mut p: vein.Params) {
+        p.set("title", mut post.title)
+        p.set("views", mut post.views)
+        p.set("subtitle", mut post.subtitle)
+        p.set("published", mut post.published)
+    }
+    fn validate(post: Post, mut errors: vein.Errors) {
+        errors.presence("title", post.title)
+        errors.length("title", post.title, max: 20)
+        errors.range("views", post.views, min: 0)
+    }
+}
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "comments")
+pub struct Comment {
+    pub id: i64,
+    pub post_id: i64,
+    pub body: str,
+}
+
+impl vein.Model for Comment {
+    fn blank() -> Comment { Comment { id: 0, post_id: 0, body: "" } }
+    fn assign(mut comment: Comment, mut p: vein.Params) { p.set("body", mut comment.body) }
+    fn validate(comment: Comment, mut errors: vein.Errors) { errors.presence("body", comment.body) }
+}
+
+fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "create_posts", up: "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE, views INTEGER NOT NULL, subtitle TEXT, published INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)" },
+        sql.Migration { version: 2, name: "create_comments", up: "CREATE TABLE comments (id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id), body TEXT NOT NULL)" },
+    ]
+}
+
+fn posts(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => {
+            let rows = vein.from<Post>().order(c.sort(["title", "views"], "id")?)
+            c.paginate(move rows)?
+        },
+        "show" => c.render(200, vein.find<Post>(c.id()?)?),
+        "create" => {
+            let p = c.params("post")?
+            let post = vein.create(vein.build<Post>(mut p)?)?
+            c.created(post, post.id)
+        },
+        "update" => {
+            let post = vein.find<Post>(c.id()?)?
+            let p = c.params("post")?
+            vein.assign(mut post, mut p)?
+            c.render(200, vein.save(post)?)
+        },
+        "destroy" => {
+            vein.destroy<Post>(c.id()?)?
+            c.no_content()
+        },
+        "secret" => {
+            c.require_token("s3cret")?
+            c.render(200, "in")
+        },
+        "broken" => {
+            let _ = sql"SELECT nope FROM nowhere".exec()?
+            c.no_content()
+        },
+        _ => fail c.no_action(),
+    }
+}
+
+fn comments(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let post = vein.find<Post>(c.id("post_id")?)?
+    match c.action {
+        "index" => c.paginate(vein.from<Comment>().where_eq("post_id", post.id))?,
+        "create" => {
+            let p = c.params("comment")?
+            let draft = vein.build<Comment>(mut p)?
+            draft.post_id = post.id
+            let saved = vein.create(draft)?
+            c.created(saved, saved.id)
+        },
+        _ => fail c.no_action(),
+    }
+}
+
+layer Blog: vein.Application needs { sql.Db, std.sys.Clock } {
+    fn routes(mut r: vein.Routes) {
+        r.namespace("/api") { mut r =>
+            r.resources("posts")
+            r.nested("posts", "post_id") { mut r => r.resources("comments", only: ["index", "create"]) }
+            r.get("/secret", "posts#secret")
+            r.get("/broken", "posts#broken")
+            r.get("/missing", "posts#missing")
+        }
+    }
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        match c.controller {
+            "posts" => posts(c)?,
+            "comments" => comments(c)?,
+            _ => fail c.no_action(),
+        }
+    }
+}
+
+fn post_title(title: str) -> http.Response needs { http.App } {
+    vein.request(.Post, "/api/posts", body: "{\"title\":\"$title\"}")
+}
+
+test "a resource can be created, read, updated and destroyed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let created = post_title("Hello")
+        assert created.status == 201
+        assert created.header("Location") == .Some("/api/posts/1")
+        let post = std.json.decode<Post>(vein.body_text(created))?
+        assert post.id == 1 && post.title == "Hello" && !post.created_at.is_empty()
+
+        let changed = vein.request(.Patch, "/api/posts/1", body: r#"{"post":{"views":3}}"#)
+        assert changed.status == 200
+        let after = std.json.decode<Post>(vein.body_text(changed))?
+        assert after.views == 3 && after.title == "Hello" && after.created_at == post.created_at
+
+        assert vein.request(.Get, "/api/posts/1").status == 200
+        assert vein.request(.Delete, "/api/posts/1").status == 204
+        assert vein.request(.Get, "/api/posts/1").status == 404
+        assert vein.request(.Delete, "/api/posts/1").status == 404
+    }
+}
+
+test "attributes the model doesn't permit are ignored" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let res = vein.request(.Post, "/api/posts", body: r#"{"id":99,"title":"Hi","created_at":"never","admin":true}"#)
+        let post = std.json.decode<Post>(vein.body_text(res))?
+        assert post.id == 1 && post.created_at != "never"
+    }
+}
+
+test "type errors and validation errors are reported together" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let res = vein.request(.Post, "/api/posts", body: r#"{"title":" ","views":"many"}"#)
+        assert res.status == 422
+        assert res.content_type == "application/problem+json"
+        let text = vein.body_text(res)
+        assert text.contains(r#""title":["can't be blank"]"#)
+        assert text.contains(r#""views":["must be an integer"]"#)
+        assert vein.from<Post>().count()? == 0
+    }
+}
+
+test "null clears an optional attribute and is refused for a required one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let _ = vein.request(.Post, "/api/posts", body: r#"{"title":"Hi","subtitle":"there"}"#)
+        assert vein.find<Post>(1)?.subtitle == .Some("there")
+        assert vein.request(.Patch, "/api/posts/1", body: r#"{"subtitle":null}"#).status == 200
+        assert vein.find<Post>(1)?.subtitle == .None
+        assert vein.request(.Patch, "/api/posts/1", body: r#"{"title":null}"#).status == 422
+    }
+}
+
+test "bad requests answer 400" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        assert vein.request(.Post, "/api/posts", body: "{oops").status == 400
+        assert vein.request(.Post, "/api/posts", body: "[1]").status == 400
+        assert vein.request(.Get, "/api/posts?page=0").status == 400
+        assert vein.request(.Get, "/api/posts?page=99999999999999999999").status == 400
+        assert vein.request(.Get, "/api/posts?sort=created_at").status == 400
+        assert vein.request(.Get, "/api/posts/1%3B%20DROP").status == 404
+    }
+}
+
+test "pages carry a total and links that keep the other query parameters" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        for i in 1..=5 { assert post_title("Post $i").status == 201 }
+        let res = vein.request(.Get, "/api/posts?sort=-title&page=2&per_page=2")
+        assert res.header("X-Total-Count") == .Some("5")
+        assert res.header("Link") == .Some("</api/posts?sort=-title&per_page=2&page=1>; rel=\"prev\", </api/posts?sort=-title&per_page=2&page=3>; rel=\"next\"")
+        let titles = [p.title.clone() for p in std.json.decode<Vec<Post>>(vein.body_text(res))?]
+        assert titles == ["Post 3", "Post 2"]
+        assert vein.request(.Get, "/api/posts?page=9").header("X-Total-Count") == .Some("5")
+    }
+}
+
+test "nested resources stay inside their parent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let _ = post_title("One")
+        let _ = post_title("Two")
+        assert vein.request(.Post, "/api/posts/1/comments", body: r#"{"body":"Nice"}"#).status == 201
+        assert vein.request(.Get, "/api/posts/1/comments").header("X-Total-Count") == .Some("1")
+        assert vein.request(.Get, "/api/posts/2/comments").header("X-Total-Count") == .Some("0")
+        assert vein.request(.Get, "/api/posts/9/comments").status == 404
+        assert vein.request(.Delete, "/api/posts/1").status == 409
+    }
+}
+
+test "database failures don't leak their cause" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let _ = post_title("Same")
+        assert post_title("Same").status == 409
+        let broken = vein.request(.Get, "/api/broken")
+        assert broken.status == 500
+        assert !vein.body_text(broken).contains("nowhere")
+        assert vein.request(.Get, "/api/missing").status == 500
+    }
+}
+
+test "a bearer token guards an action" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        assert vein.request(.Get, "/api/secret").status == 401
+        assert vein.request(.Get, "/api/secret", headers: "Authorization: Bearer wrong").status == 401
+        assert vein.request(.Get, "/api/secret", headers: "Authorization: Bearer s3cret").status == 200
+    }
+}
+
+test "unknown paths, wrong methods and the health check" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        assert vein.request(.Get, "/nope").status == 404
+        let wrong = vein.request(.Delete, "/api/posts")
+        assert wrong.status == 405
+        assert (wrong.header("Allow") ?? "").contains("POST")
+        assert vein.request(.Get, "/up").status == 200
+    }
+}
+
+test "CORS headers reach errors and preflights" {
+    let cors = http.CorsConfig { allow_origins: ["https://app.example"], allow_headers: "Content-Type" }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack, vein.Cors(move cors), vein.RequestLog } {
+        let missing = vein.request(.Get, "/nope", headers: "Origin: https://app.example")
+        assert missing.status == 404
+        assert missing.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert vein.request(.Options, "/api/posts", headers: "Origin: https://app.example").status == 204
+        assert vein.request(.Get, "/up", headers: "Origin: https://evil.example").header("Access-Control-Allow-Origin") == .None
+    }
+}
+
+test "a value in a filter is bound, never run" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let _ = post_title("Safe")
+        let hostile = "x' OR '1'='1"
+        assert vein.from<Post>().where_eq("title", hostile).count()? == 0
+        assert vein.find_by<Post, str>("title", "Safe")?.is_some()
+        assert vein.from<Post>().where(sql"views >= ${0i64} OR views < ${0i64}").where_eq("title", hostile).count()? == 0
+    }
+}
+
+test "saving a record that is gone fails with NotFound" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let ghost = Post { id: 7, title: "Boo", ..vein.Model.blank<Post>() }
+        let missed = try { let _ = vein.save(ghost)?; false } catch { vein.Error.NotFound { .. } => true, _ => ? }
+        assert missed
+    }
+}
+
+test "resources honours only and except, and namespaces nest" {
+    let r = vein.Routes.new()
+    r.namespace("/v1") { mut r =>
+        r.resources("tags", except: ["destroy", "update"])
+        r.namespace("/admin") { mut r => r.resources("users", only: ["index"]) }
+    }
+    r.get("/", "home#index")
+    let lines = ["${http.method_name(route.method)} ${route.pattern} ${route.controller}#${route.action}" for route in r.items()]
+    assert lines == [
+        "GET /v1/tags tags#index",
+        "POST /v1/tags tags#create",
+        "GET /v1/tags/{id} tags#show",
+        "GET /v1/admin/users users#index",
+        "GET / home#index",
+    ]
+}
+
+test "timestamps always have six fraction digits, so they sort as text" {
+    assert vein.fixed_micros("2026-12-31T14:17:52Z") == "2026-12-31T14:17:52.000000Z"
+    assert vein.fixed_micros("2026-12-31T14:17:52.81085Z") == "2026-12-31T14:17:52.810850Z"
+    assert vein.fixed_micros("2026-12-31T14:17:52.123456789Z") == "2026-12-31T14:17:52.123456Z"
+}

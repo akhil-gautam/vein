@@ -1,0 +1,41 @@
+/// REST actions for `posts`.
+namespace blog.posts
+
+pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => index(c)?,
+        "show" => show(c)?,
+        "create" => create(c)?,
+        "update" => update(c)?,
+        "destroy" => destroy(c)?,
+        _ => fail c.no_action(),
+    }
+}
+
+/// `?page=`, `?per_page=` and `?sort=` work here.
+priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    let order = c.sort(["id", "created_at", "updated_at"], "id")?
+    c.paginate(vein.from<blog.Post>().order(order))?
+}
+
+priv fn show(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    c.render(200, vein.find<blog.Post>(c.id()?)?)
+}
+
+priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let p = c.params("post")?
+    let post = vein.create(vein.build<blog.Post>(mut p)?)?
+    c.created(post, post.id)
+}
+
+priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let post = vein.find<blog.Post>(c.id()?)?
+    let p = c.params("post")?
+    vein.assign(mut post, mut p)?
+    c.render(200, vein.save(post)?)
+}
+
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+    vein.destroy<blog.Post>(c.id()?)?
+    c.no_content()
+}

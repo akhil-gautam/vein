@@ -1,0 +1,8 @@
+/// The route table. `blood run blog.main -- routes` prints it.
+namespace blog
+
+pub fn draw(mut r: vein.Routes) {
+    r.resources("posts")
+    r.resources("comments")
+    // vein:routes
+}

@@ -1,0 +1,29 @@
+# Vein
+
+> A Rails-like framework for JSON REST APIs in Blood, a pre-alpha compiled language. Resourceful routes, models with validations, migrations, generators and request tests, on SQLite.
+
+To build an app with Vein, read the API reference below: it is complete and written for agents. To change Vein itself, read AGENTS.md.
+
+## Start here
+
+- [API reference for agents](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/agents.md): every function, with the language rules you need
+- [Getting started](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/getting-started.md): a tutorial, from an empty folder to a tested API
+
+## Guides
+
+- [Command line](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/cli.md): `vein` and an app's own commands
+- [Routing](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/routing.md): resources, namespaces, nesting
+- [Controllers](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/controllers.md): parameters, responses, pagination, access tokens
+- [Models](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/models.md): fields, permitted attributes, validations, transactions
+- [Queries](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/queries.md): filters, scopes, raw SQL
+- [Migrations](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/migrations.md): changing the schema
+- [Errors](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/errors.md): statuses and response bodies
+- [Middleware](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/middleware.md): request log, CORS, custom layers
+- [Testing](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/testing.md): request tests
+- [Deployment](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/deployment.md): settings, building, running
+
+## Optional
+
+- [Vein for Rails developers](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/rails.md)
+- [How Vein works](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/architecture.md)
+- [Working on Vein](https://raw.githubusercontent.com/akhil-gautam/vein/main/AGENTS.md)

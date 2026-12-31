@@ -1,0 +1,192 @@
+/// Plans a command's file changes, then writes them all, so a refused command changes nothing.
+namespace vein_cli
+
+/// Files to create or replace, in order.
+pub struct Plan {
+    priv files: Vec<(str, str)>,
+    priv notes: Vec<str>,
+}
+
+pub fn Plan.new() -> Plan { Plan { files: [], notes: [] } }
+
+/// Adds a new file, refusing to replace one that exists.
+priv fn Plan.create(mut p: Plan, path: str, move text: str) needs { std.sys.Fs } fails { Failed } {
+    if exists(path)? { fail Failed { message: "$path already exists" } }
+    p.notes.push("create  $path")
+    p.files.push((path.clone(), text))
+}
+
+/// Inserts `text` above the line holding `// vein:<marker>` in `path`.
+priv fn Plan.insert(mut p: Plan, path: str, marker: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    let source = read(path)?
+    let at: Option<u64> = try source.find("// vein:$marker")
+    let .Some(found) = at else {
+        fail Failed { message: "$path has no \"// vein:$marker\" line, so Vein can't tell where to add to it" }
+    }
+    let start: u64 = found
+    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+    p.notes.push("update  $path")
+    p.files.push((path.clone(), "${source[0..start]}$text${source[start..source.len()]}"))
+}
+
+/// Writes every file and returns one line of news per file.
+pub fn Plan.write(p: Plan) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in p.files {
+        let folder: str = std.path.parent(file.0) ?? "."
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text(file.0, file.1)?
+    }
+    let out: str = ""
+    for note in p.notes { out.push("$note\n") }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.exists(path) catch { _ => fail Failed { message: "can't look at $path" } }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read_text(path) catch { _ => fail Failed { message: "can't read $path" } }
+}
+
+/// The release of Vein this program belongs to, and that the projects it creates depend on.
+pub const VERSION: str = "0.1.0"
+
+/// The Blood release Vein is built and tested with.
+priv const TOOLCHAIN: str = "0.0.28"
+
+priv const REPOSITORY: str = "https://github.com/akhil-gautam/vein.git"
+
+/// `vein new blog`: a project in `blog/` that depends on this release of Vein.
+pub fn plan_app(raw: str) -> Plan needs { std.sys.Fs } fails { Failed } {
+    if !is_name(raw) || one_of(raw, ["vein", "vein_cli", "http", "sql", "log", "std", "cli"]) { fail bad_name(raw) }
+    if exists(raw)? { fail Failed { message: "$raw already exists" } }
+    if enclosing_project()? is .Some(outer) {
+        fail Failed { message: "$outer is already a Blood project: run vein new from a folder outside it" }
+    }
+    let v = [
+        ("app", raw.clone()), ("version", VERSION.clone()), ("toolchain", TOOLCHAIN.clone()), ("url", REPOSITORY.clone()),
+    ]
+    let p = Plan.new()
+    p.create("$raw/package.blood", fill(PACKAGE, v))?
+    p.create("$raw/main.blood", fill(MAIN, v))?
+    p.create("$raw/routes.blood", fill(ROUTES, v))?
+    p.create("$raw/db/migrations.blood", fill(MIGRATIONS, v))?
+    p.create("$raw/AGENTS.md", fill(AGENTS, v))?
+    p.create("$raw/.gitignore", GITIGNORE.clone())?
+    p
+}
+
+/// The nearest folder, from this one up, that is a Blood project already.
+priv fn enclosing_project() -> Option<str> needs { std.sys.Fs } fails { Failed } {
+    let folder = std.sys.Fs.resolve(".") catch { _ => fail Failed { message: "can't tell which folder this is" } }
+    loop {
+        if exists(std.path.join(folder, "workspace.blood"))? || exists(std.path.join(folder, "package.blood"))? {
+            return .Some(folder)
+        }
+        folder = std.path.parent(folder) catch { std.NotFound {} => return .None }
+    }
+}
+
+/// The name of the app in this folder, from its `package.blood`.
+pub fn current_app() -> str needs { std.sys.Fs } fails { Failed } {
+    if !exists("package.blood")? || !exists("routes.blood")? {
+        fail Failed { message: "this folder isn't a Vein app: cd into one, or create one with vein new APP" }
+    }
+    for line in read("package.blood")?.lines() {
+        let parts = line.split("\"")
+        if parts.len() == 3 && std.text.trim(parts[0]) == "name:" && is_name(parts[1]) { return parts[1].clone() }
+    }
+    fail Failed { message: "package.blood has no name: line" }
+}
+
+/// `vein g model`: the model and the migration that creates its table.
+pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
+    let lines: str = ""
+    let blanks: str = ""
+    let permits: str = ""
+    let validations: str = ""
+    let columns: Vec<str> = ["id INTEGER PRIMARY KEY"]
+    let indexes: str = ""
+    for f in fields {
+        lines.push("    pub ${f.name}: ${f.blood_type()},\n")
+        blanks.push("            ${f.name}: ${f.blank()},\n")
+        permits.push("        p.set(\"${f.name}\", mut ${names.one}.${f.name})\n")
+        if f.kind is .Str && !f.optional {
+            validations.push("        errors.presence(\"${f.name}\", ${names.one}.${f.name})\n")
+        }
+        columns.push(f.column())
+        if f.kind is .References {
+            indexes.push("\nCREATE INDEX \"index_${names.many}_on_${f.name}\" ON \"${names.many}\"(\"${f.name}\");")
+        }
+    }
+    columns.push("created_at TEXT NOT NULL")
+    columns.push("updated_at TEXT NOT NULL")
+    p.create("models/${names.one}.blood", fill(MODEL, [
+        ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),
+        ("fields", lines), ("blanks", blanks), ("permits", permits), ("validations", validations),
+    ]))?
+    let table = "CREATE TABLE \"${names.many}\" (\n    ${std.text.join(columns, ",\n    ")}\n);$indexes"
+    plan_migration(mut p, "create_${names.many}", table, now)?
+}
+
+/// `vein g migration`: one more entry in `db/migrations.blood`.
+pub fn plan_migration(mut p: Plan, name: str, statement: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+    if !is_name(name) { fail bad_name(name) }
+    let path = "db/migrations.blood"
+    // Two migrations in one second, or a clock set back, must still sort after the last one.
+    if statement.contains("\"##") { fail Failed { message: "the SQL can't contain \"##" } }
+    let version = std.num.max(now, last_version(read(path)?) + 1)
+    let entry = fill(MIGRATION, [("version", "$version"), ("name", name.clone()), ("sql", statement.clone())])
+    p.insert(path, "migrations", entry)?
+}
+
+/// The highest `version: N` in a migrations file, or 0.
+priv fn last_version(source: str) -> i64 {
+    let top: i64 = 0
+    for line in source.lines() {
+        let after: Option<std.text.Pair> = try std.text.split_once(line, "version: ")
+        let .Some(pair) = after else { continue }
+        let digits = std.text.split_once(pair.after, ",") catch { NotFound {} => continue }
+        top = std.num.max(top, std.num.parse_i64(digits.before) ?? 0)
+    }
+    top
+}
+
+/// `vein g scaffold`: a model, its REST controller, routes and a test.
+pub fn plan_scaffold(mut p: Plan, app: str, names: Names, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
+    plan_model(mut p, app, names, fields, now)?
+    let samples = ["\"${f.name}\":${f.sample()}" for f in fields]
+    let is_child = fields.any { f => f.kind is .References && !f.optional }
+    let v = [
+        ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),
+        ("sample", std.text.join(samples, ",")),
+    ]
+    p.create("controllers/${names.many}.blood", fill(SCAFFOLD_CONTROLLER, v))?
+    p.create("tests/${names.many}_tests.blood", fill(if is_child { TEST_CHILD } else { TEST }, v))?
+    p.insert("routes.blood", "routes", "    r.resources(\"${names.many}\")\n")?
+    plan_dispatch(mut p, app, names.many)?
+}
+
+/// `vein g controller pages about contact`: a controller with plain `GET` actions.
+pub fn plan_controller(mut p: Plan, app: str, name: str, actions: [str]) needs { std.sys.Fs } fails { Failed } {
+    if !is_name(name) { fail bad_name(name) }
+    let arms: str = ""
+    let bodies: str = ""
+    let routes: str = ""
+    for action in actions {
+        if !is_name(action) || action == "call" { fail bad_name(action) }
+        arms.push("        \"$action\" => $action(c),\n")
+        bodies.push(fill(ACTION, [("action", action.clone()), ("many", name.clone())]))
+        routes.push("    r.get(\"/$name/$action\", \"$name#$action\")\n")
+    }
+    p.create("controllers/$name.blood", fill(CONTROLLER, [
+        ("app", app.clone()), ("many", name.clone()), ("arms", arms), ("actions", bodies),
+    ]))?
+    p.insert("routes.blood", "routes", routes)?
+    plan_dispatch(mut p, app, name)?
+}
+
+priv fn plan_dispatch(mut p: Plan, app: str, controller: str) needs { std.sys.Fs } fails { Failed } {
+    p.insert("main.blood", "controllers", "            \"$controller\" => $app.$controller.call(c)?,\n")?
+}

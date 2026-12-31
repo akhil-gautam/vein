@@ -1,0 +1,48 @@
+/// A row of `orders`.
+namespace store
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "orders")
+pub struct Order {
+    pub id: i64,
+    pub product_id: i64,
+    pub email: str,
+    pub quantity: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for Order {
+    fn blank() -> Order {
+        Order { id: 0, product_id: 0, email: "", quantity: 1, created_at: "", updated_at: "" }
+    }
+
+    /// `product_id` comes from the path, so a body can't set it.
+    fn assign(mut order: Order, mut p: vein.Params) {
+        p.set("email", mut order.email)
+        p.set("quantity", mut order.quantity)
+    }
+
+    fn validate(order: Order, mut errors: vein.Errors) {
+        errors.email("email", order.email)
+        errors.range("quantity", order.quantity, min: 1, max: 100)
+    }
+}
+
+/// Takes the stock and records the order together: if either fails, neither happens. `sql.InTx`
+/// sends every query below it through the open transaction, `vein.save` and `vein.create` included.
+pub fn place(order: Order) -> Order needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { take_and_record(order)? }
+    }?
+}
+
+priv fn take_and_record(order: Order) -> Order needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let product = on_sale().where_eq("id", order.product_id).first_or_fail()?
+    if product.stock < order.quantity {
+        fail vein.Error.Conflict { detail: "Only ${product.stock} left" }
+    }
+    product.stock -= order.quantity
+    let _ = vein.save(product)?
+    vein.create(order)?
+}

@@ -1,0 +1,6 @@
+/// `vein`: creates Vein apps and generates models, controllers and migrations.
+Package {
+    name: "vein_cli"
+    entry: "vein_cli.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

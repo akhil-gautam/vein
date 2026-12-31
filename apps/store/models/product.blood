@@ -1,0 +1,51 @@
+/// A row of `products`.
+namespace store
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "products")
+pub struct Product {
+    pub id: i64,
+    pub sku: str,
+    pub name: str,
+    pub price_cents: i64,
+    pub stock: i64,
+    pub archived: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl vein.Model for Product {
+    fn blank() -> Product {
+        Product {
+            id: 0,
+            sku: "",
+            name: "",
+            price_cents: 0,
+            stock: 0,
+            archived: false,
+            created_at: "",
+            updated_at: "",
+        }
+    }
+
+    /// The attributes a request may set. `archived` isn't one: it has its own action.
+    fn assign(mut product: Product, mut p: vein.Params) {
+        p.set("sku", mut product.sku)
+        p.set("name", mut product.name)
+        p.set("price_cents", mut product.price_cents)
+        p.set("stock", mut product.stock)
+    }
+
+    fn validate(product: Product, mut errors: vein.Errors) {
+        errors.presence("sku", product.sku)
+        errors.length("name", product.name, min: 2, max: 80)
+        errors.range("price_cents", product.price_cents, min: 1)
+        errors.range("stock", product.stock, min: 0)
+        errors.check("sku", !product.sku.contains(" "), "can't contain spaces")
+    }
+}
+
+/// A scope: products still on sale.
+pub fn on_sale() -> vein.Relation<Product> {
+    vein.from<Product>().where_eq("archived", false)
+}

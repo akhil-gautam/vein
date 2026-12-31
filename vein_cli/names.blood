@@ -1,0 +1,169 @@
+/// Names and fields: `BlogPost` to `blog_post` to `blog_posts`, and `title:str` to a column.
+namespace vein_cli
+
+/// Why a command stopped, in words for the terminal.
+pub struct Failed { pub message: str }
+
+/// The spellings of one model name.
+@derive(Eq, Show)
+pub struct Names {
+    /// `BlogPost`
+    pub model: str,
+    /// `blog_post`
+    pub one: str,
+    /// `blog_posts`
+    pub many: str,
+}
+
+/// Words Blood reserves, plus `id`, which every model already has.
+priv const RESERVED: [str; 63] = [
+    "all", "as", "assert", "break", "buf", "bundle", "catch", "const", "continue", "copy",
+    "default", "defer", "dyn", "else", "ensures", "enum", "errdefer", "extern", "fail", "fails",
+    "false", "fn", "for", "fork", "from", "id", "if", "impl", "in", "is",
+    "layer", "let", "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv",
+    "prop", "provide", "pub", "quote", "race", "recur", "region", "requires", "return", "scope",
+    "self", "service", "shareable", "simd", "struct", "test", "trait", "true", "try", "type",
+    "view", "where", "while",
+]
+
+/// Model names that would hide something the generated code uses.
+priv const TAKEN: [str; 11] = ["app", "box", "c", "errors", "map", "option", "p", "result", "set", "str", "vec"]
+
+/// Whether `s` is one of `words`.
+pub fn one_of(s: str, words: [str]) -> bool {
+    for word in words {
+        if word == s { return true }
+    }
+    false
+}
+
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether `s` is a plain `snake_case` name.
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || !is_lower(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_lower(b) || is_digit(b) || b == '_') { return false }
+    }
+    !one_of(s, RESERVED)
+}
+
+/// `BlogPost` as `blog_post`. Snake case stays as it is.
+pub fn snake(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_upper(b) && i > 0 && !is_upper(s.byte(i - 1)) && s.byte(i - 1) != '_' { out.push("_") }
+        out.push(std.text.ascii_lower_str(s[i..i + 1].clone()))
+    }
+    out
+}
+
+/// `blog_post` as `BlogPost`.
+pub fn pascal(s: str) -> str {
+    let out: str = ""
+    for part in s.split("_") {
+        if part.is_empty() { continue }
+        out.push(std.text.ascii_upper_str(part[0..1].clone()))
+        out.push(part[1..part.len()])
+    }
+    out
+}
+
+/// The regular English plural: `post` to `posts`, `category` to `categories`, `box` to `boxes`.
+pub fn plural(s: str) -> str {
+    if s.ends_with("y") && s.len() > 1 && !one_of(s[s.len() - 2..s.len() - 1], ["a", "e", "i", "o", "u"]) {
+        return "${s[0..s.len() - 1]}ies"
+    }
+    if s.ends_with("s") || s.ends_with("x") || s.ends_with("z") || s.ends_with("ch") || s.ends_with("sh") {
+        return "${s}es"
+    }
+    "${s}s"
+}
+
+/// Reads a model name in either case.
+pub fn Names.parse(raw: str) -> Names fails { Failed } {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !(is_lower(b) || is_upper(b) || is_digit(b) || b == '_') { fail bad_name(raw) }
+    }
+    let one = snake(raw)
+    if !is_name(one) || one_of(one, TAKEN) { fail bad_name(raw) }
+    Names { model: pascal(one), one: one.clone(), many: plural(one) }
+}
+
+priv fn bad_name(raw: str) -> Failed {
+    Failed { message: "\"$raw\" can't be a name: use letters, digits and _, start with a letter, and avoid reserved words" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Str, Int, Float, Bool, References }
+
+/// One column of a generated model.
+@derive(Eq, Show)
+pub struct Field {
+    /// The column: `title`, or `post_id` for `post:references`.
+    pub name: str,
+    pub kind: Kind,
+    pub optional: bool,
+    /// The table a `references` column points at, else empty.
+    pub table: str,
+}
+
+/// Reads `title:str`, `subtitle:str?` or `post:references`.
+pub fn Field.parse(raw: str) -> Field fails { Failed } {
+    let parts: Vec<str> = raw.split(":")
+    if parts.len() != 2 { fail Failed { message: "\"$raw\" isn't a field: write name:type, such as title:str" } }
+    let name = parts[0].clone()
+    if !is_name(name) || name == "created_at" || name == "updated_at" {
+        fail Failed { message: "\"$name\" can't be a field name: it is reserved, or not snake_case" }
+    }
+    let optional = parts[1].ends_with("?")
+    let type_name: str = if optional { parts[1][0..parts[1].len() - 1].clone() } else { parts[1].clone() }
+    let kind: Kind = match type_name {
+        "str" | "string" | "text" => .Str,
+        "int" | "integer" | "i64" => .Int,
+        "float" | "f64" => .Float,
+        "bool" | "boolean" => .Bool,
+        "references" | "belongs_to" => .References,
+        _ => fail Failed { message: "\"$type_name\" isn't a type: use str, int, float, bool or references" },
+    }
+    if kind is .References {
+        return Field { name: "${name}_id", kind, optional, table: plural(name) }
+    }
+    Field { name, kind, optional, table: "" }
+}
+
+pub fn Field.blood_type(f: Field) -> str {
+    let base: str = match f.kind { .Str => "str", .Int | .References => "i64", .Float => "f64", .Bool => "bool" }
+    if f.optional { "Option<$base>" } else { base }
+}
+
+/// The value the field has in `Model.blank`.
+pub fn Field.blank(f: Field) -> str {
+    if f.optional { return ".None" }
+    match f.kind { .Str => "\"\"", .Int | .References => "0", .Float => "0.0", .Bool => "false" }
+}
+
+/// The field's line in `CREATE TABLE`.
+pub fn Field.column(f: Field) -> str {
+    let base: str = match f.kind {
+        .Str => "TEXT",
+        .Int | .References => "INTEGER",
+        .Float => "REAL",
+        .Bool => "BOOLEAN",
+    }
+    let null: str = if f.optional { "" } else { " NOT NULL" }
+    let points: str = if f.kind is .References { " REFERENCES \"${f.table}\"(id)" } else { "" }
+    "\"${f.name}\" $base$null$points"
+}
+
+/// A valid JSON value for the field, for the generated test.
+pub fn Field.sample(f: Field) -> str {
+    match f.kind { .Str => "\"example\"", .Int | .References => "1", .Float => "1.5", .Bool => "true" }
+}

@@ -1,0 +1,88 @@
+/// Runs the generators on an in-memory file system.
+namespace vein_cli.tests
+
+fn vein(line: str) -> str needs { std.sys.Fs } fails { vein_cli.Failed, std.sys.IoError } {
+    vein_cli.run(line.split(" "), 20260101000000)?
+}
+
+/// The message `line` is refused with, or "" when it works.
+fn refusal(line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = vein(line)?; "" } catch { vein_cli.Failed { message } => message, _ => ? }
+}
+
+/// `vein new blog && cd blog`: `MemFs` has no `cd`, so the app's files move here instead.
+fn new_blog() needs { std.sys.Fs } fails { vein_cli.Failed, std.sys.IoError } {
+    let _ = vein("new blog")?
+    std.sys.Fs.make_dir_all("db")?
+    for file in ["package.blood", "main.blood", "routes.blood", "db/migrations.blood"] {
+        std.sys.Fs.rename("blog/$file", file)?
+    }
+}
+
+test "a new app depends on the release that created it" {
+    provide { std.sys.MemFs } {
+        assert vein("new blog")?.contains("create  blog/AGENTS.md")
+        let manifest = std.sys.Fs.read_text("blog/package.blood")?
+        assert manifest.contains("name: \"blog\"") && manifest.contains("tag: \"v${vein_cli.VERSION}\"")
+        for file in ["package.blood", "main.blood", "routes.blood", "AGENTS.md", "db/migrations.blood"] {
+            assert !std.sys.Fs.read_text("blog/$file")?.contains("{{")
+        }
+        assert vein("version")? == "vein ${vein_cli.VERSION}\n"
+    }
+}
+
+test "names are spelled the way each file needs them" {
+    let n = vein_cli.Names.parse("BlogPost")?
+    assert n.model == "BlogPost" && n.one == "blog_post" && n.many == "blog_posts"
+    assert vein_cli.Names.parse("blog_post")? == n
+    assert vein_cli.plural("category") == "categories"
+    assert vein_cli.plural("day") == "days"
+    assert vein_cli.plural("box") == "boxes"
+}
+
+test "a scaffold writes every file and hooks itself up" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        let out = vein("g scaffold post title:str order:int? author:references")?
+        assert out.contains("create  models/post.blood")
+        assert std.sys.Fs.read_text("routes.blood")?.contains("    r.resources(\"posts\")\n    // vein:routes")
+        assert std.sys.Fs.read_text("main.blood")?.contains("\"posts\" => blog.posts.call(c)?,")
+        let model = std.sys.Fs.read_text("models/post.blood")?
+        assert model.contains("pub order: Option<i64>,") && model.contains("pub author_id: i64,")
+        assert !model.contains("{{")
+        let schema = std.sys.Fs.read_text("db/migrations.blood")?
+        assert schema.contains("\"author_id\" INTEGER NOT NULL REFERENCES \"authors\"(id)")
+        assert !std.sys.Fs.read_text("controllers/posts.blood")?.contains("{{")
+    }
+}
+
+test "migrations made in the same second still get rising versions" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        let _ = vein("g model post title:str")?
+        let _ = vein("g model tag name:str")?
+        let schema = std.sys.Fs.read_text("db/migrations.blood")?
+        assert schema.contains("version: 20260101000000, name: \"create_posts\"")
+        assert schema.contains("version: 20260101000001, name: \"create_tags\"")
+    }
+}
+
+test "a refused command changes nothing" {
+    provide { std.sys.MemFs } {
+        assert refusal("g model post title:str")?.contains("isn't a Vein app")
+        let _ = vein("new shop")?
+        assert refusal("new shop")?.contains("already exists")
+        assert refusal("new ../evil")?.contains("can't be a name")
+        new_blog()?
+        assert refusal("new other")?.contains("already a Blood project")
+        assert refusal("g model post type:str")?.contains("can't be a field name")
+        assert refusal("g model option name:str")?.contains("can't be a name")
+        assert refusal("g model post title:blob")?.contains("isn't a type")
+        assert refusal("g model post title:str title:int")?.contains("twice")
+        let _ = vein("g model post title:str")?
+        let before = std.sys.Fs.read_text("routes.blood")?
+        assert refusal("g scaffold post title:str")?.contains("already exists")
+        assert std.sys.Fs.read_text("routes.blood")? == before
+        assert !std.sys.Fs.exists("controllers/posts.blood")?
+    }
+}

@@ -1,0 +1,134 @@
+/// What a controller action gets to work with: the request, its parameters and response helpers.
+namespace vein
+
+/// One request on its way to `controller#action`.
+pub struct Ctx {
+    pub request: view http.Request,
+    pub controller: str,
+    pub action: str,
+    priv names: Vec<str>,
+}
+
+/// The most rows a client may ask for with `?per_page=`.
+pub const MAX_PER_PAGE: u64 = 100
+
+/// Rows per page when the client doesn't say.
+pub const PER_PAGE: u64 = 25
+
+/// A page the client asked for with `?page=2&per_page=50`. Pages count from 1.
+@derive(Copy, Eq, Show)
+pub struct Page {
+    pub number: u64 = 1,
+    pub size: u64 = PER_PAGE,
+}
+
+/// The path parameter `name`, such as `post_id` in `/posts/{post_id}/comments`.
+pub fn Ctx.param(c: Ctx, name: str) -> Option<str> {
+    for i in 0..c.names.len() {
+        if c.names[i] == name { return c.request.param(i) }
+    }
+    .None
+}
+
+/// The path parameter `name` as a record id. Anything but a positive integer can't name a
+/// record, so it answers 404.
+pub fn Ctx.id(c: Ctx, name: str = "id") -> i64 fails { Error } {
+    let raw: str = c.param(name) ?? ""
+    let id: Option<i64> = try std.num.parse_i64(raw)
+    match id {
+        .Some(n) if n > 0 => n,
+        _ => fail Error.NotFound { detail: "No record has this id" },
+    }
+}
+
+/// The query-string value `name`, percent-decoded. `.None` when it is missing or malformed.
+pub fn Ctx.query(c: Ctx, name: str) -> Option<str> {
+    let raw: str = std.bytes.to_str(c.request.query()) ?? ""
+    let value: Option<str> = try std.url.query_param(raw, name)
+    value
+}
+
+/// The JSON object in the body. With `c.params("post")`, both `{"title": ..}` and Rails'
+/// `{"post": {"title": ..}}` work.
+pub fn Ctx.params(c: Ctx, root: str = "") -> Params fails { Error } {
+    let p = Params.parse(c.request.body_bytes())?
+    if root.is_empty() { p } else { p.unwrap(root) }
+}
+
+/// The page from `?page=` and `?per_page=`, at most `MAX_PER_PAGE` rows long.
+pub fn Ctx.page(c: Ctx) -> Page fails { Error } {
+    let number = c.positive("page", 1)?
+    let size = c.positive("per_page", PER_PAGE)?
+    Page { number, size: std.num.min(size, MAX_PER_PAGE) }
+}
+
+priv fn Ctx.positive(c: Ctx, name: str, default: u64) -> u64 fails { Error } {
+    let .Some(raw) = c.query(name) else { return default }
+    let n: Option<u64> = try std.num.parse_u64(raw)
+    match n {
+        // The upper bound keeps `page * per_page` far from overflowing.
+        .Some(v) if v > 0 && v <= 1_000_000_000 => v,
+        _ => fail Error.BadRequest { detail: "`$name` must be a positive integer" },
+    }
+}
+
+/// The column in `?sort=title` or `?sort=-title`, if it is one of `allowed`, else `default`.
+pub fn Ctx.sort(c: Ctx, allowed: [str], default: str) -> str fails { Error } {
+    let .Some(raw) = c.query("sort") else { return default.clone() }
+    let column: str = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+    for name in allowed {
+        if name == column { return raw }
+    }
+    fail Error.BadRequest { detail: "Can't sort by `$column`" }
+}
+
+/// Lets the request through only with `Authorization: Bearer <expected>`. An empty `expected`
+/// refuses everyone, so a missing secret can't open an endpoint.
+pub fn Ctx.require_token(c: Ctx, expected: str) fails { Error } {
+    let given: str = c.request.bearer() ?? ""
+    let secret = std.Redacted.new(expected.clone())
+    if expected.is_empty() || !secret.eq_str(given) {
+        fail Error.Unauthorized { detail: "A valid bearer token is required" }
+    }
+}
+
+/// `value` as JSON with `status`: `c.render(201, post)`.
+pub fn Ctx.render<T: std.Json>(_c: Ctx, status: u16, value: T) -> http.Response {
+    http.Response.json(status, value)
+}
+
+/// 204 with no body, for `destroy`.
+pub fn Ctx.no_content(_c: Ctx) -> http.Response { http.Response.no_content() }
+
+/// 201 with `Location: <path>/<id>`, for `create`.
+pub fn Ctx.created<T: std.Json>(c: Ctx, value: T, id: i64) -> http.Response {
+    let path: str = std.bytes.to_str(c.request.path()) ?? ""
+    http.Response.json(201, value).with_header("Location", "$path/$id")
+}
+
+/// One page of `rows` as a JSON array. `X-Total-Count` has the number of rows on all pages, and
+/// `Link` has the URLs of the previous and next page.
+pub fn Ctx.paginate<T: sql.Table + sql.Row + std.Json>(c: Ctx, move rows: Relation<T>) -> http.Response
+    needs { sql.Db }
+    fails { Error, sql.Error }
+{
+    let page = c.page()?
+    let total: u64 = rows.count()?.to_u64()
+    let items: Vec<T> = rows.limit(page.size).offset((page.number - 1) * page.size).all()?
+    let links: Vec<str> = []
+    if page.number > 1 { links.push("<${c.page_url(page.number - 1)}>; rel=\"prev\"") }
+    if page.number * page.size < total { links.push("<${c.page_url(page.number + 1)}>; rel=\"next\"") }
+    let res = http.Response.json(200, items).with_header("X-Total-Count", "$total")
+    if links.is_empty() { res } else { res.with_header("Link", std.text.join(links, ", ")) }
+}
+
+/// This request's URL with `page` replaced.
+priv fn Ctx.page_url(c: Ctx, page: u64) -> str {
+    let raw: str = std.bytes.to_str(c.request.query()) ?? ""
+    let kept: Vec<str> = [part.clone() for part in raw.split("&") if !part.is_empty() && !part.starts_with("page=")]
+    kept.push("page=$page")
+    "${std.bytes.to_str(c.request.path()) ?? ""}?${std.text.join(kept, "&")}"
+}
+
+/// The failure for a route whose action no controller handles: the last arm of a `match`.
+pub fn Ctx.no_action(c: Ctx) -> Error { Error.NoAction { name: "${c.controller}#${c.action}" } }

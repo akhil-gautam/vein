@@ -1,0 +1,144 @@
+/// ActiveRecord-style persistence over `sql.Db`.
+///
+/// A model is a struct with an `id: i64` key and `@derive(sql.Table, sql.Params, std.Json)`, plus
+/// an `impl vein.Model`. `created_at` and `updated_at` fields of type `str` are kept up to date
+/// without being asked, as in Rails.
+namespace vein
+
+/// What Vein needs to know about a model beyond its columns.
+pub trait Model {
+    /// A new record before any attribute is assigned. Its `id` is `0`: not saved yet.
+    fn blank() -> Self
+    /// Copies the permitted attributes from a request: `p.set("title", mut post.title)`.
+    fn assign(mut record: Self, mut p: Params)
+    /// Adds a message for everything that keeps `record` from being saved.
+    fn validate(record: Self, mut errors: Errors)
+}
+
+/// The UTC time as RFC 3339 text with microseconds, the format of `created_at` and `updated_at`.
+pub fn timestamp() -> str needs { std.sys.Clock } {
+    fixed_micros(std.time.format_rfc3339(std.sys.Clock.wall()))
+}
+
+/// Gives RFC 3339 `text` exactly six fraction digits, so timestamps sort as text the way they
+/// sort in time: `format_rfc3339` drops trailing zeros, and `"Z"` sorts after every digit.
+pub fn fixed_micros(text: str) -> str {
+    let out: str = text[0..19].clone()
+    out.push(".")
+    for i in 20..26 {
+        let is_digit = i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9'
+        out.push(if is_digit { text[i..i + 1] } else { "0" })
+    }
+    out.push("Z")
+    out
+}
+
+/// Fails with `Error.Invalid` unless `record` passes `Model.validate`.
+pub fn validate<T: Model>(record: T) fails { Error } {
+    let errors = Errors.new()
+    Model.validate(record, mut errors)
+    if !errors.is_empty() { fail Error.Invalid { errors } }
+}
+
+/// Assigns `p` to `record`, then validates it. Type errors and validation errors arrive together.
+pub fn assign<T: Model>(mut record: T, mut p: Params) fails { Error } {
+    Model.assign(mut record, mut p)
+    let errors = p.errors()
+    let invalid = Errors.new()
+    Model.validate(record, mut invalid)
+    // A field of the wrong type kept its old value, so what `validate` says about it is noise.
+    for item in invalid.items {
+        if !p.errors.has(item.field) { errors.add(item.field, item.message) }
+    }
+    if !errors.is_empty() { fail Error.Invalid { errors } }
+}
+
+/// Builds a valid, unsaved `T` from a request.
+pub fn build<T: Model + std.Storable>(mut p: Params) -> T fails { Error } {
+    let record: T = Model.blank<T>()
+    assign(mut record, mut p)?
+    record
+}
+
+/// Validates and inserts `record`, and returns it as the database stored it.
+pub fn create<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T
+    needs { sql.Db, std.sys.Clock }
+    fails { Error, sql.Error }
+{
+    validate(record)?
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = sql.Params.encode_params(record)?
+    let key: str = sql.Table.pk_column<T>()
+    let now = timestamp()
+    let names: Vec<sql.Query> = []
+    let holes: Vec<sql.Query> = []
+    for i in 0..columns.len() {
+        if columns[i] == key && values[i] is .Int(0) { continue }
+        names.push(sql.ident(columns[i]))
+        let value: sql.Val = if is_timestamp(columns[i]) { sql.text(now) } else { values[i].clone() }
+        holes.push(sql.bind(value))
+    }
+    let into = sql.join_queries(names, ", ")
+    let row = sql.join_queries(holes, ", ")
+    let table: sql.Query = sql.Table.table<T>()
+    let all: sql.Query = sql.Table.cols<T>()
+    sql"INSERT INTO $table ($into) VALUES ($row) RETURNING $all".returning_one<T>()?
+}
+
+/// Validates `record` and writes every column but `created_at` to its row. Fails with
+/// `Error.NotFound` when the row is gone.
+pub fn save<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T
+    needs { sql.Db, std.sys.Clock }
+    fails { Error, sql.Error }
+{
+    validate(record)?
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = sql.Params.encode_params(record)?
+    let key: str = sql.Table.pk_column<T>()
+    let update = sql.Update.new(sql.Table.table_name<T>())?
+    for i in 0..columns.len() {
+        if columns[i] == key {
+            update.where_eq(key, values[i].clone())?
+        } else if columns[i] == "updated_at" {
+            update.set("updated_at", sql.text(timestamp()))?
+        } else if columns[i] != "created_at" {
+            update.set(columns[i], values[i].clone())?
+        }
+    }
+    update.returning(columns)?
+    let saved: Option<T> = update.returning_opt<T>()?
+    let .Some(out) = saved else { fail not_found<T>() }
+    out
+}
+
+/// Deletes the row `id`, or fails with `Error.NotFound`.
+pub fn destroy<T: sql.Table>(id: i64) needs { sql.Db } fails { Error, sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let key = sql.ident(sql.Table.pk_column<T>())
+    let gone = sql"DELETE FROM $table WHERE $key = $id".exec()?
+    if gone == 0 { fail not_found<T>() }
+}
+
+/// The record `id`, or `Error.NotFound`, which answers 404.
+pub fn find<T: sql.Table + sql.Row>(id: i64) -> T needs { sql.Db } fails { Error, sql.Error } {
+    from<T>().where_eq(sql.Table.pk_column<T>(), id).first_or_fail()?
+}
+
+/// The first record whose `column` is `value`.
+pub fn find_by<T: sql.Table + sql.Row, V: sql.ToVal>(column: str, value: V) -> Option<T>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    from<T>().where_eq(column, value).first()?
+}
+
+/// Every record, by id.
+pub fn all<T: sql.Table + sql.Row>() -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    from<T>().all()?
+}
+
+priv fn is_timestamp(column: str) -> bool { column == "created_at" || column == "updated_at" }
+
+priv fn not_found<T: sql.Table>() -> Error {
+    Error.NotFound { detail: "No such record in ${sql.Table.table_name<T>()}" }
+}

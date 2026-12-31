@@ -1,0 +1,87 @@
+/// `vein`: creates Vein apps and generates models, controllers and migrations.
+namespace vein_cli
+
+priv const USAGE: str = """
+usage: vein <command>
+
+  new APP                                 create a project in the folder APP
+
+Inside a project:
+  g scaffold NAME [FIELD:TYPE ...]        model, migration, REST controller, routes and test
+  g model NAME [FIELD:TYPE ...]           model and migration
+  g controller NAME [ACTION ...]          controller with GET actions
+  g migration NAME "SQL"                  one more migration
+
+  version                                 print this program's version
+
+types: str, int, float, bool, references. Add ? for an optional field: subtitle:str?
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            std.sys.Stdio.write_out(run(std.os.args(), version_now())?)?
+            0
+        } catch {
+            Failed { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: $path: ${std.text.show(kind)}")
+                1
+            },
+        }
+    }
+}
+
+/// The UTC time as a migration version: `20261231193400`.
+priv fn version_now() -> i64 needs { std.sys.Clock } {
+    let digits: str = ""
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    for i in 0..19 {
+        let b = now.byte(i)
+        if is_digit(b) { digits.push(now[i..i + 1]) }
+    }
+    std.num.parse_i64(digits) ?? 0
+}
+
+/// Runs one command and returns what to print.
+pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    if words.is_empty() || words[0] == "help" || words[0] == "--help" { return USAGE }
+    if words[0] == "version" || words[0] == "--version" { return "vein $VERSION\n" }
+    if words[0] == "new" {
+        if words.len() != 2 { fail Failed { message: "usage: vein new APP" } }
+        let created = plan_app(words[1])?.write()?
+        let app = words[1].clone()
+        return "$created\nNext:\n  cd $app\n  blood pkg lock\n  vein g scaffold post title:str body:str\n  blood run $app.main -- db:migrate\n  blood run $app.main\n"
+    }
+    if words[0] != "g" && words[0] != "generate" { fail Failed { message: "there is no command \"${words[0]}\": see vein help" } }
+    if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|migration NAME ..." } }
+    let target = current_app()?
+    let rest: Vec<str> = words.slice(3, words.len())
+    let p = Plan.new()
+    match words[1] {
+        "scaffold" => plan_scaffold(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, now)?,
+        "model" => plan_model(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, now)?,
+        "controller" => plan_controller(mut p, target, words[2], rest)?,
+        "migration" => {
+            if rest.len() != 1 { fail Failed { message: "usage: vein g migration NAME \"SQL\"" } }
+            plan_migration(mut p, words[2], rest[0], now)?
+        },
+        _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller or migration" },
+    }
+    p.write()?
+}
+
+priv fn parse_fields(raw: [str]) -> Vec<Field> fails { Failed } {
+    let out: Vec<Field> = []
+    for text in raw {
+        let f = Field.parse(text)?
+        for other in out {
+            if other.name == f.name { fail Failed { message: "the field ${f.name} is there twice" } }
+        }
+        out.push(f)
+    }
+    out
+}

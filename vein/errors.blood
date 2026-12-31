@@ -1,0 +1,121 @@
+/// Failures a controller may raise, and per-attribute validation messages.
+namespace vein
+
+/// One validation message about one attribute.
+@derive(Eq, Show)
+pub struct FieldError {
+    pub field: str,
+    pub message: str,
+}
+
+/// Validation messages collected by `Model.validate` and `Params.set`, in the order added.
+@derive(Eq, Show)
+pub struct Errors {
+    pub items: Vec<FieldError> = [],
+}
+
+pub fn Errors.new() -> Errors { Errors {} }
+
+pub fn Errors.is_empty(e: Errors) -> bool { e.items.len() == 0 }
+
+pub fn Errors.len(e: Errors) -> u64 { e.items.len() }
+
+/// Whether any message is about `field`.
+pub fn Errors.has(e: Errors, field: str) -> bool {
+    for item in e.items {
+        if item.field == field { return true }
+    }
+    false
+}
+
+/// Records `message` about `field`: `errors.add("title", "is reserved")`.
+pub fn Errors.add(mut e: Errors, field: str, message: str) {
+    e.items.push(FieldError { field: field.clone(), message: message.clone() })
+}
+
+/// Everything a controller can stop with. Vein renders each as `application/problem+json`:
+///
+/// | Error | Status |
+/// |---|---|
+/// | `BadRequest` | 400 |
+/// | `Unauthorized` | 401 |
+/// | `Forbidden` | 403 |
+/// | `NotFound` | 404 |
+/// | `Conflict` | 409 |
+/// | `Invalid` | 422, with an `errors` object |
+/// | `NoAction` | 500: a route names an action that no controller handles |
+@derive(Eq, Show)
+pub enum Error {
+    BadRequest { detail: str },
+    Unauthorized { detail: str },
+    Forbidden { detail: str },
+    NotFound { detail: str },
+    Conflict { detail: str },
+    Invalid { errors: Errors },
+    NoAction { name: str },
+}
+
+/// Body of an error response: RFC 9457 problem details plus an `errors` object.
+@derive(std.Json)
+priv struct ProblemBody {
+    status: u16,
+    title: str,
+    @std.Json(omit_empty: true) detail: str = "",
+    @std.Json(omit_empty: true) errors: Option<std.json.Value> = .None,
+}
+
+/// Groups messages by field: `{"title": ["can't be blank"]}`.
+priv fn errors_object(e: Errors) -> std.json.Value {
+    let o = std.json.object()
+    let seen: Vec<str> = []
+    for item in e.items {
+        if seen.contains(item.field) { continue }
+        seen.push(item.field.clone())
+        let messages: Vec<std.json.Value> = []
+        for other in e.items {
+            if other.field == item.field { messages.push(std.json.Value.Str { value: other.message.clone() }) }
+        }
+        o.push(item.field, std.json.Value.List { items: messages.items })
+    }
+    o.finish()
+}
+
+priv fn problem(status: u16, title: str, detail: str) -> http.Response {
+    http.Response.problem_json(status, ProblemBody { status, title: title.clone(), detail: detail.clone() })
+}
+
+/// The response for a failure raised by a controller or a model.
+pub fn Error.to_response(e: Error) -> http.Response {
+    match e {
+        .BadRequest { detail } => problem(400, "Bad Request", detail),
+        .Unauthorized { detail } => problem(401, "Unauthorized", detail).with_header("WWW-Authenticate", "Bearer"),
+        .Forbidden { detail } => problem(403, "Forbidden", detail),
+        .NotFound { detail } => problem(404, "Not Found", detail),
+        .Conflict { detail } => problem(409, "Conflict", detail),
+        .Invalid { errors } => http.Response.problem_json(422, ProblemBody {
+            status: 422,
+            title: "Unprocessable Content",
+            detail: "Validation failed",
+            errors: .Some(errors_object(errors)),
+        }),
+        .NoAction { .. } => problem(500, "Internal Server Error", ""),
+    }
+}
+
+/// The response for a database failure. It never says more than the status does: the cause goes
+/// to the log.
+pub fn database_response(e: sql.Error) -> http.Response {
+    match e {
+        .UniqueViolation => problem(409, "Conflict", "A record with these values already exists"),
+        .ForeignKeyViolation => problem(409, "Conflict", "A related record is missing or still in use"),
+        .Constraint => problem(422, "Unprocessable Content", "A database constraint failed"),
+        .NotFound => problem(404, "Not Found", ""),
+        .Busy | .Timeout => problem(503, "Service Unavailable", "The database is busy").with_header("Retry-After", "1"),
+        _ => problem(500, "Internal Server Error", ""),
+    }
+}
+
+/// Whether `e` is the server's fault, so its cause belongs in the error log.
+priv fn is_server_fault(e: sql.Error) -> bool {
+    !(e is .UniqueViolation | .ForeignKeyViolation | .Constraint | .NotFound)
+}

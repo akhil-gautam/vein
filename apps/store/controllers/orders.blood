@@ -1,0 +1,32 @@
+/// Orders of one product: every path here starts with `/products/{product_id}`.
+namespace store.orders
+
+/// What a client sees of an order: no email address.
+@derive(std.Json)
+pub struct Summary {
+    pub id: i64,
+    pub quantity: i64,
+    pub placed_at: str,
+}
+
+pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let product = vein.find<store.Product>(c.id("product_id")?)?
+    match c.action {
+        "index" => {
+            let orders = vein.from<store.Order>().where_eq("product_id", product.id).order("-id").limit(50).all()?
+            c.render(200, [summary(o) for o in orders])
+        },
+        "create" => {
+            let p = c.params("order")?
+            let draft = vein.build<store.Order>(mut p)?
+            draft.product_id = product.id
+            let order = store.place(draft)?
+            c.created(summary(order), order.id)
+        },
+        _ => fail c.no_action(),
+    }
+}
+
+priv fn summary(o: store.Order) -> Summary {
+    Summary { id: o.id, quantity: o.quantity, placed_at: o.created_at.clone() }
+}
