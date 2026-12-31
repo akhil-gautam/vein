@@ -1,4 +1,9 @@
-# Vein
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/vein-logo-dark.svg">
+  <img src="assets/vein-logo-light.svg" height="72" alt="Vein">
+</picture>
+</h1>
 
 A Rails-like framework for JSON REST APIs, written in [Blood](https://github.com/anomalyco/blood).
 
@@ -124,6 +129,10 @@ There are two example apps: [`apps/blog`](apps/blog) is exactly what the generat
 - **SQLite.** Generated apps use it, and it's the only database Vein is tested on.
 - **Integer ids**, and migrations that only go forward.
 - **Not included:** callbacks, associations as methods, background jobs, mailers, user accounts, file uploads and code reloading.
+
+## Logo
+
+[Download the logo](assets/README.md) for articles, talks and "Built with Vein" links.
 
 ## License
 

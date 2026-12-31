@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Vein">
+  <title>Vein</title>
+  <rect width="512" height="512" rx="0" fill="#d3172e"/><g transform="translate(-5.12 -5.12) scale(1.02)"><path d="M256 60C256 60 108 220 108 316A148 148 0 0 0 404 316C404 220 256 60 256 60Z" fill="#fff"/><path d="M192 262L256 382L320 262" fill="none" stroke="#d3172e" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/></g>
+</svg>

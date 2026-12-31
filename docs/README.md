@@ -1,3 +1,5 @@
+<img src="../assets/vein-icon.svg" width="64" alt="">
+
 # Vein documentation
 
 New here? Follow [Getting started](getting-started.md). Coming from Rails? Keep [Vein for Rails developers](rails.md) open next to it.

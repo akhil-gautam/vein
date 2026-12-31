@@ -13,6 +13,7 @@ Blood is too new for you to know from training. Read `blood guide` first, and us
 | `apps/blog/` | Exactly what the generators write, except `package.blood`, which uses the Vein in this repository. Don't edit it by hand: change the templates and regenerate |
 | `apps/store/` | A handwritten example. The docs quote it |
 | `docs/` | Guides for people, plus `agents.md` for agents building apps |
+| `assets/` | The logo. After changing a file, rebuild `vein-logo.zip`: `cd assets && rm vein-logo.zip && zip -X vein-logo.zip *.svg *.png *.ico` |
 | `scripts/e2e.sh` | Creates, builds and calls a new app, the way a user would |
 
 [docs/architecture.md](docs/architecture.md) explains how a request flows and which file does what.
