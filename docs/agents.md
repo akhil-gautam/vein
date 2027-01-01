@@ -1,6 +1,6 @@
 # Vein reference for AI agents
 
-The API of Vein 0.2.0, a Rails-like framework for JSON REST APIs in Blood 0.0.28. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
+The API of Vein 0.2.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
 
 Blood is a new language and Vein a new framework. Your training data probably has neither, so don't fill gaps from Rust, Ruby or Rails. If something isn't here, look it up:
 

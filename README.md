@@ -30,7 +30,7 @@ $ curl -X POST localhost:3000/products -d '{"name":"","price":"free"}'
 
 ## Install
 
-Vein runs on macOS (Apple silicon) and Linux (x86-64 and arm64). You need git, and on macOS the Xcode Command Line Tools (`xcode-select --install`).
+Vein runs on macOS (Apple silicon) and Linux (x86-64 and arm64). You need git, and a C compiler: on macOS the Xcode Command Line Tools (`xcode-select --install`), on Linux Clang 18 or newer.
 
 1. Install Blood:
 
@@ -129,7 +129,7 @@ There are two example apps: [`apps/blog`](apps/blog) is exactly what the generat
 
 ## Limits
 
-- **Pre-alpha language.** Each Vein release works with one Blood version. This one needs 0.0.28.
+- **Pre-alpha language.** Each Vein release works with one Blood version. This one needs 0.0.30.
 - **JSON only.** There are no views, forms, sessions, cookies or assets.
 - **A crash costs more than one request.** A mistake such as reading past the end of a list ends the server process. Vein replaces it within milliseconds, but the other requests in that process are lost.
 - **No TLS.** Put Caddy, nginx or a load balancer in front.

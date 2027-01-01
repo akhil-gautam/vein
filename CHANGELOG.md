@@ -6,6 +6,7 @@ Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor versi
 
 Made for production traffic, and ActiveRecord's features on PostgreSQL. [ActiveRecord, section by section](docs/activerecord.md) lists them, and what's missing.
 
+- **Blood 0.0.30** instead of 0.0.28.
 - **All CPUs:** requests run on many threads, and on Linux in several processes. Set `WORKERS` and `PROCESSES`.
 - **Fair turns:** each worker first answers whoever has waited longest, so no connection is always last.
 - **Crashes:** a supervisor restarts a server process that dies. SIGHUP replaces them one at a time, for a release without a restart.
@@ -35,7 +36,7 @@ Made for production traffic, and ActiveRecord's features on PostgreSQL. [ActiveR
 
 ### Upgrading
 
-1. In `package.blood`, change the tag to `v0.2.0` and remove the `log` line. Run `blood pkg lock`.
+1. Run `blood update`. In `package.blood`, change `toolchain` to `0.0.30` and the tag to `v0.2.0`, and remove the `log` line. Run `blood pkg lock`.
 2. In `main.blood`, provide `std.tasks.PoolTasks` after `std.sys.Host`, replace `std.Log.Null, log.Stderr(format: .Auto)` with `vein.Log(.{})`, and open SQLite with `sql.sqlite.Open(path, readers: vein.workers())`.
 3. Add an index for every column your controllers pass to `c.sort`, `created_at` included.
 4. If you read `X-Total-Count`: it's missing when a list has more than 10,000 rows, and later pages answer 400.

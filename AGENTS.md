@@ -58,6 +58,7 @@ Run all of them before you call a change done. `blood test` doesn't cover what o
 - A trap, such as an index out of bounds, ends the process, not the request.
 - In a transaction, model functions only join in under `provide { sql.InTx(tx.id()) }`.
 - A test in `vein/` can't provide `std.sys.Host` or a `.Live` layer: an app that depends on Vein checks that test too, and refuses it. Use the `.Test` and `std.sim` layers, and put a test that needs SQLite in `vein/vein_tests.blood`. Only `scripts/e2e.sh` notices.
+- `std.os.from_raw` needs `std.os.Libc`, and so `.Ffi`, which every user would have to approve. In a test, make up a descriptor with `std.os.Fd.virtual`.
 - `blood test` shows what a test prints only when the test fails.
 - Blood has no `println`. Use `std.sys.Stdio.eprintln`.
 - `std.path.parent("main.blood")` is an empty string, not a failure.

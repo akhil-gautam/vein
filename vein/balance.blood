@@ -52,16 +52,22 @@ priv layer FairNet(workers: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock
     ..
 }
 
+/// A descriptor that no system knows, for tests.
+priv fn pretend(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.io_of(std.os.EBADF, "") }
+    fd
+}
+
 /// Connections waiting to be accepted, as descriptors that were never opened.
 priv layer Waiting: std.sys.Net needs { std.sys.Net } {
-    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd { std.os.from_raw(1_000_000) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { pretend(1)? }
     fn close(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
     ..
 }
 
 /// Whether this worker takes a connection that waits.
 priv fn takes() -> bool needs { std.sys.Net } {
-    let listener = std.os.from_raw(1_000_001)
+    let .Some(listener) = std.os.Fd.virtual(2) else { return false }
     defer { let _ = std.os.into_raw(move listener) }
     try {
         let fd = std.sys.Net.accept_nonblocking(listener)?

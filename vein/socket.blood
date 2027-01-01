@@ -96,15 +96,24 @@ priv fn blank_times() -> Vec<std.sync.Atomic<u64>> {
     times
 }
 
+/// Where the lists keep `fd`, if its number is small enough. The simulated descriptors of tests have
+/// numbers of their own.
+@inline
+priv fn place(fd: std.os.Fd) -> Option<u64> {
+    let raw = fd.borrow().raw_fd()
+    if raw < 0 {
+        return match fd.borrow().virtual_id() { .Some(id) if id.to_u64() < TRACKED => .Some(id.to_u64()), _ => .None }
+    }
+    if raw.to_u64() < TRACKED { .Some(raw.to_u64()) } else { .None }
+}
+
 priv fn time_of(times: Vec<std.sync.Atomic<u64>>, fd: std.os.Fd) -> u64 {
-    let n = fd.borrow().raw_fd().to_i64()
-    if n < 0 || n >= TRACKED.to_i64() { return 0 }
-    times[n.to_u64()].load(.Relaxed)
+    let .Some(i) = place(fd) else { return 0 }
+    times[i].load(.Relaxed)
 }
 
 priv fn note_time(times: Vec<std.sync.Atomic<u64>>, fd: std.os.Fd, at: u64) {
-    let n = fd.borrow().raw_fd().to_i64()
-    if n >= 0 && n < TRACKED.to_i64() { times[n.to_u64()].store(at, .Relaxed) }
+    if place(fd) is .Some(i) { times[i].store(at, .Relaxed) }
 }
 
 /// Whether the program opened it and it doesn't block.
@@ -114,19 +123,17 @@ priv fn is_open(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd) -> bool {
 }
 
 priv fn state_of(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd) -> u8 {
-    let n = fd.borrow().raw_fd().to_i64()
-    if n < 0 || n >= TRACKED.to_i64() { return PLAIN }
-    states[n.to_u64()].load(.Relaxed)
+    let .Some(i) = place(fd) else { return PLAIN }
+    states[i].load(.Relaxed)
 }
 
 priv fn mark(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd, state: u8) {
-    let n = fd.borrow().raw_fd().to_i64()
-    if n >= 0 && n < TRACKED.to_i64() { states[n.to_u64()].store(state, .Relaxed) }
+    if place(fd) is .Some(i) { states[i].store(state, .Relaxed) }
 }
 
 /// A server that has always answered already. Its connections are numbers that were never opened.
 priv layer Answering: std.sys.Net needs { std.sys.Net } {
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd { std.os.from_raw(4000) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { pretend(4000)? }
     fn set_nonblocking(_fd: std.os.Fd, _on: bool) {}
     fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 { a.len() + b.len() }
     fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 {
@@ -178,7 +185,7 @@ test "a read that finds nothing is left out, and only on a connection that doesn
                 assert reads(fd)
             }
             // A connection that somebody else opened to us.
-            let client = std.os.from_raw(3999)
+            let client = pretend(3999)?
             defer { let _ = std.os.into_raw(move client) }
             std.sys.Net.set_nonblocking(client, true)?
             asks(client)?

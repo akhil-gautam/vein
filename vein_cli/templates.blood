@@ -37,7 +37,7 @@ pub const SQLITE_GRANTS: str = r##"        Grant { via: ["http", "tls"], source:
 pub const POSTGRES_DEPS: str = r##"        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "crypto", source: .Blood }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
 "##

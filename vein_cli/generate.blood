@@ -53,7 +53,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Failed } {
 pub const VERSION: str = "0.2.0"
 
 /// The Blood release Vein is built and tested with.
-priv const TOOLCHAIN: str = "0.0.28"
+priv const TOOLCHAIN: str = "0.0.30"
 
 priv const REPOSITORY: str = "https://github.com/akhil-gautam/vein.git"
 

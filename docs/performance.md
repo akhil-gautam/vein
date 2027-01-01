@@ -12,7 +12,7 @@
 
 ## Vein and Axum on PostgreSQL
 
-[Axum](https://github.com/tokio-rs/axum) is one of the fastest Rust frameworks. Both programs sent the same SQL to the same PostgreSQL 18, from a table with 1 million rows, and answered with the same JSON. Axum used tokio-postgres, deadpool and mimalloc. Both were built with full link-time optimization, and neither logged requests. 128 clients, everything on one Apple M5 laptop with 10 cores. Vein ran 10 workers. Medians of 7 rounds of 4 seconds that took turns, with no other program busy.
+[Axum](https://github.com/tokio-rs/axum) is one of the fastest Rust frameworks. Both programs sent the same SQL to the same PostgreSQL 18, from a table with 1 million rows, and answered with the same JSON. Axum used tokio-postgres, deadpool and mimalloc. Both were built with full link-time optimization, and neither logged requests. 128 clients, everything on one Apple M5 laptop with 10 cores. Vein ran 10 workers. Medians of 7 rounds of 4 seconds that took turns, with no other program busy. This was on Blood 0.0.28. In a shorter comparison, 0.0.30 answered 3% more on the history and about as much on the others.
 
 With 10 database connections, one per core:
 
