@@ -29,7 +29,8 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
-      - run: blood test
+      # CI runs the others, with a database.
+      - run: blood test --skip-tag postgres
       - name: Build
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -69,6 +70,7 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
           # This version's section of the changelog.
-          awk -v start="## $version " 'index($0, start) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          awk -v start="## $version " 'index($0, start) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md |
+            sed "s|](docs/|](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/|g" > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no notes for $version"; exit 1; }
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Vein $version" --notes-file notes.md

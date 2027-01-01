@@ -2,7 +2,7 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
-## 0.2.0 - Unreleased
+## 0.2.0 - 2027-01-01
 
 Made for production traffic, and ActiveRecord's features on PostgreSQL. [ActiveRecord, section by section](docs/activerecord.md) lists them, and what's missing.
 
