@@ -7,7 +7,7 @@ Tests send requests straight to your app, with no server, no sockets and no data
 namespace blog.posts
 
 test "a post needs a title" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let res = vein.request(.Post, "/posts", body: r#"{"title":"","body":"Hi"}"#)
         assert res.status == 422
         assert vein.body_text(res).contains("can't be blank")
@@ -27,7 +27,7 @@ Each test builds its own world:
 | `std.sys.Clock.Test` | A clock that doesn't depend on the real time |
 | `std.sys.Random.Fixed` | The same random numbers on every run |
 | `std.Log.Null` | Drops the logs |
-| `sql.sqlite.MemoryWith(migrations: blog.migrations())` | A new in-memory database, already migrated |
+| `sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations()))` | A new in-memory database, already migrated |
 | `blog.App, vein.Rack` | Your app |
 
 Every test gets a new database, so tests can't affect each other, and there's nothing to clean up. Add middleware after `vein.Rack` if you're testing it. If your `App` takes parameters, pass test values: `store.App("s3cret")`.
@@ -64,12 +64,41 @@ let post = vein.create(blog.Post { title: "Hello", body: "Hi", ..vein.Model.blan
 assert vein.request(.Get, "/posts/${post.id}").status == 200
 ```
 
+For many records, write them as JSON, by table and label. It's Rails' fixtures:
+
+```blood
+let _ = vein.load_fixtures(r#"{
+    "authors": {"ann": {"name": "Ann", "email": "ann@example.com"}},
+    "books": {"ink": {"author": "ann", "title": "Ink"}}
+}"#)?
+let ann = vein.find<Author>(vein.key(vein.fixture_id("ann")))?
+```
+
+`"author": "ann"` is the id of the record with that label. Ids come from the label, so they're always the same: `vein.fixture_id`, or `vein.fixture_uuid` for a table with UUIDs. Timestamps are filled in. They skip validations and callbacks, so a required column must be there. In a key of several columns, each column that you leave out gets the id of `label/column`, such as `vein.fixture_id("front/hall")`. A label refers to such a record too, if there's a foreign key: `"seat": "front"` fills in `seat_hall` and `seat_number`.
+
+To keep them in a file, pass `std.sys.Fs.read_text("tests/fixtures.json")?`.
+
 For setup you repeat, write a function and name what it uses:
 
 ```blood
 fn add_post(title: str) -> http.Response needs { http.App } {
     vein.request(.Post, "/posts", body: "{\"title\":\"$title\",\"body\":\"Hi\"}")
 }
+```
+
+## Testing on PostgreSQL
+
+SQLite stands in for PostgreSQL well enough for most requests. For what only PostgreSQL does, such as arrays, ranges, full-text search and row locks, open a real one in the test. [`vein_pg/models_tests.blood`](../vein_pg/models_tests.blood) shows how. Tag those tests, so that you can leave them out where there's no PostgreSQL:
+
+```blood
+@tag("postgres")
+test "two buyers can't take the last one" {
+    // ...
+}
+```
+
+```sh
+blood test --skip-tag postgres
 ```
 
 ## Checking that something fails

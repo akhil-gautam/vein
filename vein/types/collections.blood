@@ -1,0 +1,288 @@
+/// PostgreSQL arrays and ranges.
+namespace vein
+
+/// An array column: `tags: vein.Array<str>` is a `text[]`. For elements that may be `NULL`, use
+/// `vein.Array<Option<str>>`, and for two dimensions `vein.Array<vein.Array<i64>>`.
+pub struct Array<T> { pub items: Vec<T> }
+
+pub fn Array.empty<T>() -> Array<T> { Array { items: [] } }
+
+pub fn Array.of<T: std.Clone>(items: [T]) -> Array<T> { Array { items: [x.clone() for x in items] } }
+
+impl Element for str {
+    fn to_item(x: str) -> Option<str> { .Some(x.clone()) }
+    fn from_item(text: Option<str>) -> Option<str> { text.clone() }
+}
+
+impl Element for i64 {
+    fn to_item(x: i64) -> Option<str> { .Some("$x") }
+    fn from_item(text: Option<str>) -> Option<i64> {
+        let .Some(t) = text else { return .None }
+        let n: Option<i64> = try std.num.parse_i64(t)
+        n
+    }
+}
+
+impl Element for f64 {
+    fn to_item(x: f64) -> Option<str> { .Some("$x") }
+    fn from_item(text: Option<str>) -> Option<f64> {
+        let .Some(t) = text else { return .None }
+        let n: Option<f64> = try std.num.parse_f64(t)
+        n
+    }
+}
+
+impl Element for bool {
+    fn to_item(x: bool) -> Option<str> { .Some(if x { "t" } else { "f" }) }
+    fn from_item(text: Option<str>) -> Option<bool> {
+        match text {
+            .Some(t) if t == "t" || t == "true" => .Some(true),
+            .Some(t) if t == "f" || t == "false" => .Some(false),
+            _ => .None,
+        }
+    }
+}
+
+impl<T: Element> Element for Option<T> {
+    fn to_item(x: Option<T>) -> Option<str> {
+        match x { .Some(v) => Element.to_item(v), .None => .None }
+    }
+    fn from_item(text: Option<str>) -> Option<Option<T>> {
+        if text is .None { return Option<Option<T>>.Some(Option<T>.None) }
+        match Element.from_item<T>(text) {
+            .Some(x) => Option<Option<T>>.Some(Option<T>.Some(x)),
+            .None => Option<Option<T>>.None,
+        }
+    }
+    fn is_array() -> bool { Element.is_array<T>() }
+}
+
+impl<T: Element> Element for Array<T> {
+    fn to_item(x: Array<T>) -> Option<str> { .Some(array_text(x)) }
+    fn from_item(text: Option<str>) -> Option<Array<T>> {
+        match text { .Some(t) => array_from_text<T>(t), .None => .None }
+    }
+    fn is_array() -> bool { true }
+}
+
+priv fn array_text<T: Element>(x: Array<T>) -> str {
+    let out: str = "{"
+    for i in 0..x.items.len() {
+        if i > 0 { out.push(",") }
+        match Element.to_item(x.items[i]) {
+            .None => out.push("NULL"),
+            .Some(t) => out.push(if Element.is_array<T>() { t } else { quoted(t) }),
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Reads `{a,"b c",NULL,{..}}`.
+priv fn array_from_text<T: Element>(text: str) -> Option<Array<T>> {
+    let n = text.len()
+    if n < 2 || text.byte(0) != '{' || text.byte(n - 1) != '}' { return .None }
+    let items: Vec<T> = []
+    let at: u64 = 1
+    while at < n - 1 {
+        let item: Option<str> = .None
+        if text.byte(at) == '"' {
+            let .Some(t) = quoted_at(text, mut at) else { return .None }
+            item = .Some(t)
+        } else {
+            let from = at
+            let depth: u64 = 0
+            while at < n - 1 && !(depth == 0 && text.byte(at) == ',') {
+                let b = text.byte(at)
+                if b == '{' { depth += 1 } else if b == '}' {
+                    if depth == 0 { return .None }
+                    depth -= 1
+                } else if b == '"' {
+                    if quoted_at(text, mut at) is .None { return .None }
+                    continue
+                }
+                at += 1
+            }
+            let word: str = text[from..at].clone()
+            if word != "NULL" { item = .Some(word) }
+        }
+        let .Some(x) = Element.from_item<T>(item) else { return .None }
+        items.push(x)
+        if at < n - 1 {
+            if text.byte(at) != ',' { return .None }
+            at += 1
+        }
+    }
+    .Some(Array { items })
+}
+
+impl<T: Element> sql.ToVal for Array<T> {
+    fn to_val(x: Array<T>) -> sql.Val fails { sql.Error } { sql.text(array_text(x)) }
+}
+
+impl<T: Element> sql.Param for Array<T> {
+    fn write_sql(x: Array<T>, mut b: sql.QueryBuilder) { b.push_val(sql.text(array_text(x))) }
+}
+
+impl<T: Element> sql.FromVal for Array<T> {
+    fn from_val(v: sql.Val) -> Array<T> fails { sql.Error } {
+        let found: Option<Array<T>> = match v { .Text(text) => array_from_text<T>(text), _ => .None }
+        let .Some(x) = found else { fail sql.Error.Decode }
+        x
+    }
+}
+
+impl<T: Attr> Attr for Array<T> {
+    fn read(v: std.json.Value) -> Option<Array<T>> {
+        let .List { items } = v else { return .None }
+        let out: Vec<T> = []
+        for i in 0..items.len() {
+            let .Some(x) = Attr.read<T>(items.get(i)) else { return .None }
+            out.push(x)
+        }
+        .Some(Array { items: out })
+    }
+    fn expected() -> str { "a list, each ${Attr.expected<T>()}" }
+}
+
+impl<T: std.Json> std.Json for Array<T> {
+    fn to_json(x: Array<T>, mut out: [u8], mut at: u64) { std.Json.to_json(x.items, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Array<T> fails { std.json.Bad } { Array { items: std.Json.from_json<Vec<T>>(bytes, mut at)? } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Array<T> fails { std.json.Bad } { Array { items: std.Json.from_json_at<Vec<T>>(bytes, mut at, depth)? } }
+    fn absent() -> Array<T> fails { std.json.Bad } { Array { items: std.Json.absent<Vec<T>>()? } }
+}
+
+impl<T: std.Eq> std.Eq for Array<T> {
+    fn eq(a: Array<T>, b: Array<T>) -> bool { a.items == b.items }
+}
+
+impl<T: Element> std.Show for Array<T> {
+    fn show(x: Array<T>, mut s: str) { s.push(array_text(x)) }
+}
+
+/// A range column, such as `daterange` as `vein.Range<vein.Date>` or `int8range` as `vein.Range<i64>`.
+/// No bound on a side means it never ends. JSON holds the fields by name.
+@derive(std.Json)
+pub struct Range<T> {
+    pub lower: Option<T>,
+    pub upper: Option<T>,
+    /// Whether the bounds themselves are in the range. PostgreSQL rewrites ranges of whole numbers and
+    /// dates to include the lower bound and not the upper one.
+    pub includes_lower: bool = true,
+    pub includes_upper: bool = false,
+    pub empty: bool = false,
+}
+
+/// From `lower` up to, but not including, `upper`.
+pub fn Range.of<T: std.Clone>(lower: T, upper: T) -> Range<T> { Range { lower: .Some(lower.clone()), upper: .Some(upper.clone()) } }
+
+/// From `lower` up to and including `upper`.
+pub fn Range.through<T: std.Clone>(lower: T, upper: T) -> Range<T> { Range { lower: .Some(lower.clone()), upper: .Some(upper.clone()), includes_upper: true } }
+
+/// From `lower` on, without an end.
+pub fn Range.since<T: std.Clone>(lower: T) -> Range<T> { Range { lower: .Some(lower.clone()), upper: .None } }
+
+priv fn range_text<T: Element>(x: Range<T>) -> str {
+    if x.empty { return "empty" }
+    let out: str = if x.includes_lower && x.lower is .Some { "[" } else { "(" }
+    if x.lower is .Some(v) { if Element.to_item(v) is .Some(t) { out.push(quoted(t)) } }
+    out.push(",")
+    if x.upper is .Some(v) { if Element.to_item(v) is .Some(t) { out.push(quoted(t)) } }
+    out.push(if x.includes_upper && x.upper is .Some { "]" } else { ")" })
+    out
+}
+
+priv fn range_from_text<T: Element>(text: str) -> Option<Range<T>> {
+    if text == "empty" { return .Some(Range { lower: .None, upper: .None, includes_lower: false, empty: true }) }
+    let n = text.len()
+    if n < 3 { return .None }
+    let at: u64 = 1
+    let .Some(lower) = bound_at<T>(text, mut at) else { return .None }
+    if text.byte(at) != ',' { return .None }
+    at += 1
+    let .Some(upper) = bound_at<T>(text, mut at) else { return .None }
+    if at != n - 1 { return .None }
+    let opening = text.byte(0)
+    let closing = text.byte(n - 1)
+    if !(opening == '[' || opening == '(') || !(closing == ']' || closing == ')') { return .None }
+    .Some(Range { lower, upper, includes_lower: opening == '[', includes_upper: closing == ']' })
+}
+
+/// Reads one bound, which is nothing when the range doesn't end there.
+priv fn bound_at<T: Element>(text: str, mut at: u64) -> Option<Option<T>> {
+    let word: str = ""
+    if text.byte(at) == '"' {
+        let .Some(t) = quoted_at(text, mut at) else { return Option<Option<T>>.None }
+        word = t
+    } else {
+        let from = at
+        while at + 1 < text.len() && text.byte(at) != ',' { at += 1 }
+        if from == at { return Option<Option<T>>.Some(Option<T>.None) }
+        word = text[from..at].clone()
+    }
+    if at >= text.len() { return Option<Option<T>>.None }
+    match Element.from_item<T>(.Some(word)) {
+        .Some(x) => Option<Option<T>>.Some(Option<T>.Some(x)),
+        .None => Option<Option<T>>.None,
+    }
+}
+
+impl<T: Element> sql.ToVal for Range<T> {
+    fn to_val(x: Range<T>) -> sql.Val fails { sql.Error } { sql.text(range_text(x)) }
+}
+
+impl<T: Element> sql.Param for Range<T> {
+    fn write_sql(x: Range<T>, mut b: sql.QueryBuilder) { b.push_val(sql.text(range_text(x))) }
+}
+
+impl<T: Element> sql.FromVal for Range<T> {
+    fn from_val(v: sql.Val) -> Range<T> fails { sql.Error } {
+        let found: Option<Range<T>> = match v { .Text(text) => range_from_text<T>(text), _ => .None }
+        let .Some(x) = found else { fail sql.Error.Decode }
+        x
+    }
+}
+
+impl<T: std.Json> Attr for Range<T> {
+    fn read(v: std.json.Value) -> Option<Range<T>> {
+        let out: Option<Range<T>> = try std.json.decode<Range<T>>(std.json.encode(v))
+        out
+    }
+    fn expected() -> str { "an object with lower and upper" }
+}
+
+impl<T: std.Eq> std.Eq for Range<T> {
+    fn eq(a: Range<T>, b: Range<T>) -> bool {
+        a.lower == b.lower && a.upper == b.upper && a.includes_lower == b.includes_lower && a.includes_upper == b.includes_upper && a.empty == b.empty
+    }
+}
+
+impl<T: Element> std.Show for Range<T> {
+    fn show(x: Range<T>, mut s: str) { s.push(range_text(x)) }
+}
+
+/// Lets `i32`, `i16` and `f32` columns, and lists of them, be attributes too.
+impl Attr for i32 {
+    fn read(v: std.json.Value) -> Option<i32> { decode_attr<i32>(v) }
+    fn expected() -> str { "an integer" }
+}
+
+impl Attr for i16 {
+    fn read(v: std.json.Value) -> Option<i16> { decode_attr<i16>(v) }
+    fn expected() -> str { "an integer from -32768 to 32767" }
+}
+
+impl Attr for f32 {
+    fn read(v: std.json.Value) -> Option<f32> { decode_attr<f32>(v) }
+    fn expected() -> str { "a number" }
+}
+
+impl Element for i32 {
+    fn to_item(x: i32) -> Option<str> { .Some("$x") }
+    fn from_item(text: Option<str>) -> Option<i32> {
+        match Element.from_item<i64>(text) {
+            .Some(n) if n >= -2_147_483_648 && n <= 2_147_483_647 => .Some(n.to_i32()),
+            _ => .None,
+        }
+    }
+}

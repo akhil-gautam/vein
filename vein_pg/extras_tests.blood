@@ -1,0 +1,146 @@
+/// The schema as a file, fixtures, hints and notifications, on a real PostgreSQL.
+namespace vein_pg.extras
+
+fn everything() -> Vec<vein.Migration> {
+    [
+        vein.migration(1, "it's a start", [
+            vein.create_enum("mood", ["fine", "it's ok"]),
+            vein.execute("CREATE SEQUENCE tickets START WITH 100 INCREMENT BY 5", "DROP SEQUENCE tickets"),
+            vein.execute("CREATE FUNCTION twice(n bigint) RETURNS bigint IMMUTABLE LANGUAGE sql AS 'SELECT n * 2'", "DROP FUNCTION twice"),
+            vein.create_table("teams", [vein.id(), vein.column("name", .Varchar(80)).comment("What it's called"), vein.column("mood", .Named("mood")).default("'fine'"), vein.timestamps()]),
+            vein.create_table("members", [
+                vein.uuid_id(),
+                vein.references("team_id", "teams").on_delete(.Cascade),
+                vein.column("ticket", .Int).default("nextval('tickets')"),
+                vein.column("double_ticket", .Int).generated("twice(ticket)"),
+                vein.column("email", .Text).collate("C"),
+                vein.column("tags", vein.array_of(.Text)).default("'{}'"),
+                vein.column("pay", .Decimal { precision: 10, scale: 2 }).optional().check("pay > 0"),
+            ]),
+            vein.execute("CREATE TABLE \"Odd name\" (\"a b\" serial PRIMARY KEY, c text UNIQUE NULLS NOT DISTINCT) WITH (fillfactor=70)", "DROP TABLE \"Odd name\""),
+        ]),
+        vein.migration(2, "more", [
+            vein.add_index(vein.index("members", ["lower(email)"]).unique().named("one_email").where("pay IS NOT NULL")),
+            vein.add_index(vein.index("members", ["tags"]).using("gin")),
+            vein.add_unique("members", "one_ticket", ["ticket"], deferrable: true),
+            vein.create_view("crowds", "SELECT team_id, count(*) AS n FROM members GROUP BY team_id"),
+            vein.create_materialized_view("big_crowds", "SELECT * FROM crowds WHERE n > 10"),
+            vein.add_index(vein.index("big_crowds", ["team_id"]).unique()),
+            vein.execute("CREATE FUNCTION first_team() RETURNS teams STABLE LANGUAGE sql AS 'SELECT * FROM teams LIMIT 1'", "DROP FUNCTION first_team"),
+            vein.execute(r#"CREATE FUNCTION lowered() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.email = lower(NEW.email); RETURN NEW; END $$"#, "DROP FUNCTION lowered"),
+            vein.execute("CREATE TRIGGER lower_email BEFORE INSERT ON members FOR EACH ROW EXECUTE FUNCTION lowered()", "DROP TRIGGER lower_email ON members"),
+        ]),
+    ]
+}
+
+fn dump_and_load() needs { sql.Db, std.sys.Clock } fails { vein.DumpError, vein.MigrationError, sql.Error } {
+    vein_pg.alone()?
+    vein_pg.empty_schema("dump_from")?
+    let _ = vein.migrate(everything())?
+    let text = vein.dump_schema()?
+    for part in ["GENERATED ALWAYS AS (twice(ticket)) STORED", "'it''s ok'", "START WITH 100", "fillfactor=70", "DEFERRABLE", "gin (tags)", "CREATE TRIGGER lower_email", "What it''s called", "RETURNS teams"] { assert text.contains(part) }
+    assert !text.contains("dump_from")
+
+    vein_pg.empty_schema("dump_to")?
+    vein.load_schema(text)?
+    assert vein.dump_schema()? == text
+    assert vein.migrate(everything())? == 0
+    // It works, too: the trigger, the sequence and the generated column.
+    let team = sql"INSERT INTO teams (name, created_at, updated_at) VALUES ('a', now(), now()) RETURNING id".scalar<i64>()?
+    assert sql"INSERT INTO members (team_id, email) VALUES ($team, 'ANN') RETURNING email || double_ticket".scalar<str>()? == "ann200"
+
+    // A full database stays as it is, and what can't be written is refused.
+    let again: Option<()> = try vein.load_schema(text)
+    assert again is .None
+    let _ = sql"CREATE TABLE logs (at date) PARTITION BY RANGE (at)".exec()?
+    let dumped = try { vein.dump_schema()? } catch { vein.DumpError { reason } => reason, e => fail e }
+    assert dumped.contains("table logs")
+}
+
+fn labels() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("fixtures_test")?
+    let n = vein.load_fixtures(r#"{
+        "authors": {"ann": {"name": "Ann", "email": "ann@example.com"}},
+        "books": {
+            "ink": {"author": "ann", "title": "Ink", "status": "in_print", "price": "9.50", "pages": 120, "tags": ["a", "b,c"], "meta": {"cover": "hard"}},
+            "pen": {"author_id": null, "title": "Pen", "status": "draft", "price": 3, "pages": 1, "tags": [], "meta": {}, "released_on": "2026-12-31"}
+        }
+    }"#)?
+    assert n == 3
+    let ink = vein.find<vein_pg.Book>(vein.key(vein.fixture_uuid("ink")))?
+    assert ink.author_id == .Some(vein.fixture_id("ann")) && ink.tags.items == ["a", "b,c"] && ink.status == .InPrint
+    assert vein.parent(ink, vein_pg.Book.author())? is .Some(_)
+    // The next record gets an id of its own.
+    assert vein.create(vein_pg.author("Ben"))?.id == 1
+
+    // Keys of several columns, and a shop that an order shares with its lines.
+    let _ = sql"CREATE TABLE halls (shop bigint, number bigint, name text NOT NULL, PRIMARY KEY (shop, number))".exec()?
+    let _ = sql"CREATE TABLE tickets (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, shop bigint NOT NULL, hall_number bigint NOT NULL, FOREIGN KEY (shop, hall_number) REFERENCES halls (shop, number))".exec()?
+    let more = r#"{
+        "halls": {"big": {"name": "Big"}, "small": {"shop": 7, "name": "Small"}},
+        "tickets": {"one": {"hall": "big"}, "two": {"hall": "small", "shop": 7}}
+    }"#
+    assert vein.load_fixtures(more)? == 4
+    assert sql"SELECT name FROM halls WHERE shop = ${vein.fixture_id("big/shop")} AND number = ${vein.fixture_id("big/number")}".scalar<str>()? == "Big"
+    let seen = sql.column<str>(sql"SELECT h.name FROM tickets t JOIN halls h ON h.shop = t.shop AND h.number = t.hall_number ORDER BY h.name")?
+    assert seen == ["Big", "Small"]
+
+    let hinted = vein.from<vein_pg.Book>().optimizer_hint("SeqScan(books)").optimizer_hint("*/ nothing").where_eq("pages", 120i64)
+    assert hinted.to_sql()?.starts_with("/*+ SeqScan(books) / nothing */ SELECT") && hinted.count()? == 1 && hinted.all()?.len() == 1
+}
+
+/// Waits up to five seconds for the next one.
+fn next(mut c: pg.Conn) -> Option<pg.Notification> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    for _ in 0..250 {
+        if c.poll_notification()? is .Some(n) { return .Some(move n) }
+        std.time.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+fn tell() needs { sql.Db } fails { sql.Error } {
+    let _ = vein.notify("orders_test", "7").exec()?
+    let undone: Option<()> = try sql.tx_write { mut tx =>
+        let _ = tx.exec(vein.notify("orders_test", "8"))?
+        fail sql.Error.Usage
+    }
+    assert undone is .None
+    let _ = vein.notify("orders_test", "9").exec()?
+}
+
+@tag("postgres")
+test "the schema as a file, fixtures, hints and notifications" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } {
+            dump_and_load()?
+            labels()?
+            let c = pg.connect(vein_pg.pool()?.pg)?
+            defer c.close()
+            c.listen("orders_test")?
+            tell()?
+            assert next(mut c)? is .Some(a) && a.payload == "7"
+            // What was rolled back was never sent.
+            assert next(mut c)? is .Some(b) && b.payload == "9"
+        }
+    }
+}
+
+/// Longer than a connection counts as alive.
+fn rest() needs { std.sys.Clock } { std.time.sleep(std.time.millis(150)) }
+
+@tag("postgres")
+test "a connection that the server closed is replaced before it gets a query" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let config = vein_pg.pool()?
+        let admin = pg.connect(config.pg)?
+        defer admin.close()
+        provide { vein.PatientNet, sql.pg.Open(config) } {
+            let id = sql"SELECT pg_backend_pid()::bigint".scalar<i64>()?
+            // The same connection as long as nobody closes it.
+            assert sql"SELECT pg_backend_pid()::bigint".scalar<i64>()? == id
+            let _ = admin.simple_query("SELECT pg_terminate_backend($id)")?
+            rest()
+            assert sql"SELECT pg_backend_pid()::bigint".scalar<i64>()? != id
+        }
+    }
+}

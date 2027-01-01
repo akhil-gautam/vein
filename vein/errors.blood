@@ -6,6 +6,10 @@ namespace vein
 pub struct FieldError {
     pub field: str,
     pub message: str,
+    /// What kind of error it is, such as `blank` or `too_short`. Empty for a message of your own.
+    pub kind: str = "",
+    /// What the message mentions, such as the smallest length.
+    pub value: str = "",
 }
 
 /// Validation messages collected by `Model.validate` and `Params.set`, in the order added.
@@ -32,6 +36,49 @@ pub fn Errors.has(e: Errors, field: str) -> bool {
 pub fn Errors.add(mut e: Errors, field: str, message: str) {
     e.items.push(FieldError { field: field.clone(), message: message.clone() })
 }
+
+/// What an error is about, for `Errors.add_kind`.
+pub struct About {
+    pub kind: str,
+    /// What the message mentions, if anything.
+    pub value: str = "",
+}
+
+/// Like `add`, with a kind, so that `is_kind` and a [[Catalog]] of translations know it:
+/// `errors.add_kind("code", "expired on $day", kind: "expired", value: day)`.
+pub fn Errors.add_kind(mut e: Errors, field: str, message: str, about: About) {
+    e.items.push(FieldError { field: field.clone(), message: message.clone(), kind: about.kind.clone(), value: about.value.clone() })
+}
+
+/// Whether `field` has an error of this kind: Rails' `errors.of_kind?`.
+/// `errors.is_kind("title", "blank")`.
+pub fn Errors.is_kind(e: Errors, field: str, kind: str) -> bool {
+    for item in e.items { if item.field == field && item.kind == kind { return true } }
+    false
+}
+
+/// Each message with its field in front, as Rails' `full_messages`: `Title can't be blank`.
+pub fn Errors.full_messages(e: Errors) -> Vec<str> {
+    [if i.field == "base" { i.message.clone() } else { "${human(i.field)} ${i.message}" } for i in e.items]
+}
+
+/// `author_id` as `Author`, and `first_name` as `First name`.
+priv fn human(field: str) -> str {
+    let words: str = field.replace("_", " ").trim().clone()
+    if words.ends_with(" id") { words = words[0..words.len() - 3].clone() }
+    if words.is_empty() { return words }
+    let first = words.byte(0)
+    if first < 'a' || first > 'z' { return words }
+    "${words[0..1].upper()}${words[1..words.len()]}"
+}
+
+/// The messages about `field`.
+pub fn Errors.on(e: Errors, field: str) -> Vec<str> { [item.message.clone() for item in e.items if item.field == field] }
+
+/// Records a message about the record as a whole, under `base`, as Rails does.
+pub fn Errors.add_base(mut e: Errors, message: str) { e.add("base", message) }
+
+pub fn Errors.clear(mut e: Errors) { e.items.clear() }
 
 /// Everything a controller can stop with. Vein renders each as `application/problem+json`:
 ///
@@ -110,7 +157,7 @@ pub fn database_response(e: sql.Error) -> http.Response {
         .ForeignKeyViolation => problem(409, "Conflict", "A related record is missing or still in use"),
         .Constraint => problem(422, "Unprocessable Content", "A database constraint failed"),
         .NotFound => problem(404, "Not Found", ""),
-        .Busy | .Timeout => problem(503, "Service Unavailable", "The database is busy").with_header("Retry-After", "1"),
+        .Connection | .Busy | .Timeout => problem(503, "Service Unavailable", "The database is busy or out of reach").with_header("Retry-After", "1"),
         _ => problem(500, "Internal Server Error", ""),
     }
 }

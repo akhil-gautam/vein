@@ -50,7 +50,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Failed } {
 }
 
 /// The release of Vein this program belongs to, and that the projects it creates depend on.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// The Blood release Vein is built and tested with.
 priv const TOOLCHAIN: str = "0.0.28"
@@ -58,13 +58,17 @@ priv const TOOLCHAIN: str = "0.0.28"
 priv const REPOSITORY: str = "https://github.com/akhil-gautam/vein.git"
 
 /// `vein new blog`: a project in `blog/` that depends on this release of Vein.
-pub fn plan_app(raw: str) -> Plan needs { std.sys.Fs } fails { Failed } {
+pub fn plan_app(raw: str, postgres: bool) -> Plan needs { std.sys.Fs } fails { Failed } {
     if !is_name(raw) || one_of(raw, ["vein", "vein_cli", "http", "sql", "log", "std", "cli"]) { fail bad_name(raw) }
     if exists(raw)? { fail Failed { message: "$raw already exists" } }
     if enclosing_project()? is .Some(outer) {
         fail Failed { message: "$outer is already a Blood project: run vein new from a folder outside it" }
     }
+    // Before `app`, because `main` holds that one too.
     let v = [
+        ("main", if postgres { MAIN_POSTGRES.clone() } else { MAIN_SQLITE.clone() }),
+        ("deps", if postgres { POSTGRES_DEPS.clone() } else { "" }),
+        ("grants", if postgres { "" } else { SQLITE_GRANTS.clone() }),
         ("app", raw.clone()), ("version", VERSION.clone()), ("toolchain", TOOLCHAIN.clone()), ("url", REPOSITORY.clone()),
     ]
     let p = Plan.new()
@@ -100,52 +104,119 @@ pub fn current_app() -> str needs { std.sys.Fs } fails { Failed } {
     fail Failed { message: "package.blood has no name: line" }
 }
 
+/// The kind of key the model `one` has, or `.None` when there's no such model.
+priv fn key_kind(one: str) -> Option<KeyKind> needs { std.sys.Fs } fails { Failed } {
+    let path = "models/$one.blood"
+    if !exists(path)? { return .None }
+    .Some(if read(path)?.contains("pub id: vein.Uuid,") { .Uuid } else { .Int })
+}
+
+/// The kind of key each field points to; for most it means nothing.
+priv fn parent_kinds(names: Names, fields: [Field], key: KeyKind) -> Vec<KeyKind> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<KeyKind> = []
+    for f in fields {
+        // A model may point to itself.
+        out.push(if f.parent == names.one { key } else if f.parent.is_empty() { .Int } else { key_kind(f.parent)? ?? .Int })
+    }
+    out
+}
+
 /// `vein g model`: the model and the migration that creates its table.
-pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
+pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
     let lines: str = ""
     let blanks: str = ""
     let permits: str = ""
     let validations: str = ""
-    let columns: Vec<str> = ["id INTEGER PRIMARY KEY"]
-    let indexes: str = ""
-    for f in fields {
-        lines.push("    pub ${f.name}: ${f.blood_type()},\n")
-        blanks.push("            ${f.name}: ${f.blank()},\n")
+    let extras: str = ""
+    let changes: Vec<str> = []
+    let columns: Vec<str> = [if key is .Uuid { "vein.uuid_id()" } else { "vein.id()" }]
+    let indexes: Vec<str> = []
+    let unique: Vec<str> = []
+    let parents = parent_kinds(names, fields, key)?
+    for i in 0..fields.len() {
+        let f = fields[i]
+        lines.push("    pub ${f.name}: ${f.blood_type(names, parents[i])},\n")
+        blanks.push("            ${f.name}: ${f.blank(names, parents[i])},\n")
         permits.push("        p.set(\"${f.name}\", mut ${names.one}.${f.name})\n")
-        if f.kind is .Str && !f.optional {
+        if f.kind is .Str && !f.optional && !f.array {
             validations.push("        errors.presence(\"${f.name}\", ${names.one}.${f.name})\n")
         }
-        columns.push(f.column())
-        if f.kind is .References {
-            indexes.push("\nCREATE INDEX \"index_${names.many}_on_${f.name}\" ON \"${names.many}\"(\"${f.name}\");")
+        columns.push(f.column(names.many, parents[i]))
+        if f.unique { unique.push("vein.unique([\"${f.name}\"])") }
+        if f.indexed { indexes.push("vein.add_index(vein.index(\"${names.many}\", [\"${f.name}\"]))") }
+        if f.kind is .Enum {
+            let words: Vec<str> = ["\"$w\"" for w in f.words]
+            changes.push("vein.create_enum(\"${f.enum_type(names.many)}\", [${std.text.join(words, ", ")}])")
+            extras.push("\n@derive(vein.Enum, Copy, Eq)\npub enum ${f.enum_name(names)} { ${std.text.join([pascal(w) for w in f.words], ", ")} }\n")
+        }
+        if f.kind is .References && (f.parent == names.one || key_kind(f.parent)? is .Some) {
+            let parent = pascal(f.parent)
+            extras.push("\npub fn ${names.model}.${f.parent}() -> vein.BelongsTo<${names.model}, $parent> { vein.belongs_to(\"${f.name}\") }\n")
         }
     }
-    columns.push("created_at TEXT NOT NULL")
-    columns.push("updated_at TEXT NOT NULL")
+    columns.push("vein.timestamps()")
+    changes.push("vein.create_table(\"${names.many}\", [\n                ${std.text.join(columns, ",\n                ")},\n            ])")
+    // A list can be sorted by it.
+    indexes.push("vein.add_index(vein.index(\"${names.many}\", [\"created_at\"]))")
+    for index in indexes { changes.push(index.clone()) }
+    let rules: str = if unique.is_empty() { "" } else { "\n    fn unique() -> Vec<vein.Unique> { [${std.text.join(unique, ", ")}] }\n" }
     p.create("models/${names.one}.blood", fill(MODEL, [
         ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),
-        ("fields", lines), ("blanks", blanks), ("permits", permits), ("validations", validations),
+        ("fields", lines), ("blanks", blanks), ("permits", permits), ("validations", validations), ("rules", rules), ("extras", extras),
+        ("key", if key is .Uuid { "vein.Uuid" } else { "i64" }), ("no_key", if key is .Uuid { "vein.Uuid.nil()" } else { "0" }),
     ]))?
-    let table = "CREATE TABLE \"${names.many}\" (\n    ${std.text.join(columns, ",\n    ")}\n);$indexes"
-    plan_migration(mut p, "create_${names.many}", table, now)?
+    plan_changes(mut p, "create_${names.many}", changes, now)?
 }
 
-/// `vein g migration`: one more entry in `db/migrations.blood`.
-pub fn plan_migration(mut p: Plan, name: str, statement: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+/// `vein g migration add_sku_to_products sku:str:unique`: what the name says, done to the fields.
+pub fn plan_named_migration(mut p: Plan, name: str, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
     if !is_name(name) { fail bad_name(name) }
+    let adds = name.starts_with("add_")
+    let drops = name.starts_with("remove_")
+    let parts: Vec<str> = name.split(if adds { "_to_" } else { "_from_" })
+    if !(adds || drops) || parts.len() < 2 || fields.is_empty() {
+        fail Failed { message: "name it add_COLUMN_to_TABLE or remove_COLUMN_from_TABLE and give the columns, or give the SQL in quotes" }
+    }
+    let table = parts[parts.len() - 1].clone()
+    let changes: Vec<str> = []
+    for f in fields {
+        let column = f.column(table, if f.parent.is_empty() { .Int } else { key_kind(f.parent)? ?? .Int })
+        if adds && f.kind is .Enum {
+            changes.push("vein.create_enum(\"${f.enum_type(table)}\", [${std.text.join(["\"$w\"" for w in f.words], ", ")}])")
+        }
+        changes.push("vein.${if adds { "add" } else { "drop" }}_column(\"$table\", $column)")
+        if f.indexed { changes.push("vein.${if adds { "add" } else { "drop" }}_index(vein.index(\"$table\", [\"${f.name}\"]))") }
+    }
+    plan_changes(mut p, name, changes, now)?
+}
+
+priv fn plan_changes(mut p: Plan, name: str, changes: [str], now: i64) needs { std.sys.Fs } fails { Failed } {
+    let list: str = ""
+    for c in changes { list.push("            $c,\n") }
+    plan_entry(mut p, MIGRATION, name, list, now)?
+}
+
+/// `vein g migration NAME "SQL" ["SQL that undoes it"]`: one more entry in `db/migrations.blood`.
+pub fn plan_migration(mut p: Plan, name: str, statement: str, undo: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+    if !is_name(name) { fail bad_name(name) }
+    if statement.contains("\"##") || undo.contains("\"##") { fail Failed { message: "the SQL can't contain \"##" } }
+    let content: str = if undo.is_empty() { statement.clone() } else { "$statement\n\"##, r##\"\n$undo" }
+    plan_entry(mut p, SQL_MIGRATION, name, content, now)?
+}
+
+priv fn plan_entry(mut p: Plan, template: str, name: str, content: str, now: i64) needs { std.sys.Fs } fails { Failed } {
     let path = "db/migrations.blood"
     // Two migrations in one second, or a clock set back, must still sort after the last one.
-    if statement.contains("\"##") { fail Failed { message: "the SQL can't contain \"##" } }
     let version = std.num.max(now, last_version(read(path)?) + 1)
-    let entry = fill(MIGRATION, [("version", "$version"), ("name", name.clone()), ("sql", statement.clone())])
-    p.insert(path, "migrations", entry)?
+    p.insert(path, "migrations", fill(template, [("version", "$version"), ("name", name.clone()), ("content", content.clone())]))?
 }
 
-/// The highest `version: N` in a migrations file, or 0.
+/// The highest version in a migrations file, or 0.
 priv fn last_version(source: str) -> i64 {
     let top: i64 = 0
     for line in source.lines() {
-        let after: Option<std.text.Pair> = try std.text.split_once(line, "version: ")
+        // `version: N` is how Vein 0.1 wrote it.
+        let after: Option<std.text.Pair> = try std.text.split_once(line, if line.contains("version: ") { "version: " } else { "migration(" })
         let .Some(pair) = after else { continue }
         let digits = std.text.split_once(pair.after, ",") catch { NotFound {} => continue }
         top = std.num.max(top, std.num.parse_i64(digits.before) ?? 0)
@@ -154,9 +225,10 @@ priv fn last_version(source: str) -> i64 {
 }
 
 /// `vein g scaffold`: a model, its REST controller, routes and a test.
-pub fn plan_scaffold(mut p: Plan, app: str, names: Names, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
-    plan_model(mut p, app, names, fields, now)?
-    let samples = ["\"${f.name}\":${f.sample()}" for f in fields]
+pub fn plan_scaffold(mut p: Plan, app: str, names: Names, fields: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
+    plan_model(mut p, app, names, fields, key, now)?
+    let parents = parent_kinds(names, fields, key)?
+    let samples = ["\"${fields[i].name}\":${fields[i].sample(parents[i])}" for i in 0..fields.len()]
     let is_child = fields.any { f => f.kind is .References && !f.optional }
     let v = [
         ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),

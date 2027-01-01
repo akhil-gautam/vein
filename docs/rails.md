@@ -2,6 +2,8 @@
 
 The ideas carry over. The main difference is that Blood is compiled: mistakes show up in `blood check` rather than at runtime, and there's no metaprogramming, so nothing appears by naming convention alone.
 
+This page has what you look up most. [ActiveRecord, section by section](activerecord.md) goes through the Rails guides and says where each feature is, or that it's missing.
+
 ## Commands
 
 | Rails | Vein |
@@ -17,7 +19,9 @@ The ideas carry over. The main difference is that Blood is compiled: mistakes sh
 | `rails db:migrate:status` | `blood run shop.main -- db:status` |
 | `rails test` | `blood test` |
 | `rubocop` | `blood lint` |
-| `rails console`, `rails destroy`, `rails db:rollback` | none |
+| `rails db:rollback`, `db:seed`, `db:prepare` | `blood run shop.main -- db:rollback`, `db:seed`, `db:prepare` |
+| `rails db:create`, `db:drop` | PostgreSQL's `createdb`, `dropdb` |
+| `rails console`, `rails destroy` | none |
 
 ## Files
 
@@ -28,8 +32,9 @@ The ideas carry over. The main difference is that Blood is compiled: mistakes sh
 | `config/application.rb`, `config/database.yml` | `main.blood` |
 | `app/models/post.rb` | `models/post.blood` |
 | `app/controllers/posts_controller.rb` | `controllers/posts.blood` |
-| `db/migrate/*.rb` | `db/migrations.blood`, in SQL |
-| `db/schema.rb` | none. The struct lists the columns |
+| `db/migrate/*.rb` | `db/migrations.blood` |
+| `db/seeds.rb` | `seed` in `main.blood` |
+| `db/schema.rb` | none. `db:schema` prints it |
 | `test/` | `tests/` |
 
 ## Routes
@@ -57,6 +62,8 @@ The ideas carry over. The main difference is that Blood is compiled: mistakes sh
 | `authenticate_or_request_with_http_token` | `c.require_token(secret)?` |
 | `rescue_from ActiveRecord::RecordNotFound` | built in: answers 404 |
 | kaminari, pagy | `c.paginate(rows)?` |
+| pagy's keyset pagination | `c.paginate_by_id(rows)?` |
+| Puma's workers and threads | `PROCESSES` and `WORKERS` |
 | serializers | a struct with `@derive(std.Json)` |
 
 ## Models
@@ -65,9 +72,9 @@ The ideas carry over. The main difference is that Blood is compiled: mistakes sh
 |---|---|
 | `Post.new(title: "Hi")` | `Post { title: "Hi", ..vein.Model.blank<Post>() }` |
 | `Post.create!(...)` | `vein.create(post)?` |
-| `post.update!(...)` | change the fields, then `vein.save(post)?` |
-| `post.destroy!` | `vein.destroy<Post>(post.id)?` |
-| `Post.find(7)` | `vein.find<Post>(7)?` |
+| `post.update!(...)` | change a copy, then `vein.update(post, edited)?` |
+| `post.destroy!` | `vein.destroy_record(post)?` |
+| `Post.find(7)` | `vein.find<Post>(vein.key(7i64))?` |
 | `Post.find_by(slug: "hi")` | `vein.find_by<Post, str>("slug", "hi")?` |
 | `Post.where(published: true)` | `vein.from<Post>().where_eq("published", true)` |
 | `Post.where("views > ?", n)` | `vein.from<Post>().where(sql"views > $n")` |
@@ -78,15 +85,22 @@ The ideas carry over. The main difference is that Blood is compiled: mistakes sh
 | `validates :title, presence: true` | `errors.presence("title", post.title)` |
 | `validates :title, length: { maximum: 80 }` | `errors.length("title", post.title, max: 80)` |
 | `validates :stars, inclusion: 1..5` | `errors.range("stars", review.stars, min: 1, max: 5)` |
-| `validates :email, uniqueness: true` | `UNIQUE` in the migration |
-| `belongs_to`, `has_many` | [write the query](models.md#relationships) |
+| `validates :email, uniqueness: true` | `fn unique()` in the model, and a unique index |
+| `belongs_to :author` | `fn Post.author() -> vein.BelongsTo<Post, Author>` |
+| `post.author` | `vein.parent(post, Post.author())?` |
+| `author.posts` | `vein.children(author, Post.author())?` |
+| `Post.includes(:author)` | `vein.load_parents(posts, Post.author())?` |
+| `has_many :through`, polymorphic | [the same functions](associations.md) |
+| `enum :status, [...]` | [an enum](types.md#enums) |
+| `encrypts`, `has_secure_password` | [`vein.Encrypted`, `vein.Password`](encryption.md) |
 | `transaction do ... end` | [`sql.tx_write` with `sql.InTx`](models.md#transactions) |
-| `before_save` and other callbacks | none. Call a function |
+| `before_save`, `after_create` and so on | [the same names](models.md#callbacks) |
 
 ## Things that will surprise you
 
 - **`?` means "this can fail".** Put it after every call that can, or the program doesn't compile. It passes the failure up, like an exception you can see.
-- **`create` and `save` return the record.** They don't change the one you pass in.
+- **Nothing loads by itself.** You write where each query runs, so an N+1 is always visible.
+- **`create`, `update` and `save` return the record.** They don't change the one you pass in.
 - **A new controller needs a line in `main.blood`.** The generators add it.
 - **A new column needs a new field.** The migration alone doesn't change the model.
 - **The server doesn't reload.** Restart it after a change.

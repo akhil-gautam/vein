@@ -102,7 +102,7 @@ priv fn bad_name(raw: str) -> Failed {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Str, Int, Float, Bool, References }
+pub enum Kind { Str, Int, Float, Decimal, Bool, Date, Time, DateTime, Uuid, Json, Binary, Enum, References }
 
 /// One column of a generated model.
 @derive(Eq, Show)
@@ -111,59 +111,130 @@ pub struct Field {
     pub name: str,
     pub kind: Kind,
     pub optional: bool,
-    /// The table a `references` column points at, else empty.
-    pub table: str,
+    /// Several of them, as in `tags:str[]`.
+    pub array: bool,
+    pub unique: bool,
+    pub indexed: bool,
+    /// What a `references` column points at, else empty: `post`.
+    pub parent: str,
+    /// The words of an enum.
+    pub words: Vec<str>,
 }
 
-/// Reads `title:str`, `subtitle:str?` or `post:references`.
+priv const TYPES: str = "str, int, float, decimal, bool, date, time, datetime, uuid, json, binary, enum(a,b) or references"
+
+/// Reads `title:str`, `subtitle:str?`, `tags:str[]`, `email:str:unique`, `status:enum(draft,live)` or
+/// `post:references`.
 pub fn Field.parse(raw: str) -> Field fails { Failed } {
     let parts: Vec<str> = raw.split(":")
-    if parts.len() != 2 { fail Failed { message: "\"$raw\" isn't a field: write name:type, such as title:str" } }
+    if parts.len() < 2 { fail Failed { message: "\"$raw\" isn't a field: write name:type, such as title:str" } }
     let name = parts[0].clone()
-    if !is_name(name) || name == "created_at" || name == "updated_at" {
+    if !is_name(name) || one_of(name, ["created_at", "updated_at"]) {
         fail Failed { message: "\"$name\" can't be a field name: it is reserved, or not snake_case" }
     }
-    let optional = parts[1].ends_with("?")
-    let type_name: str = if optional { parts[1][0..parts[1].len() - 1].clone() } else { parts[1].clone() }
-    let kind: Kind = match type_name {
+    let word: str = parts[1].clone()
+    let optional = word.ends_with("?")
+    if optional { word = word[0..word.len() - 1].clone() }
+    let array = word.ends_with("[]")
+    if array { word = word[0..word.len() - 2].clone() }
+    let words: Vec<str> = []
+    if word.starts_with("enum(") && word.ends_with(")") {
+        let inside: str = word[5..word.len() - 1].clone()
+        for w in inside.split(",") { words.push(w.clone()) }
+        for w in words { if !is_name(w) { fail Failed { message: "\"$w\" can't be a value of $name: use snake_case" } } }
+        word = "enum"
+    }
+    let kind: Kind = match word {
         "str" | "string" | "text" => .Str,
-        "int" | "integer" | "i64" => .Int,
+        "int" | "integer" | "i64" | "bigint" => .Int,
         "float" | "f64" => .Float,
+        "decimal" | "numeric" => .Decimal,
         "bool" | "boolean" => .Bool,
+        "date" => .Date,
+        "time" => .Time,
+        "datetime" | "timestamp" => .DateTime,
+        "uuid" => .Uuid,
+        "json" | "jsonb" => .Json,
+        "binary" | "bytea" => .Binary,
+        "enum" if !words.is_empty() => .Enum,
         "references" | "belongs_to" => .References,
-        _ => fail Failed { message: "\"$type_name\" isn't a type: use str, int, float, bool or references" },
+        _ => fail Failed { message: "\"$word\" isn't a type: use $TYPES" },
     }
-    if kind is .References {
-        return Field { name: "${name}_id", kind, optional, table: plural(name) }
+    if array && (kind is .References || kind is .Enum || kind is .Json || kind is .Binary) { fail Failed { message: "$name can't be an array of $word" } }
+    let unique = false
+    let indexed = false
+    for option in parts.slice(2, parts.len()) {
+        match option {
+            "unique" => unique = true,
+            "index" => indexed = true,
+            _ => fail Failed { message: "\"$option\" isn't an option of $name: use unique or index" },
+        }
     }
-    Field { name, kind, optional, table: "" }
+    let refers = kind is .References
+    Field { name: if refers { "${name}_id" } else { name.clone() }, kind, optional, array, unique, indexed, parent: if refers { name } else { "" }, words }
 }
 
-pub fn Field.blood_type(f: Field) -> str {
-    let base: str = match f.kind { .Str => "str", .Int | .References => "i64", .Float => "f64", .Bool => "bool" }
-    if f.optional { "Option<$base>" } else { base }
+/// How a generated model's key looks.
+@derive(Copy, Eq, Show)
+pub enum KeyKind { Int, Uuid }
+
+/// The name of the enum for a field `status` of `Post`: `PostStatus`.
+pub fn Field.enum_name(f: Field, names: Names) -> str { "${names.model}${pascal(f.name)}" }
+
+priv fn Field.item_type(f: Field, names: Names, parent: KeyKind) -> str {
+    match f.kind {
+        .Str => "str", .Int => "i64", .Float => "f64", .Bool => "bool", .Decimal => "vein.Decimal", .Date => "vein.Date",
+        .Time => "vein.Time", .DateTime => "vein.DateTime", .Uuid => "vein.Uuid", .Json => "vein.Json", .Binary => "vein.Binary",
+        .Enum => f.enum_name(names),
+        .References => if parent is .Uuid { "vein.Uuid" } else { "i64" },
+    }
+}
+
+/// The field's type in the struct. `parent` is the kind of key a `references` points to.
+pub fn Field.blood_type(f: Field, names: Names, parent: KeyKind) -> str {
+    let item = f.item_type(names, parent)
+    let whole: str = if f.array { "vein.Array<$item>" } else { item }
+    if f.optional { "Option<$whole>" } else { whole }
 }
 
 /// The value the field has in `Model.blank`.
-pub fn Field.blank(f: Field) -> str {
+pub fn Field.blank(f: Field, names: Names, parent: KeyKind) -> str {
     if f.optional { return ".None" }
-    match f.kind { .Str => "\"\"", .Int | .References => "0", .Float => "0.0", .Bool => "false" }
+    if f.array { return "vein.Array.of<${f.item_type(names, parent)}>([])" }
+    match f.kind {
+        .Str => "\"\"", .Int => "0", .Float => "0.0", .Bool => "false", .Decimal => "vein.Decimal.zero()",
+        .Date => "vein.Date { days: 0 }", .Time => "vein.Time { micros: 0 }", .DateTime => "vein.DateTime { micros: 0 }",
+        .Uuid => "vein.Uuid.nil()", .Json => "vein.Json.empty()", .Binary => "vein.Binary { bytes: [] }", .Enum => ".${pascal(f.words[0])}",
+        .References => if parent is .Uuid { "vein.Uuid.nil()" } else { "0" },
+    }
 }
 
-/// The field's line in `CREATE TABLE`.
-pub fn Field.column(f: Field) -> str {
+/// The field's column in a migration. `table` is the model's own.
+pub fn Field.column(f: Field, table: str, parent: KeyKind) -> str {
     let base: str = match f.kind {
-        .Str => "TEXT",
-        .Int | .References => "INTEGER",
-        .Float => "REAL",
-        .Bool => "BOOLEAN",
+        .Str => ".Text", .Int => ".Int", .Float => ".Float", .Decimal => ".Decimal { precision: 20, scale: 4 }", .Bool => ".Bool",
+        .Date => ".Date", .Time => ".Time", .DateTime => ".DateTime", .Uuid => ".Uuid", .Json => ".Json", .Binary => ".Binary",
+        .Enum => ".Named(\"${f.enum_type(table)}\")",
+        .References => "",
     }
-    let null: str = if f.optional { "" } else { " NOT NULL" }
-    let points: str = if f.kind is .References { " REFERENCES \"${f.table}\"(id)" } else { "" }
-    "\"${f.name}\" $base$null$points"
+    let out: str = if f.kind is .References {
+        "vein.references(\"${f.name}\", \"${plural(f.parent)}\"${if parent is .Uuid { ", .Uuid" } else { "" }})"
+    } else { "vein.column(\"${f.name}\", ${if f.array { "vein.array_of($base)" } else { base }})" }
+    if f.optional { out.push(".optional()") }
+    if f.unique { out.push(".unique()") }
+    out
 }
+
+/// The PostgreSQL type of an enum field: `posts_status`.
+pub fn Field.enum_type(f: Field, table: str) -> str { "${table}_${f.name}" }
 
 /// A valid JSON value for the field, for the generated test.
-pub fn Field.sample(f: Field) -> str {
-    match f.kind { .Str => "\"example\"", .Int | .References => "1", .Float => "1.5", .Bool => "true" }
+pub fn Field.sample(f: Field, parent: KeyKind) -> str {
+    let item: str = match f.kind {
+        .Str => "\"example\"", .Int => "1", .Float => "1.5", .Decimal => "\"9.5\"", .Bool => "true", .Date => "\"2027-01-31\"", .Time => "\"09:30:00\"",
+        .DateTime => "\"2027-01-31T09:30:00Z\"", .Uuid => "\"8f14e45f-ceea-467f-9575-0a1b2c3d4e5f\"", .Json => "{\"a\":1}", .Binary => "\"AAE=\"",
+        .Enum => "\"${f.words[0]}\"",
+        .References => if parent is .Uuid { "\"8f14e45f-ceea-467f-9575-0a1b2c3d4e5f\"" } else { "1" },
+    }
+    if f.array { "[$item]" } else { item }
 }

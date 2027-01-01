@@ -2,11 +2,11 @@
 namespace store.orders
 
 /// What a client sees of an order: no email address.
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct Summary {
     pub id: i64,
     pub quantity: i64,
-    pub placed_at: str,
+    pub placed_at: vein.DateTime,
 }
 
 pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
@@ -28,5 +28,5 @@ pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails 
 }
 
 priv fn summary(o: store.Order) -> Summary {
-    Summary { id: o.id, quantity: o.quantity, placed_at: o.created_at.clone() }
+    Summary { id: o.id, quantity: o.quantity, placed_at: o.created_at }
 }

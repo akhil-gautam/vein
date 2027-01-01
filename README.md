@@ -7,7 +7,7 @@
 
 A Rails-like framework for JSON REST APIs, written in [Blood](https://github.com/anomalyco/blood).
 
-You get resourceful routes, models with validations, migrations, generators and request tests. Your app compiles to one native program with SQLite built in.
+You get resourceful routes, models with associations, validations and callbacks, migrations that undo themselves, generators and request tests. Your app compiles to one native program that uses every CPU, restarts what crashes, and stores its data in SQLite or PostgreSQL.
 
 ```sh
 vein new shop
@@ -106,14 +106,21 @@ Blood tracks failures and side effects in types. The signature above says that `
 | [Command line](docs/cli.md) | `vein new`, the generators, and an app's own commands |
 | [Routing](docs/routing.md) | Resources, namespaces, nested and single routes |
 | [Controllers](docs/controllers.md) | Parameters, responses, pagination, sorting, access tokens |
-| [Models](docs/models.md) | Fields, permitted attributes, validations, saving, transactions |
-| [Queries](docs/queries.md) | Finding, filtering, ordering, scopes and raw SQL |
-| [Migrations](docs/migrations.md) | Changing the schema |
+| [Models](docs/models.md) | Creating, reading, updating, deleting, callbacks, transactions, locking |
+| [Validations](docs/validations.md) | Checks, uniqueness and messages |
+| [Associations](docs/associations.md) | `belongs_to`, `has_many`, through, polymorphic, loading many at once |
+| [Queries](docs/queries.md) | Filtering, sorting, grouping, batches, scopes and raw SQL |
+| [Migrations](docs/migrations.md) | Changing the schema, and undoing it |
+| [Column types](docs/types.md) | Dates, decimals, UUIDs, JSON, arrays, ranges, enums, full-text search |
+| [Encryption and passwords](docs/encryption.md) | Encrypted columns, hashed passwords, tokens |
+| [Several databases](docs/databases.md) | Replicas, a second database, shards |
 | [Errors](docs/errors.md) | What each failure answers, and what gets logged |
 | [Middleware](docs/middleware.md) | Request logs, CORS and your own layers |
 | [Testing](docs/testing.md) | Request tests with no sockets and no setup |
-| [Configuration and deployment](docs/deployment.md) | Environment variables, building, running in production |
+| [Configuration and deployment](docs/deployment.md) | Environment variables, building, databases, running in production |
+| [Performance](docs/performance.md) | Measurements, and what to check before a busy day |
 | [Vein for Rails developers](docs/rails.md) | A side-by-side reference |
+| [ActiveRecord, section by section](docs/activerecord.md) | Where each feature in the Rails guides is, or that it's missing |
 | [How Vein works](docs/architecture.md) | A request from socket to response |
 
 **For AI agents:** [docs/agents.md](docs/agents.md) is the complete API in one file, and [llms.txt](llms.txt) is the index. Every project from `vein new` has an `AGENTS.md` that points to the reference for its version. If you're working on Vein itself, read [AGENTS.md](AGENTS.md).
@@ -124,11 +131,12 @@ There are two example apps: [`apps/blog`](apps/blog) is exactly what the generat
 
 - **Pre-alpha language.** Each Vein release works with one Blood version. This one needs 0.0.28.
 - **JSON only.** There are no views, forms, sessions, cookies or assets.
-- **One request at a time.** Actions run on the server's event loop, so a slow query or outside call holds up every other request.
+- **A crash costs more than one request.** A mistake such as reading past the end of a list ends the server process. Vein replaces it within milliseconds, but the other requests in that process are lost.
 - **No TLS.** Put Caddy, nginx or a load balancer in front.
-- **SQLite.** Generated apps use it, and it's the only database Vein is tested on.
-- **Integer ids**, and migrations that only go forward.
-- **Not included:** callbacks, associations as methods, background jobs, mailers, user accounts, file uploads and code reloading.
+- **Unaudited parts.** Blood's PostgreSQL client and its link to the AWS-LC cryptography library are pre-alpha. Keep the database on a private network.
+- **SQLite and PostgreSQL only.**
+- **PostgreSQL has everything.** SQLite, which the tests run on, has no arrays, ranges or full-text search.
+- **Not included:** background jobs, mailers, user accounts, file uploads and code reloading.
 
 ## Logo
 

@@ -1,0 +1,188 @@
+/// Saves system calls on the connections that a program opens itself, such as the ones to PostgreSQL.
+namespace vein
+
+/// The highest descriptor that [[PatientNet]] keeps track of. The others work as they would without it.
+priv const TRACKED: u64 = 4096
+
+priv const PLAIN: u8 = 0
+priv const OPENED: u8 = 1
+priv const READY: u8 = 2
+priv const ASKED: u8 = 3
+/// The answer was there, and nothing behind it.
+priv const EMPTIED: u8 = 4
+
+/// How long after an answer a connection counts as alive.
+priv const FRESH_NS: u64 = 100_000_000
+
+/// The network, without the reads that find nothing.
+///
+/// After sending a query, the driver first tries to read the answer, finds nothing because the database has
+/// only just received the question, and then waits. The try costs two system calls per query. This layer
+/// answers it with "nothing yet" itself, once after each send, and the driver goes straight on to waiting.
+///
+/// Before the next query, the pool reads once more, to see whether the server has closed the connection.
+/// That's left out too if the connection answered in the last tenth of a second. One that was quiet for
+/// longer is checked, so a restarted database is still noticed before it gets a query.
+///
+/// It only does so on a connection that the program opened and that doesn't block. Put it before the
+/// layer that opens the database:
+///
+/// ```blood
+/// provide { vein.PatientNet, sql.pg.Open(pool), App, vein.Rack } { vein.run([]) }
+/// ```
+pub layer PatientNet: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    let states: Vec<std.sync.Atomic<u8>> = blank_states()
+    /// When each connection last answered.
+    let answered: Vec<std.sync.Atomic<u64>> = blank_times()
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        mark(states, fd, OPENED)
+        fd
+    }
+
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+        if state_of(states, fd) != PLAIN { mark(states, fd, if on { READY } else { OPENED }) }
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if is_open(states, fd) { mark(states, fd, ASKED) }
+        n
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_vectored2(fd, a, b)?
+        if is_open(states, fd) { mark(states, fd, ASKED) }
+        n
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let state = state_of(states, fd)
+        if state == ASKED || state == EMPTIED {
+            // Once only: whoever asks again wants to know.
+            mark(states, fd, READY)
+            if state == ASKED || std.sys.Clock.now().saturating_sub(time_of(answered, fd)) < FRESH_NS {
+                fail std.sys.io_of(std.os.EAGAIN, "")
+            }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if state != PLAIN && state != OPENED && n > 0 && n < max_bytes {
+            note_time(answered, fd, std.sys.Clock.now())
+            mark(states, fd, EMPTIED)
+        }
+        n
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        // Before the system gives the number to somebody else.
+        mark(states, fd, PLAIN)
+        std.sys.Net.close(move fd)?
+    }
+
+    ..
+}
+
+priv fn blank_states() -> Vec<std.sync.Atomic<u8>> {
+    let states: Vec<std.sync.Atomic<u8>> = Vec.with_capacity(TRACKED)
+    for _ in 0..TRACKED { states.push(std.sync.Atomic.new<u8>(PLAIN)) }
+    states
+}
+
+priv fn blank_times() -> Vec<std.sync.Atomic<u64>> {
+    let times: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(TRACKED)
+    for _ in 0..TRACKED { times.push(std.sync.Atomic.new<u64>(0)) }
+    times
+}
+
+priv fn time_of(times: Vec<std.sync.Atomic<u64>>, fd: std.os.Fd) -> u64 {
+    let n = fd.borrow().raw_fd().to_i64()
+    if n < 0 || n >= TRACKED.to_i64() { return 0 }
+    times[n.to_u64()].load(.Relaxed)
+}
+
+priv fn note_time(times: Vec<std.sync.Atomic<u64>>, fd: std.os.Fd, at: u64) {
+    let n = fd.borrow().raw_fd().to_i64()
+    if n >= 0 && n < TRACKED.to_i64() { times[n.to_u64()].store(at, .Relaxed) }
+}
+
+/// Whether the program opened it and it doesn't block.
+priv fn is_open(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd) -> bool {
+    let state = state_of(states, fd)
+    state == READY || state == EMPTIED
+}
+
+priv fn state_of(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd) -> u8 {
+    let n = fd.borrow().raw_fd().to_i64()
+    if n < 0 || n >= TRACKED.to_i64() { return PLAIN }
+    states[n.to_u64()].load(.Relaxed)
+}
+
+priv fn mark(states: Vec<std.sync.Atomic<u8>>, fd: std.os.Fd, state: u8) {
+    let n = fd.borrow().raw_fd().to_i64()
+    if n >= 0 && n < TRACKED.to_i64() { states[n.to_u64()].store(state, .Relaxed) }
+}
+
+/// A server that has always answered already. Its connections are numbers that were never opened.
+priv layer Answering: std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd { std.os.from_raw(4000) }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) {}
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 { a.len() + b.len() }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 {
+        into.push_byte(7)
+        1
+    }
+    fn close(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+    ..
+}
+
+/// Whether a read goes through to the system.
+priv fn reads(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    try { std.sys.Net.recv_upto(fd, mut into, 10)? == 1 } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn asks(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let question: [u8; 3] = [1, 2, 3]
+    let nothing: [u8; 0] = []
+    let _ = std.sys.Net.send_vectored2(fd, question, nothing)?
+}
+
+test "a read that finds nothing is left out, and only on a connection that doesn't block" {
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        provide { Answering, PatientNet } {
+            let server = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(1), 5432)
+            {
+                let fd = std.sys.Net.connect(server, .None)?
+                defer { let _ = std.os.into_raw(move fd) }
+                // While it blocks, the driver doesn't wait by itself, so every read has to go through.
+                asks(fd)?
+                assert reads(fd)
+                std.sys.Net.set_nonblocking(fd, true)?
+                assert reads(fd)
+                asks(fd)?
+                assert !reads(fd)
+                // The answer. Nothing is behind it, and then somebody insists.
+                assert reads(fd)
+                assert !reads(fd) && reads(fd)
+                // After a pause, the pool's check goes through.
+                std.sys.Clock.Test.advance(std.time.millis(101))
+                assert reads(fd)
+                asks(fd)?
+            }
+            {
+                // The next one with the same number starts afresh.
+                let fd = std.sys.Net.connect(server, .None)?
+                defer { let _ = std.os.into_raw(move fd) }
+                assert reads(fd)
+            }
+            // A connection that somebody else opened to us.
+            let client = std.os.from_raw(3999)
+            defer { let _ = std.os.into_raw(move client) }
+            std.sys.Net.set_nonblocking(client, true)?
+            asks(client)?
+            assert reads(client)
+        }
+    }
+}

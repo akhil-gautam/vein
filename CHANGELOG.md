@@ -2,6 +2,51 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
+## 0.2.0 - Unreleased
+
+Made for production traffic, and ActiveRecord's features on PostgreSQL. [ActiveRecord, section by section](docs/activerecord.md) lists them, and what's missing.
+
+- **All CPUs:** requests run on many threads, and on Linux in several processes. Set `WORKERS` and `PROCESSES`.
+- **Fair turns:** each worker first answers whoever has waited longest, so no connection is always last.
+- **Crashes:** a supervisor restarts a server process that dies. SIGHUP replaces them one at a time, for a release without a restart.
+- **PostgreSQL:** `vein new APP --postgres`.
+- **Lists:** `paginate` stops counting at 10,000 rows, and `c.paginate_by_id` reads a list of any length.
+- **Queries:** parsed once per connection. Sorting uses an index where it used to sort the whole table.
+- **`vein.Log`:** writes in batches, as JSON outside a terminal.
+- **Models:** `update` writes only what changed. Callbacks, `unique()` rules, default scopes, optimistic and row locks, keys that are UUIDs, text or several columns, `insert_all`, `upsert_all`, `find_or_create`, `increment`, `touch` and more.
+- **Associations:** `belongs_to`, `has_one`, `has_many`, through, polymorphic and by several columns, loaded one by one or many at once, with counters, `touch` and what happens when the parent goes.
+- **Queries:** 69 more functions, among them `or`, `where_in`, joins, groups, sums, batches, unions, `WITH`, full-text search and `explain`.
+- **Many at once:** `load_children` can take the first few for each owner, and `where_in_keys` finds rows by several columns together.
+- **Keys of several columns in a URL:** `/seats/3_12`, with `c.keys` and `vein.url_key`.
+- **Partitions:** `create_partition` and `drop_partition`, `with_options` for anything else after a table's columns, and `change_together` for one `ALTER TABLE` instead of many.
+- **Responses:** JSON is written once instead of twice.
+- **Column types:** dates, times, intervals, exact decimals, UUIDs, JSON, binary, arrays, ranges, hstore, enums and your own.
+- **Encryption:** encrypted columns, with keys from a password, a key per value and compression if you like, hashed passwords and tokens.
+- **Migrations:** described in Blood instead of SQL, and undone with `db:rollback`. Also `db:redo`, `db:up`, `db:down`, `db:prepare`, `db:seed`, `db:version` and `db:schema`.
+- **The schema as a file:** `db:dump` and `db:load`.
+- **Migrations:** say what they did and how long it took. An app can change the statements they run, for example to set a `lock_timeout`.
+- **Messages in other languages,** chosen by `Accept-Language`.
+- **Replicas:** reads can go to one, and a client still sees its own writes.
+- **Tests:** fixtures in JSON, also for keys of several columns.
+- **Generators:** more field types, arrays, `:unique`, `:index`, `--uuid`, and migrations from a name such as `add_slug_to_posts`.
+- **`c.list`:** a page without a total, in one query.
+- **Fixed:** a value in the path is percent-decoded, so a record with an id such as `new york` is found at its own URL.
+- **Fixed:** the store example and the guide sold more than there was in stock when run on PostgreSQL.
+
+### Upgrading
+
+1. In `package.blood`, change the tag to `v0.2.0` and remove the `log` line. Run `blood pkg lock`.
+2. In `main.blood`, provide `std.tasks.PoolTasks` after `std.sys.Host`, replace `std.Log.Null, log.Stderr(format: .Auto)` with `vein.Log(.{})`, and open SQLite with `sql.sqlite.Open(path, readers: vein.workers())`.
+3. Add an index for every column your controllers pass to `c.sort`, `created_at` included.
+4. If you read `X-Total-Count`: it's missing when a list has more than 10,000 rows, and later pages answer 400.
+5. Rows without a value now sort first on SQLite, or last with `-`.
+6. An unreachable database answers 503 instead of 500.
+7. In `db/migrations.blood`, return `Vec<vein.Migration>`. Replace each `sql.Migration { version: V, name: "N", up: r##"..."## }` with `vein.sql_migration(V, "N", r##"..."##)`. Keep the SQL exactly as it is, because its checksum is recorded.
+8. In tests, write `sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations()))`.
+9. `c.id()` returns a `vein.Key`, which `find` and `destroy` take. Elsewhere, write `vein.key(7i64)`.
+10. `vein.destroy` also needs `std.sys.Clock`.
+11. Timestamps: change `created_at: str` and `updated_at: str` to `vein.DateTime`, and `""` in `blank` to `vein.DateTime.blank()`. A `str` still works on SQLite.
+
 ## 0.1.0 - 2026-12-31
 
 The first release, for Blood 0.0.28.

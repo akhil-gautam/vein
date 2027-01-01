@@ -20,15 +20,26 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
-    ]
+{{deps}}    ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+{{grants}}        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
+"##
+
+/// What an app on SQLite adds to `PACKAGE`.
+pub const SQLITE_GRANTS: str = r##"        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+"##
+
+/// What an app on PostgreSQL adds to `PACKAGE`. SQLite stays, for the tests.
+pub const POSTGRES_DEPS: str = r##"        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
 "##
 
 /// Tells a coding agent working in a generated project what it can't guess about Vein.
@@ -47,6 +58,8 @@ blood test                             # run every test, on in-memory SQLite
 blood lint
 vein g scaffold post title:str 'subtitle:str?' author:references
 vein g model|controller|migration ...  # see: vein help
+blood run {{app}}.main -- db:rollback  # undo the last migration
+blood run {{app}}.main -- db:seed      # run App.seed, if main.blood has one
 blood run {{app}}.main -- routes       # print the route table
 blood run {{app}}.main -- db:migrate   # run pending migrations
 blood run {{app}}.main                 # serve on port 3000
@@ -57,7 +70,7 @@ blood run {{app}}.main                 # serve on port 3000
 - `routes.blood`: the route table
 - `controllers/NAME.blood`: `call` picks the action, one function per action
 - `models/NAME.blood`: a struct with derives, plus `impl vein.Model`: `blank`, `assign` (the attributes a request may set) and `validate`
-- `db/migrations.blood`: schema changes, oldest first
+- `db/migrations.blood`: schema changes, oldest first. `vein.for_sqlite` turns them into what the tests need
 - `main.blood`: sends each controller name to its `call`, and lists the middleware
 - `tests/NAME_tests.blood`: request tests
 
@@ -65,13 +78,13 @@ blood run {{app}}.main                 # serve on port 3000
 
 - Generate with `vein g` instead of writing these files by hand: it also updates routes, dispatch and migrations.
 - Keep the `// vein:routes`, `// vein:controllers` and `// vein:migrations` comments. The generators insert above them.
-- Never edit a migration that has run. Add one with `vein g migration NAME "SQL"`, then change the model to match.
+- Never edit a migration that has run. Add one with `vein g migration add_slug_to_posts slug:str?`, then change the model to match.
 - A new column needs four edits: the migration, the struct field, `blank` and, if requests may set it, `assign`.
 - A server that is already running doesn't pick up new code: restart it.
 - Before finishing, run `blood check`, `blood test` and `blood lint`.
 "##
 
-pub const MAIN: str = r##"/// Wires {{app}} together and runs its commands: server, routes, db:migrate and db:status.
+pub const MAIN: str = r##"/// Wires {{app}} together and runs its commands: server, routes, db:migrate and so on.
 namespace {{app}}
 
 /// Sends each request to its controller.
@@ -86,13 +99,16 @@ pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
+{{main}}"##
+
+/// `main` for SQLite.
+pub const MAIN_SQLITE: str = r##"pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let path = vein.env("DATABASE_PATH", "{{app}}.db")
         try {
             provide {
-                std.Log.Null, log.Stderr(format: .Auto),
-                sql.sqlite.Open(path, .{}),
+                vein.Log(.{}),
+                sql.sqlite.Open(path, readers: vein.workers()),
                 App, vein.Rack, vein.RequestLog,
             } {
                 vein.run(migrations())
@@ -100,6 +116,38 @@ pub fn main() -> u8 {
         } catch {
             e => {
                 std.sys.Stdio.eprintln("error: can't open the database $path: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
+"##
+
+/// `main` for PostgreSQL.
+pub const MAIN_POSTGRES: str = r##"pub fn main() -> u8 {
+    // AWS-LC does the cryptography for the database's passwords and TLS.
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let url = vein.env("DATABASE_URL", "")
+        let ca = vein.env("DATABASE_CA", "")
+        try {
+            // One connection per worker, so an action never waits for one.
+            let pool = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+            pool.max_size = vein.workers()
+            provide {
+                vein.Log(.{}),
+                vein.CaFile(ca),
+                vein.PatientNet, sql.pg.Open(pool),
+                App, vein.Rack, vein.RequestLog,
+            } {
+                vein.run(migrations())
+            }
+        } catch {
+            pg.Error.Config(reason) => {
+                std.sys.Stdio.eprintln("error: DATABASE_URL must be like postgres://user:password@host/{{app}}: $reason")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("error: can't open the database")
                 1
             },
         }
@@ -118,16 +166,20 @@ pub fn draw(mut r: vein.Routes) {
 pub const MIGRATIONS: str = r##"/// Schema changes, oldest first. Never edit one that has run: add another.
 namespace {{app}}
 
-pub fn migrations() -> Vec<sql.Migration> {
+pub fn migrations() -> Vec<vein.Migration> {
     [
         // vein:migrations
     ]
 }
 "##
 
-pub const MIGRATION: str = r###"        sql.Migration { version: {{version}}, name: "{{name}}", up: r##"
-{{sql}}
-"## },
+pub const MIGRATION: str = r###"        vein.migration({{version}}, "{{name}}", [
+{{content}}        ]),
+"###
+
+pub const SQL_MIGRATION: str = r###"        vein.sql_migration({{version}}, "{{name}}", r##"
+{{content}}
+"##),
 "###
 
 pub const MODEL: str = r##"/// A row of `{{many}}`.
@@ -136,17 +188,17 @@ namespace {{app}}
 @derive(sql.Table, sql.Params, std.Json, Eq, Show)
 @sql.Table(name: "{{many}}")
 pub struct {{model}} {
-    pub id: i64,
-{{fields}}    pub created_at: str,
-    pub updated_at: str,
+    pub id: {{key}},
+{{fields}}    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
 }
-
+{{extras}}
 impl vein.Model for {{model}} {
     fn blank() -> {{model}} {
         {{model}} {
-            id: 0,
-{{blanks}}            created_at: "",
-            updated_at: "",
+            id: {{no_key}},
+{{blanks}}            created_at: vein.DateTime { micros: 0 },
+            updated_at: vein.DateTime { micros: 0 },
         }
     }
 
@@ -156,7 +208,7 @@ impl vein.Model for {{model}} {
 
     fn validate({{one}}: {{model}}, mut errors: vein.Errors) {
 {{validations}}    }
-}
+{{rules}}}
 "##
 
 pub const SCAFFOLD_CONTROLLER: str = r##"/// REST actions for `{{many}}`.
@@ -173,9 +225,9 @@ pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails 
     }
 }
 
-/// `?page=`, `?per_page=` and `?sort=` work here.
+/// `?page=`, `?per_page=` and `?sort=` work here. Give every column you add to the list an index.
 priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
-    let order = c.sort(["id", "created_at", "updated_at"], "id")?
+    let order = c.sort(["id", "created_at"], "id")?
     c.paginate(vein.from<{{app}}.{{model}}>().order(order))?
 }
 
@@ -191,12 +243,13 @@ priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fai
 
 priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     let {{one}} = vein.find<{{app}}.{{model}}>(c.id()?)?
+    let edited = {{one}}.clone()
     let p = c.params("{{one}}")?
-    vein.assign(mut {{one}}, mut p)?
-    c.render(200, vein.save({{one}})?)
+    vein.assign(mut edited, mut p)?
+    c.render(200, vein.update({{one}}, edited)?)
 }
 
-priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     vein.destroy<{{app}}.{{model}}>(c.id()?)?
     c.no_content()
 }
@@ -222,16 +275,17 @@ pub const TEST: str = r##"/// The `{{many}}` API, tested on in-memory SQLite wit
 namespace {{app}}.{{many}}
 
 test "{{many}} can be created, read, updated and destroyed" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: {{app}}.migrations()), {{app}}.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite({{app}}.migrations())), {{app}}.App, vein.Rack } {
         let body = r#"{"{{one}}":{{{sample}}}}"#
         let created = vein.request(.Post, "/{{many}}", body: body.clone())
         assert created.status == 201
-        assert created.header("Location") == .Some("/{{many}}/1")
+        let path: str = created.header("Location") ?? ""
+        assert path.starts_with("/{{many}}/")
         assert vein.request(.Get, "/{{many}}").header("X-Total-Count") == .Some("1")
-        assert vein.request(.Patch, "/{{many}}/1", body: body).status == 200
-        assert vein.request(.Get, "/{{many}}/1").status == 200
-        assert vein.request(.Delete, "/{{many}}/1").status == 204
-        assert vein.request(.Get, "/{{many}}/1").status == 404
+        assert vein.request(.Patch, path, body: body).status == 200
+        assert vein.request(.Get, path).status == 200
+        assert vein.request(.Delete, path).status == 204
+        assert vein.request(.Get, path).status == 404
     }
 }
 "##
@@ -242,7 +296,7 @@ pub const TEST_CHILD: str = r##"/// The `{{many}}` API, tested on in-memory SQLi
 namespace {{app}}.{{many}}
 
 test "{{many}} are listed, and one without its parent is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: {{app}}.migrations()), {{app}}.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite({{app}}.migrations())), {{app}}.App, vein.Rack } {
         assert vein.request(.Get, "/{{many}}").header("X-Total-Count") == .Some("0")
         let orphan = vein.request(.Post, "/{{many}}", body: r#"{"{{one}}":{{{sample}}}}"#)
         assert orphan.status == 409

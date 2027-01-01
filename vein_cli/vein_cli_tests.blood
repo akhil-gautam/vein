@@ -31,6 +31,18 @@ test "a new app depends on the release that created it" {
     }
 }
 
+test "a PostgreSQL app says so, and an app on SQLite needs none of it" {
+    provide { std.sys.MemFs } {
+        assert vein("new shop --postgres")?.contains("export DATABASE_URL=")
+        assert std.sys.Fs.read_text("shop/main.blood")?.contains("sql.pg.Open(pool)")
+        assert std.sys.Fs.read_text("shop/package.blood")?.contains("name: \"crypto.awslc\"")
+        for file in ["shop/package.blood", "shop/main.blood"] { assert !std.sys.Fs.read_text(file)?.contains("{{") }
+        let _ = vein("new blog")?
+        assert !std.sys.Fs.read_text("blog/package.blood")?.contains("sql.pg")
+        assert refusal("new other --mysql")?.contains("usage: vein new")
+    }
+}
+
 test "names are spelled the way each file needs them" {
     let n = vein_cli.Names.parse("BlogPost")?
     assert n.model == "BlogPost" && n.one == "blog_post" && n.many == "blog_posts"
@@ -51,7 +63,7 @@ test "a scaffold writes every file and hooks itself up" {
         assert model.contains("pub order: Option<i64>,") && model.contains("pub author_id: i64,")
         assert !model.contains("{{")
         let schema = std.sys.Fs.read_text("db/migrations.blood")?
-        assert schema.contains("\"author_id\" INTEGER NOT NULL REFERENCES \"authors\"(id)")
+        assert schema.contains("vein.references(\"author_id\", \"authors\"),")
         assert !std.sys.Fs.read_text("controllers/posts.blood")?.contains("{{")
     }
 }
@@ -62,8 +74,30 @@ test "migrations made in the same second still get rising versions" {
         let _ = vein("g model post title:str")?
         let _ = vein("g model tag name:str")?
         let schema = std.sys.Fs.read_text("db/migrations.blood")?
-        assert schema.contains("version: 20260101000000, name: \"create_posts\"")
-        assert schema.contains("version: 20260101000001, name: \"create_tags\"")
+        assert schema.contains("vein.migration(20260101000000, \"create_posts\", [")
+        assert schema.contains("vein.migration(20260101000001, \"create_tags\", [")
+    }
+}
+
+test "fields can be arrays, enums, unique and keys of any kind" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        let _ = vein("g model author email:str:unique --uuid")?
+        let _ = vein("g model post author:references status:enum(draft,in_print) tags:str[] price:decimal?")?
+        let model = std.sys.Fs.read_text("models/post.blood")?
+        assert model.contains("pub author_id: vein.Uuid,") && model.contains("pub tags: vein.Array<str>,")
+        assert model.contains("pub price: Option<vein.Decimal>,") && model.contains("pub enum PostStatus { Draft, InPrint }")
+        assert model.contains("pub fn Post.author() -> vein.BelongsTo<Post, Author>")
+        assert std.sys.Fs.read_text("models/author.blood")?.contains("[vein.unique([\"email\"])]")
+        let _ = vein("g migration add_sku_to_posts sku:str?:index")?
+        let _ = vein("g migration remove_sku_from_posts sku:str?:index")?
+        let schema = std.sys.Fs.read_text("db/migrations.blood")?
+        assert schema.contains("vein.add_column(\"posts\", vein.column(\"sku\", .Text).optional())")
+        assert schema.contains("vein.drop_index(vein.index(\"posts\", [\"sku\"]))")
+        assert schema.contains("vein.create_enum(\"posts_status\", [\"draft\", \"in_print\"])")
+        assert refusal("g migration tidy_up")?.contains("name it add_COLUMN_to_TABLE")
+        assert refusal("g model tag kind:enum(a-b)")?.contains("can't be a value")
+        assert refusal("g model tag name:str:uniq")?.contains("isn't an option")
     }
 }
 

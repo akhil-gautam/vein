@@ -1,0 +1,39 @@
+/// JSON for responses, written in one go.
+namespace vein
+
+/// The space for a first try. Most responses fit, and it's free again once the response is sent.
+priv const ROOM: u64 = 16_384
+
+/// `value` as a JSON response.
+///
+/// `http.Response.json` goes over the value twice, first for its length and then to write it. This writes
+/// at once, and only starts again, with the exact length, when the value turns out to be longer than
+/// [[ROOM]].
+priv fn json_response<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(json_text(value, ROOM)) }
+}
+
+priv fn json_text<T: std.Json>(value: T, room: u64) -> str {
+    let out: Vec<u8> = std.Vec.zeroed_u8(room)
+    let length: u64 = 0
+    std.Json.to_json(value, mut out, mut length)
+    if length > room {
+        out = std.Vec.zeroed_u8(length)
+        length = 0
+        std.Json.to_json(value, mut out, mut length)
+    }
+    out.truncate(length)
+    let text: Option<str> = try std.Vec.into_str(move out)
+    // Only a type that writes something else than text gets here.
+    text ?? std.json.encode(value)
+}
+
+test "JSON is the same whether or not it fits at once" {
+    let times: Vec<DateTime> = [DateTime { micros: 1_767_225_600_000_000 }, DateTime { micros: std.i64.MAX }]
+    let words: Vec<str> = ["", "é\"\n", "a longer one"]
+    for room in 0..80 {
+        assert json_text(times, room) == std.json.encode(times)
+        assert json_text(words, room) == std.json.encode(words)
+    }
+    assert json_text(7i64, ROOM) == "7"
+}

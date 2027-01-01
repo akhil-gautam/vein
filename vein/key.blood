@@ -1,0 +1,69 @@
+/// Record ids of any type: integers, UUIDs and text.
+namespace vein
+
+/// A record's id, whatever its column's type: `vein.find<Post>(vein.key(7))`, or
+/// `vein.find<Post>(c.id()?)` for the one in the path.
+@derive(Eq, Ord, Hash, Show)
+pub struct Key { priv text: str }
+
+/// What can be a record's id.
+pub trait ToKey {
+    fn to_key(x: Self) -> Key
+}
+
+impl ToKey for i64 { fn to_key(x: i64) -> Key { Key { text: "$x" } } }
+impl ToKey for i32 { fn to_key(x: i32) -> Key { Key { text: "$x" } } }
+impl ToKey for str { fn to_key(x: str) -> Key { Key { text: x.clone() } } }
+impl ToKey for Uuid { fn to_key(x: Uuid) -> Key { Key { text: "$x" } } }
+impl ToKey for Key { fn to_key(x: Key) -> Key { x.clone() } }
+
+/// `x` as an id: `vein.key(post.author_id)`.
+pub fn key<K: ToKey>(x: K) -> Key { ToKey.to_key(x) }
+
+/// The id as an integer, for an `i64` column: `comment.post_id = c.id("post_id")?.to_i64()?`. Fails
+/// with `Error.NotFound` when it isn't one, because then no record has it.
+pub fn Key.to_i64(k: Key) -> i64 fails { Error } {
+    let n: Option<i64> = try std.num.parse_i64(k.text)
+    let .Some(id) = n else { fail no_such_id() }
+    id
+}
+
+/// The id as a UUID, for a `vein.Uuid` column. Fails with `Error.NotFound` when it isn't one.
+pub fn Key.to_uuid(k: Key) -> Uuid fails { Error } {
+    let .Some(u) = Uuid.parse(k.text) else { fail no_such_id() }
+    u
+}
+
+/// The id for use in a URL.
+priv fn encoded_key(k: Key) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, k.text)
+    out
+}
+
+priv fn no_such_id() -> Error { Error.NotFound { detail: "No record has this id" } }
+
+impl sql.ToVal for Key {
+    fn to_val(x: Key) -> sql.Val fails { sql.Error } { key_val(x) }
+}
+
+impl sql.Param for Key {
+    fn write_sql(x: Key, mut b: sql.QueryBuilder) { b.push_val(key_val(x)) }
+}
+
+/// As text, which the database reads as the type of the column it's compared with. An integer would
+/// never match a text key like `1234`.
+priv fn key_val(k: Key) -> sql.Val { sql.text(k.text) }
+
+/// The key a stored value stands for, or `.None` for `NULL`, 0, an empty text and the nil UUID: none
+/// of them is a saved record's id.
+priv fn key_of_val(v: sql.Val) -> Option<Key> {
+    let text: str = match v {
+        .Int(n) => "$n",
+        .Text(t) => t.clone(),
+        _ => return .None,
+    }
+    if text.is_empty() || text == "0" || text == NIL_UUID { .None } else { .Some(Key { text }) }
+}
+
+priv const NIL_UUID: str = "00000000-0000-0000-0000-000000000000"

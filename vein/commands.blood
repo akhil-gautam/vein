@@ -1,4 +1,4 @@
-/// The commands every app's `main` answers to: `server`, `routes`, `db:migrate` and `db:status`.
+/// The commands every app's `main` answers to: `server`, `routes` and the `db:` ones.
 namespace vein
 
 /// How `vein.run` serves.
@@ -8,6 +8,46 @@ pub struct Config {
     pub port: u16 = 3000,
     /// Listens on every interface instead of only this machine. `HOST=0.0.0.0` does the same.
     pub public: bool = false,
+    /// The most connections one server process keeps open. More wait to be accepted.
+    pub max_connections: u64 = 50_000,
+    /// The largest request body in bytes. A longer one answers 413.
+    pub max_body: u64 = 1_048_576,
+    /// How long a request may take to arrive, and an idle connection may stay open.
+    pub idle_ms: u64 = 60_000,
+    /// How long requests in flight may take to finish after SIGTERM.
+    pub drain_ms: u64 = 5000,
+}
+
+/// The most threads or processes a setting may ask for.
+priv const MAX_WORKERS: u64 = 200
+
+/// How many server processes run under the supervisor: the `PROCESSES` environment variable, or on
+/// Linux one per four CPUs and at least two, and elsewhere one. `PROCESSES=0` serves without a
+/// supervisor.
+pub fn processes() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    match setting("PROCESSES") {
+        .Some(n) => n,
+        // Only Linux spreads connections evenly over processes that share a port.
+        .None => if std.os.linux() { std.num.max(std.tasks.Tasks.width() / 4, 2) } else { 1 },
+    }
+}
+
+/// How many threads serve requests in each process, one request each: the `WORKERS` environment
+/// variable, or this process's share of the CPUs. Give SQLite as many readers:
+/// `sql.sqlite.Open(path, readers: vein.workers())`.
+pub fn workers() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    match setting("WORKERS") {
+        .Some(n) if n > 0 => n,
+        _ => std.num.max(std.tasks.Tasks.width() / std.num.max(processes(), 1), 1),
+    }
+}
+
+priv fn setting(name: str) -> Option<u64> needs { std.sys.Env } {
+    let n: Option<u64> = try std.num.parse_u64(env(name, ""))
+    match n {
+        .Some(v) => .Some(std.num.min(v, MAX_WORKERS)),
+        .None => .None,
+    }
 }
 
 /// The environment variable `name`, or `default` when it is unset or empty.
@@ -18,39 +58,141 @@ pub fn env(name: str, default: str) -> str needs { std.sys.Env } {
     }
 }
 
-priv const USAGE: str = "usage: blood run <app>.main -- [command]\n\n  server       serve the API (default)\n  routes       print the route table\n  db:migrate   run pending migrations\n  db:status    list migrations and whether each has run\n"
+/// Trusts the certificates in the PEM file at `path` instead of the system's, for a database whose
+/// certificate comes from its own authority, such as Amazon RDS. An empty `path` changes nothing.
+pub layer CaFile(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.is_empty() { return std.sys.TlsRoots.system_roots()? }
+        .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) }
+    }
+}
+
+priv const USAGE: str = "usage: blood run <app>.main -- [command]\n\n  server                 serve the API (default)\n  routes                 print the route table\n  db:migrate [VERSION]   run pending migrations, up to VERSION if given\n  db:rollback [STEPS]    undo the last migration, or the last STEPS\n  db:redo [STEPS]        undo and run them again\n  db:up VERSION          run only this migration\n  db:down VERSION        undo only this migration\n  db:prepare             migrate, and seed a database that was empty\n  db:seed                run the app's seed function\n  db:status              list migrations and whether each has run\n  db:version             the version the schema is at\n  db:schema              describe the tables as they are\n  db:dump [FILE]         write the schema as SQL, to FILE if given\n  db:load FILE           create the schema from such a file\n"
+
+/// The command the program was started with, such as `server` or one of your own. Check it in `main`
+/// before `vein.run` to add a command, as Rails apps add Rake tasks.
+pub fn command() -> str needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.is_empty() { "server" } else { args[0].clone() }
+}
+
+/// The number after the command, or `default`.
+priv fn number_after(default: u64) -> u64 needs { std.sys.Env } fails { BadNumber } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 2 { return default }
+    let n: Option<u64> = try std.num.parse_u64(args[1])
+    let .Some(value) = n else { fail BadNumber { text: args[1].clone() } }
+    value
+}
+
+priv struct BadNumber { text: str }
+
+/// Says on standard error what each migration did and how long it took, unless `VERBOSE=false`.
+priv layer Progress: Migrating needs { Application, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let since: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn statements(version: i64, text: str) -> Vec<str> { Application.migrating(version, text) }
+    fn started() { since.store(std.sys.Clock.now(), .Relaxed) }
+    fn finished(version: i64, name: str, forwards: bool) {
+        if env("VERBOSE", "true") == "false" { return }
+        let ms = std.sys.Clock.now().saturating_sub(since.load(.Relaxed)) / 1_000_000
+        std.sys.Stdio.eprintln("$version $name: ${if forwards { "migrated" } else { "undone" }} in $ms ms")
+    }
+}
 
 /// Runs the command in the program's first argument and returns its exit code.
-pub fn run(migrations: [sql.Migration], config: Config = Config {}) -> u8
+pub fn run(migrations: [Migration], config: Config = Config {}) -> u8
     needs {
-        Application, http.App, sql.Db, std.sys.Env, std.sys.Stdio,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        Application, http.App, sql.Db, LogBuffer, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process,
     }
 {
     let args: Vec<str> = std.os.args()
-    let command: str = if args.is_empty() { "server" } else { args[0].clone() }
-    try {
-        match command {
-            "server" => serve(migrations, config)?,
-            "routes" => say(draw().to_text())?,
-            "db:migrate" => say("${sql.migrate(migrations)?} migration(s) applied\n")?,
-            "db:status" => say(status_text(migrations, applied()?))?,
-            _ => {
-                std.sys.Stdio.eprintln(USAGE)
-                return 2
+    let command: str = command()
+    provide { Progress } {
+        try {
+            match command {
+                "server" => {
+                    check_migrated(migrations)?
+                    let _ = http.compile_app()?
+                    let n = processes()
+                    if args.len() == 3 && args[1] == SUPERVISED {
+                        serve(config, .Some(parent_id(args[2])))?
+                    } else if n == 0 {
+                        say_listening(config, 1)?
+                        serve(config, .None)?
+                    } else {
+                        // Fails when another server has the port, which the processes couldn't notice.
+                        let probe = http.listen_on(address(config), port(config)?)?
+                        std.sys.Net.close(move probe)?
+                        say_listening(config, n)?
+                        if !supervise(n, config.drain_ms)? { return 1 }
+                    }
+                },
+                "routes" => say(draw().to_text())?,
+                "db:migrate" => {
+                    let target = number_after(0)?
+                    say("${migrate_by(migrations, if target == 0 { .None } else { .Some(target.to_i64()) })?} migration(s) applied\n")?
+                },
+                "db:rollback" => say("${rollback_by(migrations, number_after(1)?)?} migration(s) undone\n")?,
+                "db:redo" => {
+                    let steps = number_after(1)?
+                    let undone = rollback_by(migrations, steps)?
+                    let _ = migrate_by(migrations, .None)?
+                    say("$undone migration(s) undone and applied again\n")?
+                },
+                "db:up" | "db:down" => {
+                    let version = number_after(0)?.to_i64()
+                    let did = migrate_one_by(migrations, version, command == "db:up")?
+                    say(if did { "$version is ${command[3..command.len()]}\n" } else { "nothing to do\n" })?
+                },
+                "db:prepare" => {
+                    // Two that start at once may both seed, which is why seeds look before they create.
+                    let is_new = schema_version()? == 0
+                    say("${migrate_by(migrations, .None)?} migration(s) applied\n")?
+                    if is_new { Application.seed()? }
+                },
+                "db:seed" => Application.seed()?,
+                "db:status" => say(status_text(migrations, ran()?))?,
+                "db:version" => say("${schema_version()?}\n")?,
+                "db:schema" => say(describe_schema()?)?,
+                "db:dump" => if args.len() < 2 { say(dump_schema()?)? } else { std.sys.Fs.write_atomic(args[1], std.bytes.of_str(dump_schema()?))? },
+                "db:load" => {
+                    if args.len() < 2 { fail DumpError { reason: "give it the file that db:dump wrote" } }
+                    load_schema(std.sys.Fs.read_text(args[1])?)?
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                },
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => complain("$command: ${std.text.show(kind)}"),
+            MigrationError.Refused { version, name, statement, cause } => complain(migration_error_text(.Refused { version, name, statement, cause })),
+            MigrationError.Edited { version, name } => complain(migration_error_text(.Edited { version, name })),
+            MigrationError.Irreversible { version, name } => complain(migration_error_text(.Irreversible { version, name })),
+            MigrationError.OutOfOrder { version } => complain(migration_error_text(.OutOfOrder { version })),
+            MigrationError.Unknown { version } => complain(migration_error_text(.Unknown { version })),
+            MigrationError.Database(cause) => complain(migration_error_text(.Database(cause))),
+            Error.Invalid { errors } => complain("$command: ${std.text.join(["${i.field} ${i.message}" for i in errors.items], ", ")}"),
+            Error.BadRequest { detail } | Error.Unauthorized { detail } | Error.Forbidden { detail } | Error.NotFound { detail } | Error.Conflict { detail } => complain("$command: $detail"),
+            Error.NoAction { name } => complain("no action $name"),
+            DumpError { reason } => complain("$command: $reason"),
+            std.Malformed => complain("$command: the file isn't text"),
+            BadNumber { text } => complain("$command takes a number, not \"$text\""),
+            Pending { count } => complain("$count pending migration(s): run db:migrate first"),
+            BadPort { text } => complain("PORT must be a number from 1 to 65535, not \"$text\""),
+            http.RouteConflict.Duplicate { method, path, .. } => complain("two routes match ${http.method_name(method)} $path"),
+            http.RouteConflict.InvalidPattern { path, reason, .. } => complain("bad route \"$path\": $reason"),
+            http.RouteConflict.AmbiguousParam { first_path, second_path, .. }
+                | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => complain("$first_path and $second_path name the same parameter differently"),
+            http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => complain("the route table can't be compiled"),
+            e => {
+                let hint: str = if sql.Db.dialect() == .Postgres { " (PostgreSQL's own log has the details)" } else { "" }
+                complain("database: ${std.text.show(e)}$hint")
             },
         }
-        0
-    } catch {
-        std.sys.IoError { kind, .. } => complain("$command: ${std.text.show(kind)}"),
-        Pending { count } => complain("$count pending migration(s): run db:migrate first"),
-        BadPort { text } => complain("PORT must be a number from 1 to 65535, not \"$text\""),
-        http.RouteConflict.Duplicate { method, path, .. } => complain("two routes match ${http.method_name(method)} $path"),
-        http.RouteConflict.InvalidPattern { path, reason, .. } => complain("bad route \"$path\": $reason"),
-        http.RouteConflict.AmbiguousParam { first_path, second_path, .. }
-            | http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => complain("$first_path and $second_path name the same parameter differently"),
-        http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => complain("the route table can't be compiled"),
-        e => complain("database: ${std.text.show(e)}"),
     }
 }
 
@@ -66,17 +208,16 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
 
-/// The versions in `schema_migrations`, or none before the first `db:migrate`.
-priv fn applied() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)", [])?
-    sql.column<i64>(sql"SELECT version FROM schema_migrations ORDER BY version")?
-}
-
-priv fn status_text(migrations: [sql.Migration], done: Vec<i64>) -> str {
+priv fn status_text(migrations: [Migration], done: [Ran]) -> str {
     let out: str = ""
     for m in migrations {
-        out.push(if done.contains(m.version) { "up    " } else { "down  " })
+        out.push(if has_run(done, m.version) { "up    " } else { "down  " })
         out.push("${m.version}  ${m.name}\n")
+    }
+    for r in done {
+        let known = false
+        for m in migrations { if m.version == r.version { known = true } }
+        if !known { out.push("up    ${r.version}  (not in this program)\n") }
     }
     out
 }
@@ -89,26 +230,127 @@ priv fn parse_port(text: str) -> u16 fails { BadPort } {
     }
 }
 
-/// Serves until SIGINT or SIGTERM, then finishes the requests in flight.
-priv fn serve(migrations: [sql.Migration], config: Config)
-    needs {
-        http.App, sql.Db, std.sys.Env, std.sys.Stdio,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-    }
-    fails { std.sys.IoError, http.RouteConflict, sql.Error, Pending, BadPort }
-{
-    let done = applied()?
+/// How often a worker checks whether to stop, and the log is written out.
+priv const TICK_MS: u64 = 100
+
+/// Marks a process started by the supervisor. Its process id follows.
+priv const SUPERVISED: str = "--supervised-by"
+
+/// A database behind on migrations would fail one request at a time, so refuse to start. An app without
+/// migrations uses a schema that something else looks after.
+priv fn check_migrated(migrations: [Migration]) needs { sql.Db } fails { sql.Error, Pending } {
+    if migrations.is_empty() { return }
+    let done = ran()?
     let count: u64 = 0
     for m in migrations {
-        if !done.contains(m.version) { count += 1 }
+        if !has_run(done, m.version) { count += 1 }
     }
     if count > 0 { fail Pending { count } }
-    let port = parse_port(env("PORT", "${config.port}"))?
-    let public = config.public || env("HOST", "127.0.0.1") == "0.0.0.0"
+}
+
+priv fn port(config: Config) -> u16 needs { std.sys.Env } fails { BadPort } { parse_port(env("PORT", "${config.port}"))? }
+
+priv fn is_public(config: Config) -> bool needs { std.sys.Env } { config.public || env("HOST", "127.0.0.1") == "0.0.0.0" }
+
+priv fn address(config: Config) -> u32 needs { std.sys.Env } { if is_public(config) { http.ANY_ADDR } else { http.LOOPBACK } }
+
+priv fn say_listening(config: Config, n: u64) needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { BadPort } {
+    let host = if is_public(config) { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("Listening on http://$host:${port(config)?} with $n process(es) of ${workers()} worker(s) (Ctrl-C to stop)")
+}
+
+priv fn parent_id(text: str) -> u64 {
+    let id: Option<u64> = try std.num.parse_u64(text)
+    id ?? 0
+}
+
+/// Whether process `id` is gone. Asked by a server whose supervisor was killed: without one it stops,
+/// so that no forgotten process keeps the port.
+priv fn is_gone(id: u64) -> bool needs { std.sys.Process } {
+    let there: Result<(), std.os.Errno> = try std.sys.Process.kill(id, 0)
+    there is .Err(_)
+}
+
+/// Serves on every worker until SIGINT or SIGTERM, then finishes the requests in flight. When one
+/// worker fails, all of them stop and the process ends with an error.
+priv fn serve(config: Config, supervisor: Option<u64>)
+    needs {
+        http.App, LogBuffer, std.tasks.Tasks, std.sys.Env, std.sys.Process,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+    fails { std.sys.IoError, BadPort }
+{
+    let n: u64 = workers()
+    let options = http.ServeOptions {
+        config: http.Config { max_body: config.max_body, idle_ms: config.idle_ms, queue_at_cap: true },
+        max_conns: std.num.max(config.max_connections / n, 1),
+        tick_ms: .Some(TICK_MS),
+        drain_ms: config.drain_ms,
+    }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
-    let listener = http.listen_on(if public { http.ANY_ADDR } else { http.LOOPBACK }, port)?
+    // The workers of a process accept from one listener, so an idle one takes the next connection.
+    // Processes each have their own, and the kernel spreads connections over them.
+    let listener = if supervisor is .Some { http.listen_reuseport_on(address(config), port(config)?)? } else { http.listen_on(address(config), port(config)?)? }
     defer std.sys.Net.close(move listener)?
-    std.sys.Stdio.eprintln("Listening on http://${if public { "0.0.0.0" } else { "127.0.0.1" }}:$port (Ctrl-C to stop)")
-    http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+    let stop = std.sync.Atomic.new<bool>(false)
+    let failure = std.sync.Mutex.new<Option<std.sys.IoError>>(.None)
+    provide { CountedConnections } {
+        scope {
+            let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 1..n {
+                let worker: std.tasks.Task<(), std.tasks.NoError> = fork { stop_all(stop, failure, work(listener, options, n, stop)) }
+                others.push_linear(move worker)
+            }
+            stop_all(stop, failure, work_first(listener, signals, options, n, stop, supervisor))
+            for worker in move others { worker.join_ok() }
+        }
+    }
+    if std.sync.Mutex.into_inner<Option<std.sys.IoError>>(move failure) is .Some(e) { fail e }
+}
+
+/// One worker, until `stop`. Returns what went wrong, if anything.
+priv fn work(listener: std.os.Fd, options: http.ServeOptions, n: u64, stop: std.sync.Atomic<bool>) -> Option<std.sys.IoError>
+    needs { http.App, Connections, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        provide { FairNet(n), FairPoll } {
+            http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+                if stop.load(.Acquire) { .Stop } else { .Continue }
+            })?
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        _ => .Some(std.sys.IoError { kind: .Invalid, path: "routes" }),
+    }
+}
+
+/// The worker that also answers the signals, writes out the log and watches the supervisor.
+priv fn work_first(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: http.ServeOptions, n: u64, stop: std.sync.Atomic<bool>, supervisor: Option<u64>) -> Option<std.sys.IoError>
+    needs { http.App, Connections, LogBuffer, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+{
+    try {
+        provide { FairNet(n), FairPoll } {
+            http.serve_on_signals(listener, signals, options, |_ms: u64| -> http.TickAction {
+                LogBuffer.flush()
+                let orphaned = supervisor is .Some(id) && is_gone(id)
+                if orphaned || stop.load(.Acquire) { .Stop } else { .Continue }
+            })?
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        _ => .Some(std.sys.IoError { kind: .Invalid, path: "routes" }),
+    }
+}
+
+/// Called as a worker ends: stops the others and keeps the first failure.
+priv fn stop_all(stop: std.sync.Atomic<bool>, failure: std.sync.Mutex<Option<std.sys.IoError>>, ended: Option<std.sys.IoError>) {
+    if ended is .Some(e) {
+        failure.with { mut first =>
+            if first is .None { first = .Some(e.clone()) }
+        }
+    }
+    stop.store(true, .Release)
 }

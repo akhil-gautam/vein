@@ -1,0 +1,289 @@
+/// Associations between models.
+///
+/// The model with the foreign key names what it belongs to, and the other direction follows:
+///
+///     pub fn Comment.post() -> vein.BelongsTo<Comment, Post> { vein.belongs_to("post_id") }
+///
+///     let post = vein.parent(comment, Comment.post())?
+///     let comments = vein.children(post, Comment.post())?.order("-created_at").all()?
+///
+/// A model can have several, even to the same one: a book's author and its editor, or a category's
+/// parent category.
+namespace vein
+
+/// Each `C` has a column that holds the id of a `P`: Rails' `belongs_to`, and `has_many` or `has_one`
+/// seen from the other side.
+pub struct BelongsTo<C, P> {
+    priv foreign_key: str,
+    /// The parent's column, when it isn't the key.
+    priv references: Option<str>,
+    /// For a polymorphic one: the column that says which model, and what it holds for a `P`.
+    priv kind: Option<(str, str)>,
+    /// More columns of the key, for one of several: the child's, and the parent's that it must equal.
+    priv more: Vec<(str, str)>,
+}
+
+/// `C` belongs to a `P`, whose id is in `foreign_key`, such as `"post_id"`.
+pub fn belongs_to<C, P>(foreign_key: str) -> BelongsTo<C, P> {
+    BelongsTo { foreign_key: foreign_key.clone(), references: .None, kind: .None, more: [] }
+}
+
+/// `C` belongs to a `P` or to one of several other models: Rails' `polymorphic: true`. The columns
+/// `<name>_type` and `<name>_id` say which. `type_name` is what the first holds for a `P`; Rails
+/// stores the model's name.
+///
+///     pub fn Review.book() -> vein.BelongsTo<Review, Book> { vein.belongs_to_any("subject", "Book") }
+///     pub fn Review.author() -> vein.BelongsTo<Review, Author> { vein.belongs_to_any("subject", "Author") }
+pub fn belongs_to_any<C, P>(name: str, type_name: str) -> BelongsTo<C, P> {
+    BelongsTo { foreign_key: "${name}_id", references: .None, kind: .Some(("${name}_type", type_name.clone())), more: [] }
+}
+
+/// Matches the foreign key with `column` of the parent instead of its key: Rails' `primary_key:`.
+pub fn BelongsTo.references<C, P>(move a: BelongsTo<C, P>, column: str) -> BelongsTo<C, P> {
+    a.references = .Some(column.clone())
+    a
+}
+
+/// Adds a column to match, for a parent whose key is several: the child's `column` must also equal
+/// `parent_column`. An order line of a shop's order:
+///
+///     pub fn Line.order() -> vein.BelongsTo<Line, Order> {
+///         vein.belongs_to<Line, Order>("order_number").references("number").and_by("shop_id", "shop_id")
+///     }
+pub fn BelongsTo.and_by<C, P>(move a: BelongsTo<C, P>, column: str, parent_column: str) -> BelongsTo<C, P> {
+    a.more.push((column.clone(), parent_column.clone()))
+    a
+}
+
+/// The parent's column that the foreign key holds.
+priv fn parent_column<C, P: sql.Table>(a: BelongsTo<C, P>) -> str {
+    match a.references { .Some(c) => c.clone(), .None => sql.Table.pk_column<P>() }
+}
+
+/// The child's columns that point to the parent.
+priv fn child_columns<C, P>(a: BelongsTo<C, P>) -> Vec<str> {
+    let out: Vec<str> = [a.foreign_key.clone()]
+    for pair in a.more { out.push(pair.0.clone()) }
+    out
+}
+
+/// The parent's columns they point to, in the same order.
+priv fn parent_columns<C, P: sql.Table>(a: BelongsTo<C, P>) -> Vec<str> {
+    let out: Vec<str> = [parent_column(a)]
+    for pair in a.more { out.push(pair.1.clone()) }
+    out
+}
+
+/// The parent's `column` as the child holds it: a polymorphic id's column holds ids of several types, so
+/// it's text, and so must the other side be.
+priv fn as_held<C, P: sql.Table>(a: BelongsTo<C, P>, column: str) -> sql.Query {
+    let it = column_of<P>(column)
+    if a.kind is .Some { sql"CAST($it AS text)" } else { it }
+}
+
+/// The condition that ties a child's row to its parent's, for a join or a subquery.
+priv fn tie<C: sql.Table, P: sql.Table>(a: BelongsTo<C, P>) -> sql.Query {
+    let theirs = parent_columns(a)
+    let ours = child_columns(a)
+    let parts: Vec<sql.Query> = []
+    for i in 0..ours.len() { parts.push(sql"${column_of<C>(ours[i])} = ${as_held(a, theirs[i])}") }
+    if a.kind is .Some((column, name)) { parts.push(sql"${column_of<C>(column)} = $name") }
+    sql.join_queries(parts, " AND ")
+}
+
+/// The keys in `columns` of `record`, or `.None` when one of them is empty.
+priv fn keys_in<T: sql.Row + sql.Params>(record: T, columns: [str]) -> Option<Vec<Key>> fails { sql.Error } {
+    let out: Vec<Key> = []
+    for column in columns {
+        let .Some(k) = key_of_val(value_of(record, column)?) else { return .None }
+        out.push(k)
+    }
+    .Some(out)
+}
+
+/// Several keys as one text that no other keys give.
+priv fn joined(keys: [Key]) -> str {
+    if keys.len() == 1 { return keys[0].text.clone() }
+    std.text.join(["${k.text.len()}:${k.text}" for k in keys], "")
+}
+
+/// Keeps the rows whose `columns` together are one of `keys`: Rails' `where([:hall, :number] => [[1, 2], [1, 3]])`.
+///
+///     let seats = vein.from<Seat>().where_in_keys(["hall", "number"], [[vein.key(1i64), vein.key(2i64)], [vein.key(1i64), vein.key(3i64)]])?.all()?
+///
+/// An empty list keeps nothing. Fails with `sql.Error.Usage` when a key has more or fewer values than there
+/// are columns.
+pub fn Relation.where_in_keys<T: sql.Table>(move r: Relation<T>, columns: [str], keys: [Vec<Key>]) -> Relation<T> fails { sql.Error } {
+    if columns.is_empty() { fail sql.Error.Usage }
+    for k in keys { if k.len() != columns.len() { fail sql.Error.Usage } }
+    with_keys(move r, columns, keys)
+}
+
+/// Keeps the rows whose `columns` are one of `wanted`.
+priv fn with_keys<T: sql.Table>(move r: Relation<T>, columns: [str], wanted: [Vec<Key>]) -> Relation<T> {
+    if wanted.is_empty() { return r.none() }
+    if columns.len() == 1 {
+        let list: Vec<Key> = [keys[0].clone() for keys in wanted]
+        return r.where_in(columns[0], list)
+    }
+    let any: Vec<sql.Query> = []
+    for keys in wanted {
+        let all: Vec<sql.Query> = [sql"${column_of<T>(columns[i])} = ${keys[i]}" for i in 0..columns.len()]
+        any.push(sql"(${sql.join_queries(all, " AND ")})")
+    }
+    r.where(sql"(${sql.join_queries(any, " OR ")})")
+}
+
+/// Columns next to each other, as a subquery selects them.
+priv fn beside(columns: [sql.Query]) -> sql.Query { sql.join_queries(columns, ", ") }
+
+/// The value in `column` of `record`.
+priv fn value_of<T: sql.Row + sql.Params>(record: T, column: str) -> sql.Val fails { sql.Error } {
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let values: Vec<sql.Val> = sql.Params.encode_params(record)?
+    for i in 0..columns.len() {
+        if columns[i] == column { return values[i].clone() }
+    }
+    fail sql.Error.Usage
+}
+
+/// The id of `record`, or `.None` when it isn't saved yet.
+pub fn id_of<T: sql.Table + sql.Row + sql.Params>(record: T) -> Option<Key> fails { sql.Error } {
+    key_of_val(value_of(record, sql.Table.pk_column<T>())?)
+}
+
+/// The key of the parent that `child` points to, or `.None` when it points to nothing or, for a
+/// polymorphic association, to another model.
+priv fn parent_key<C: sql.Row + sql.Params, P>(child: C, a: BelongsTo<C, P>) -> Option<Vec<Key>> fails { sql.Error } {
+    if a.kind is .Some((column, name)) {
+        let kind = value_of(child, column)?
+        if !(kind is .Text(t) && t == name) { return .None }
+    }
+    keys_in(child, child_columns(a))?
+}
+
+/// The record `child` belongs to, or `.None` when its foreign key is empty.
+pub fn parent<C: sql.Row + sql.Params, P: Model + sql.Table + sql.Row>(child: C, a: BelongsTo<C, P>) -> Option<P> needs { sql.Db } fails { sql.Error } {
+    let .Some(keys) = parent_key(child, a)? else { return .None }
+    with_keys(from<P>(), parent_columns(a), [keys]).first()?
+}
+
+/// The records that belong to `owner`, as a query to refine: Rails' `has_many`. An owner that isn't
+/// saved has none.
+pub fn children<C: Model + sql.Table, P: Model + sql.Table + sql.Row + sql.Params>(owner: P, a: BelongsTo<C, P>) -> Relation<C> fails { sql.Error } {
+    let .Some(keys) = keys_in(owner, parent_columns(a))? else { return from<C>().none() }
+    let all = from<C>()
+    let columns = child_columns(a)
+    for i in 0..columns.len() { all = all.where_eq(columns[i], keys[i]) }
+    match a.kind { .Some((column, name)) => all.where_eq(column, name), .None => all }
+}
+
+/// The one record that belongs to `owner`, the first by id if there are more: Rails' `has_one`.
+pub fn child<C: Model + sql.Table + sql.Row, P: Model + sql.Table + sql.Row + sql.Params>(owner: P, a: BelongsTo<C, P>) -> Option<C> needs { sql.Db } fails { sql.Error } {
+    children(owner, a)?.first()?
+}
+
+/// The records that belong to any row of `owners`. Chain it to go further down, as Rails'
+/// `has_many :through` does. An author's reviews, through their books:
+///
+///     let books = vein.children(author, Book.author())?
+///     let reviews = vein.children_of(books, Review.book())
+pub fn children_of<C: Model + sql.Table, P: Model + sql.Table>(owners: Relation<P>, a: BelongsTo<C, P>) -> Relation<C> needs { sql.Db } {
+    let theirs: Vec<sql.Query> = [as_held(a, name) for name in parent_columns(a)]
+    let ours: Vec<sql.Query> = [column_of<C>(name) for name in child_columns(a)]
+    let found = from<C>().where(sql"(${beside(ours)}) IN (${subquery(owners, beside(theirs))})")
+    match a.kind { .Some((column, name)) => found.where_eq(column, name), .None => found }
+}
+
+/// The records that any row of `children` belongs to. A book's topics, through the labels that link
+/// them, as Rails' `has_and_belongs_to_many` and `has_many :through` give them:
+///
+///     let labels = vein.children(book, Label.book())?
+///     let topics = vein.parents_of(labels, Label.topic())
+pub fn parents_of<C: Model + sql.Table, P: Model + sql.Table>(children: Relation<C>, a: BelongsTo<C, P>) -> Relation<P> needs { sql.Db } {
+    let theirs: Vec<sql.Query> = [as_held(a, name) for name in parent_columns(a)]
+    let ours: Vec<sql.Query> = [column_of<C>(name) for name in child_columns(a)]
+    let those = match a.kind { .Some((column, name)) => children.clone().where_eq(column, name), .None => children.clone() }
+    from<P>().where(sql"(${beside(theirs)}) IN (${subquery(those, beside(ours))})")
+}
+
+/// The parents of many records, loaded with one query.
+pub struct Parents<C, P> {
+    priv link: BelongsTo<C, P>,
+    priv by_key: Map<str, P>,
+}
+
+/// Loads the parent of every record in `children` with one query, instead of one query each: Rails'
+/// `includes`. Then `authors.of(book)` needs no query.
+///
+///     let authors = vein.load_parents(books, Book.author())?
+///     for book in books { use(authors.of(book)) }
+pub fn load_parents<C: sql.Row + sql.Params, P: Model + sql.Table + sql.Row + sql.Params>(children: [C], a: BelongsTo<C, P>) -> Parents<C, P> needs { sql.Db } fails { sql.Error } {
+    let wanted: Vec<Vec<Key>> = []
+    let seen: Set<str> = Set.new<str>()
+    for child in children {
+        if parent_key(child, a)? is .Some(keys) {
+            if seen.insert(joined(keys)) { wanted.push(keys) }
+        }
+    }
+    let by_key: Map<str, P> = Map.new<str, P>()
+    if wanted.is_empty() { return Parents { link: a.clone(), by_key } }
+    let columns = parent_columns(a)
+    for found in move with_keys(from<P>(), columns, wanted).unordered().all()? {
+        if keys_in(found, columns)? is .Some(keys) { let _ = by_key.insert(joined(keys), found) }
+    }
+    Parents { link: a.clone(), by_key }
+}
+
+/// The loaded parent of `child`.
+pub fn Parents.of<C: sql.Row + sql.Params, P: std.Clone>(p: Parents<C, P>, child: C) -> Option<P> {
+    let keys: Option<Option<Vec<Key>>> = try parent_key(child, p.link)
+    match keys {
+        .Some(.Some(k)) => p.by_key.lookup(joined(k)),
+        _ => .None,
+    }
+}
+
+/// The children of many records, loaded with one query.
+pub struct Children<C, P> {
+    priv columns: Vec<str>,
+    priv by_key: Map<str, Vec<C>>,
+    priv none: Option<P>,
+}
+
+/// Loads the children of every owner with one query: Rails' `includes`. `query` filters and orders
+/// them, as in `vein.from<Review>().order("-stars")`. A `limit` in it counts for all owners together, and
+/// `per_owner` for each of them: 3 gives every book its three best reviews. `per_owner` doesn't go with
+/// `group` or `distinct`, and then fails with `sql.Error.Usage`.
+///
+///     let reviews = vein.load_children(books, Review.book(), vein.from<Review>())?
+///     for book in books { use(reviews.of(book)) }
+pub fn load_children<C: Model + sql.Table + sql.Row + sql.Params, P: Model + sql.Table + sql.Row + sql.Params>(owners: [P], a: BelongsTo<C, P>, move query: Relation<C>, per_owner: u64 = std.u64.MAX) -> Children<C, P> needs { sql.Db } fails { sql.Error } {
+    let columns = parent_columns(a)
+    let wanted: Vec<Vec<Key>> = []
+    for owner in owners {
+        if keys_in(owner, columns)? is .Some(keys) { wanted.push(keys) }
+    }
+    let by_key: Map<str, Vec<C>> = Map.new<str, Vec<C>>()
+    if wanted.is_empty() { return Children { columns, by_key, none: .None } }
+    let ours = child_columns(a)
+    let rows = with_keys(move query, ours, wanted)
+    if a.kind is .Some((kind, name)) { rows = rows.where_eq(kind, name) }
+    if per_owner < std.u64.MAX { rows = first_of_each(rows, ours, per_owner)? }
+    for found in move rows.all()? {
+        let .Some(keys) = keys_in(found, ours)? else { continue }
+        let group: Vec<C> = by_key.remove(joined(keys)) ?? []
+        group.push(found)
+        let _ = by_key.insert(joined(keys), group)
+    }
+    Children { columns, by_key, none: .None }
+}
+
+/// The loaded children of `owner`, or an empty list.
+pub fn Children.of<C: std.Clone, P: sql.Row + sql.Params>(c: Children<C, P>, owner: P) -> Vec<C> {
+    let keys: Option<Option<Vec<Key>>> = try keys_in(owner, c.columns)
+    match keys {
+        .Some(.Some(k)) => c.by_key.lookup(joined(k)) ?? [],
+        _ => [],
+    }
+}

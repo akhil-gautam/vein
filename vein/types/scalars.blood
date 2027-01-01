@@ -1,0 +1,347 @@
+/// UUIDs, exact decimals, JSON documents, binary data and hstore.
+namespace vein
+
+/// A `uuid`. `Uuid.nil()` is a key that hasn't been given out yet.
+@derive(Copy, Eq, Ord, Hash, Column)
+pub struct Uuid { priv value: std.Uuid }
+
+pub fn Uuid.nil() -> Uuid { Uuid { value: std.Uuid.nil() } }
+
+/// A random UUID (version 4).
+pub fn Uuid.random() -> Uuid needs { std.sys.Random } fails { std.os.Errno } { Uuid { value: std.Uuid.v4()? } }
+
+/// A UUID that sorts by when it was made (version 7), which keeps an index on it compact.
+pub fn Uuid.ordered() -> Uuid needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } { Uuid { value: std.Uuid.v7()? } }
+
+/// Reads `0198c3f2-...`. `.None` when `text` isn't a UUID.
+pub fn Uuid.parse(text: str) -> Option<Uuid> {
+    let value: Option<std.Uuid> = try std.Uuid.parse(text)
+    match value {
+        .Some(v) => .Some(Uuid { value: v }),
+        .None => .None,
+    }
+}
+
+pub fn Uuid.is_nil(u: Uuid) -> bool { u == Uuid.nil() }
+
+impl Scalar for Uuid {
+    fn write(x: Uuid) -> str { x.value.text() }
+    fn read(text: str) -> Option<Uuid> { Uuid.parse(text) }
+    fn expected() -> str { "a UUID" }
+}
+
+/// An exact `numeric`, such as a price: never rounded, unlike `f64`. A response holds it as a string,
+/// as Rails does, and a request may send a string or a number.
+@derive(Column)
+pub struct Decimal { priv text: str }
+
+/// Reads `12.50`, `-3` or `1.5e3`. `.None` for anything else, `NaN` and infinity included.
+pub fn Decimal.parse(text: str) -> Option<Decimal> {
+    let .Some((digits, scale)) = decimal_parts(text) else { return .None }
+    .Some(Decimal { text: decimal_text(digits, scale) })
+}
+
+pub fn Decimal.zero() -> Decimal { Decimal { text: "0" } }
+
+pub fn Decimal.from_i64(n: i64) -> Decimal { Decimal { text: "$n" } }
+
+/// `n` hundredths: `Decimal.from_cents(1250)` is 12.50.
+pub fn Decimal.from_cents(n: i64) -> Decimal { Decimal { text: decimal_text(std.bigint.BigInt.from_i64(n), 2) } }
+
+/// The nearest `f64`, for arithmetic that may round.
+pub fn Decimal.to_f64(x: Decimal) -> f64 {
+    let n: Option<f64> = try std.num.parse_f64(x.text)
+    n ?? 0.0
+}
+
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let (x, y, scale) = aligned(a, b)
+    Decimal { text: decimal_text(x.add(y), scale) }
+}
+
+pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal {
+    let (x, y, scale) = aligned(a, b)
+    Decimal { text: decimal_text(x.sub(y), scale) }
+}
+
+pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    let (x, xs) = parts(a)
+    let (y, ys) = parts(b)
+    Decimal { text: decimal_text(x.mul(y), xs + ys) }
+}
+
+/// `x` with `places` digits after the point. Halves round away from zero, as PostgreSQL's `round` does.
+pub fn Decimal.round(x: Decimal, places: u64) -> Decimal {
+    let (digits, scale) = parts(x)
+    if scale <= places { return Decimal { text: decimal_text(digits.mul(power_of_ten(places - scale)), places) } }
+    let unit = power_of_ten(scale - places)
+    let doubled = digits.abs().mul(std.bigint.BigInt.from_i64(2)).add(unit)
+    // A power of ten is never zero, which is all that can go wrong.
+    let divided: Option<std.bigint.BigInt> = try doubled.div(unit.mul(std.bigint.BigInt.from_i64(2)))
+    let rounded: std.bigint.BigInt = divided ?? std.bigint.BigInt.zero()
+    Decimal { text: decimal_text(if digits.is_neg() { rounded.neg() } else { rounded }, places) }
+}
+
+/// -1, 0 or 1. `1.5` and `1.50` are equal.
+impl std.Ord for Decimal {
+    fn cmp(a: Decimal, b: Decimal) -> Ordering {
+        let (x, y, _) = aligned(a, b)
+        x.cmp(y)
+    }
+    fn unordered(_a: Decimal) -> bool { false }
+}
+
+impl std.Eq for Decimal {
+    fn eq(a: Decimal, b: Decimal) -> bool {
+        if a.text == b.text { return true }
+        let (x, y, _) = aligned(a, b)
+        x == y
+    }
+}
+
+impl Scalar for Decimal {
+    fn write(x: Decimal) -> str { x.text.clone() }
+    fn write_json(x: Decimal, mut out: [u8], mut at: u64) { std.Json.to_json(x.text, mut out, mut at) }
+    fn read(text: str) -> Option<Decimal> {
+        // What PostgreSQL writes is already in this form, so it's kept as it is.
+        if is_plain_decimal(text) { .Some(Decimal { text: text.clone() }) } else { Decimal.parse(text) }
+    }
+    fn expected() -> str { "a decimal number, such as 12.50" }
+}
+
+/// Whether `text` is digits with at most one point between them and at most one leading minus.
+priv fn is_plain_decimal(text: [u8]) -> bool {
+    let n = text.len()
+    let start: u64 = if n > 0 && text[0] == '-' { 1 } else { 0 }
+    let point = false
+    for i in start..n {
+        let b = text[i]
+        if b >= '0' && b <= '9' { continue }
+        if b != '.' || point || i == start || i + 1 == n { return false }
+        point = true
+    }
+    n > start
+}
+
+/// Digits and how many of them follow the point. An exponent beyond 1,000 is refused: a request could
+/// otherwise ask for a number that fills the memory.
+priv fn decimal_parts(text: str) -> Option<(std.bigint.BigInt, u64)> {
+    let lower = text.lower()
+    let pieces: Vec<str> = lower.split("e")
+    if pieces.len() > 2 || pieces[0].len() > 2000 { return .None }
+    let plain: str = if pieces[0].starts_with("+") { pieces[0][1..pieces[0].len()].clone() } else { pieces[0].clone() }
+    if !is_plain_decimal(plain) { return .None }
+    let exponent: i64 = 0
+    if pieces.len() == 2 {
+        let parsed: Option<i64> = try std.num.parse_i64(if pieces[1].starts_with("+") { pieces[1][1..pieces[1].len()].clone() } else { pieces[1].clone() })
+        let .Some(e) = parsed else { return .None }
+        if e > 1000 || e < -1000 { return .None }
+        exponent = e
+    }
+    let point: Option<u64> = try plain.find(".")
+    let after: u64 = match point { .Some(at) => plain.len() - at - 1, .None => 0 }
+    let parsed: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse(plain.replace(".", ""))
+    let .Some(digits) = parsed else { return .None }
+    let scale = after.to_i64() - exponent
+    if scale >= 0 { return .Some((digits, scale.to_u64())) }
+    .Some((digits.mul(power_of_ten((0 - scale).to_u64())), 0))
+}
+
+priv fn parts(x: Decimal) -> (std.bigint.BigInt, u64) { decimal_parts(x.text) ?? (std.bigint.BigInt.zero(), 0) }
+
+priv fn power_of_ten(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(10).pow(n.to_u32()) }
+
+/// Both as digits of the same scale.
+priv fn aligned(a: Decimal, b: Decimal) -> (std.bigint.BigInt, std.bigint.BigInt, u64) {
+    let (x, xs) = parts(a)
+    let (y, ys) = parts(b)
+    if xs >= ys { (x, y.mul(power_of_ten(xs - ys)), xs) } else { (x.mul(power_of_ten(ys - xs)), y, ys) }
+}
+
+priv fn decimal_text(digits: std.bigint.BigInt, scale: u64) -> str {
+    let body: str = digits.abs().to_str()
+    if body.len() <= scale { body = "${"0".repeat(scale - body.len() + 1)}$body" }
+    let out: str = if digits.is_neg() { "-" } else { "" }
+    out.push(body[0..body.len() - scale])
+    if scale > 0 {
+        out.push(".")
+        out.push(body[body.len() - scale..body.len()])
+    }
+    out
+}
+
+/// A `jsonb` or `json` document. It goes into a response as it is.
+@derive(Eq, Column)
+pub struct Json { priv raw: str }
+
+/// An empty object.
+pub fn Json.empty() -> Json { Json { raw: "{}" } }
+
+/// Any value with `std.Json`, as a document: `vein.Json.of(settings)`.
+pub fn Json.of<T: std.Json>(value: T) -> Json { Json { raw: std.json.encode(value) } }
+
+/// `.None` when `text` isn't JSON.
+pub fn Json.parse(text: str) -> Option<Json> {
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    if value is .Some { .Some(Json { raw: text.clone() }) } else { .None }
+}
+
+pub fn Json.text(j: Json) -> str { j.raw.clone() }
+
+/// The document as a `T`, or `.None` when it has another shape.
+pub fn Json.decode<T: std.Json>(j: Json) -> Option<T> {
+    let out: Option<T> = try std.json.decode<T>(j.raw)
+    out
+}
+
+/// The member `key` of an object: `let theme: Option<str> = user.settings.get("theme")`. Rails calls
+/// this a store accessor.
+pub fn Json.get<T: Attr>(j: Json, key: str) -> Option<T> {
+    let .Some(document) = j.decode<std.json.Value>() else { return .None }
+    let member: Option<std.json.Value> = try document.get(key)
+    match member {
+        .Some(v) => Attr.read<T>(v),
+        .None => .None,
+    }
+}
+
+/// Writes the member `key`, keeping the others. Anything but an object is replaced by one.
+pub fn Json.set<T: std.Json>(mut j: Json, key: str, value: T) {
+    let encoded: Option<std.json.Value> = try std.json.decode<std.json.Value>(std.json.encode(value))
+    let added: std.json.Value = encoded ?? std.json.Value.Null
+    let out = std.json.object()
+    if j.decode<std.json.Value>() is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    out.push(key, added)
+    j.raw = std.json.encode(out.finish())
+}
+
+impl Scalar for Json {
+    fn write(x: Json) -> str { x.raw.clone() }
+    /// PostgreSQL only writes valid JSON, and a request's was parsed before it gets here.
+    fn read(text: str) -> Option<Json> { .Some(Json { raw: text.clone() }) }
+    fn expected() -> str { "JSON" }
+    fn is_json() -> bool { true }
+}
+
+/// A `bytea`. A request and a response hold it in Base64.
+@derive(Eq, Column)
+pub struct Binary { pub bytes: Vec<u8> }
+
+impl Scalar for Binary {
+    fn write(x: Binary) -> str { "\\x${std.enc.hex_str(x.bytes)}" }
+    fn read(text: str) -> Option<Binary> {
+        if !text.starts_with("\\x") { return .None }
+        let bytes: Option<Vec<u8>> = try std.enc.hex_decode_vec(text[2..text.len()])
+        match bytes { .Some(b) => .Some(Binary { bytes: b }), .None => .None }
+    }
+    fn expected() -> str { "Base64" }
+    fn json(x: Binary) -> str { std.enc.base64_str(x.bytes, .Standard) }
+    fn from_request(text: str) -> Option<Binary> {
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .Standard)
+        match bytes { .Some(b) => .Some(Binary { bytes: b }), .None => .None }
+    }
+}
+
+/// An `hstore`: text keys, each with a text value or none. JSON holds it as an object.
+@derive(Eq, Column)
+pub struct Hstore { pub pairs: Vec<HstorePair> }
+
+@derive(Eq)
+pub struct HstorePair { pub key: str, pub value: Option<str> }
+
+pub fn Hstore.get(h: Hstore, key: str) -> Option<str> {
+    for pair in h.pairs {
+        if pair.key == key { return pair.value.clone() }
+    }
+    .None
+}
+
+impl Scalar for Hstore {
+    fn write(x: Hstore) -> str {
+        let items: Vec<str> = []
+        for pair in x.pairs {
+            let value: str = match pair.value { .Some(v) => quoted(v), .None => "NULL" }
+            items.push("${quoted(pair.key)}=>$value")
+        }
+        std.text.join(items, ", ")
+    }
+    fn read(text: str) -> Option<Hstore> {
+        let pairs: Vec<HstorePair> = []
+        let at: u64 = 0
+        while at < text.len() {
+            let .Some(key) = quoted_at(text, mut at) else { return .None }
+            if !text.matches_at(at, "=>") { return .None }
+            at += 2
+            let value: Option<str> = .None
+            if text.matches_at(at, "NULL") {
+                at += 4
+            } else {
+                let .Some(v) = quoted_at(text, mut at) else { return .None }
+                value = .Some(v)
+            }
+            pairs.push(HstorePair { key, value })
+            if text.matches_at(at, ", ") { at += 2 } else if at < text.len() { return .None }
+        }
+        .Some(Hstore { pairs })
+    }
+    fn expected() -> str { "an object of strings" }
+    fn json(x: Hstore) -> str {
+        let out = std.json.object()
+        for pair in x.pairs {
+            out.push(pair.key, match pair.value { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+        }
+        std.json.encode(out.finish())
+    }
+    fn from_request(text: str) -> Option<Hstore> {
+        let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+        let .Some(.Object { keys, values }) = parsed else { return .None }
+        let pairs: Vec<HstorePair> = []
+        for i in 0..keys.len() {
+            let value: Option<str> = match values.get(i) {
+                .Str { value: v } => .Some(v.clone()),
+                .Null => .None,
+                _ => return .None,
+            }
+            pairs.push(HstorePair { key: keys.get(i).clone(), value })
+        }
+        .Some(Hstore { pairs })
+    }
+    fn is_json() -> bool { true }
+}
+
+/// `text` in double quotes, with quotes and backslashes escaped, as in an array, a range or an hstore.
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Reads the quoted text that starts at `at`, and moves `at` past it.
+priv fn quoted_at(text: str, mut at: u64) -> Option<str> {
+    if at >= text.len() || text.byte(at) != '"' { return .None }
+    at += 1
+    let out: str = ""
+    let from = at
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\\' && at + 1 < text.len() {
+            out.push(text[from..at])
+            from = at + 1
+            at += 2
+            continue
+        }
+        if b == '"' {
+            out.push(text[from..at])
+            // A range doubles its quotes.
+            if at + 1 < text.len() && text.byte(at + 1) == '"' {
+                from = at + 1
+                at += 2
+                continue
+            }
+            at += 1
+            return .Some(out)
+        }
+        at += 1
+    }
+    .None
+}

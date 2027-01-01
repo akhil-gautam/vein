@@ -1,4 +1,4 @@
-/// Wires blog together and runs its commands: server, routes, db:migrate and db:status.
+/// Wires blog together and runs its commands: server, routes, db:migrate and so on.
 namespace blog
 
 /// Sends each request to its controller.
@@ -16,12 +16,12 @@ pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let path = vein.env("DATABASE_PATH", "blog.db")
         try {
             provide {
-                std.Log.Null, log.Stderr(format: .Auto),
-                sql.sqlite.Open(path, .{}),
+                vein.Log(.{}),
+                sql.sqlite.Open(path, readers: vein.workers()),
                 App, vein.Rack, vein.RequestLog,
             } {
                 vein.run(migrations())

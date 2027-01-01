@@ -1,0 +1,373 @@
+/// Versioned changes to the schema: running them, undoing them and saying which have run.
+namespace vein
+
+/// One change to the schema that every copy of the database goes through once, in order of version.
+pub struct Migration {
+    priv version: i64,
+    priv name: str,
+    priv changes: Vec<Change>,
+    priv in_transaction: bool,
+}
+
+/// A migration that Vein can undo by undoing its changes in reverse:
+/// `vein.migration(20270101000000, "create_books", [vein.create_table("books", [...])])`.
+pub fn migration(version: i64, name: str, changes: [Change]) -> Migration {
+    Migration { version, name: name.clone(), changes: [c.clone() for c in changes], in_transaction: true }
+}
+
+/// A migration in SQL. Without `down` it can't be undone.
+pub fn sql_migration(version: i64, name: str, up: str, down: str = "") -> Migration { migration(version, name, [execute(up, down)]) }
+
+/// Undoes an earlier migration as a new one: Rails' `revert`. Fails `db:migrate` if part of it can't be
+/// undone.
+pub fn reverting(version: i64, name: str, earlier: Migration) -> Migration {
+    Migration { version, name: name.clone(), changes: [Change.Reverse { of: [c.clone() for c in earlier.changes] }], in_transaction: earlier.in_transaction }
+}
+
+/// Runs outside a transaction, as `concurrently` and some other commands demand. If it fails half-way,
+/// the first half stays, so give such a migration one change only. Programs that migrate at the same
+/// moment don't take turns here: both may try it, and then one fails.
+pub fn Migration.without_transaction(move m: Migration) -> Migration {
+    m.in_transaction = false
+    m
+}
+
+/// What happens around each migration. The commands provide [[Progress]].
+priv service Migrating default Migrating.Plain {
+    /// The statements to run in place of `text`.
+    fn statements(_version: i64, text: str) -> Vec<str> { [text.clone()] }
+    fn started() {}
+    /// After it has been committed. It isn't called for one that failed.
+    fn finished(_version: i64, _name: str, _forwards: bool) {}
+}
+
+/// Runs each statement as it is, and says nothing.
+priv layer Migrating.Plain: Migrating {}
+
+/// Why migrating stopped. Nothing of the migration it names was kept, unless it runs without a
+/// transaction.
+pub enum MigrationError {
+    /// The database refused `statement`.
+    Refused { version: i64, name: str, statement: str, cause: sql.Error },
+    /// The migration ran before and was edited since.
+    Edited { version: i64, name: str },
+    /// A change that loses something for good has to be undone by hand.
+    Irreversible { version: i64, name: str },
+    /// Two have the same version, or the versions don't rise.
+    OutOfOrder { version: i64 },
+    /// The database has it, but the program doesn't.
+    Unknown { version: i64 },
+    /// Keeping track of the migrations failed.
+    Database(sql.Error),
+}
+
+priv fn migration_error_text(e: MigrationError) -> str {
+    match e {
+        .Refused { version, name, statement, cause } => "migration $version $name failed (${std.text.show(cause)}) at:\n$statement",
+        .Edited { version, name } => "migration $version $name has run, and was changed since: undo the edit and add another migration",
+        .Irreversible { version, name } => "migration $version $name can't be undone",
+        .OutOfOrder { version } => "migration $version comes after one with the same or a later version",
+        .Unknown { version } => "the database has migration $version, which this program doesn't know",
+        .Database(cause) => "database: ${std.text.show(cause)}",
+    }
+}
+
+/// Where Vein records what has run. Rails calls its table `schema_migrations`, so an app can share a
+/// database with Rails.
+priv const TABLE: str = "vein_migrations"
+
+priv fn up_sql(m: Migration, dialect: sql.Dialect) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for c in m.changes {
+        let .Some(list) = change_forward(c, dialect) else { return .None }
+        for s in list { out.push(s.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn down_sql(m: Migration, dialect: sql.Dialect) -> Option<Vec<str>> { undo_all(m.changes, dialect) }
+
+/// Identifies what a migration does, to notice an edit. An SQL migration's is that of its text, as
+/// Vein 0.1 recorded it.
+priv fn checksum(m: Migration, dialect: sql.Dialect) -> str {
+    if m.changes.len() == 1 && m.changes[0] is .Sql { up, .. } { return sql.Migration.checksum(up) }
+    sql.Migration.checksum(std.text.join(up_sql(m, dialect) ?? [], ";\n"))
+}
+
+/// `migrations` as `sql.sqlite.MemoryWith` wants them, so that each test starts with the whole schema:
+/// `sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations()))`. What only PostgreSQL has is
+/// left out.
+pub fn for_sqlite(migrations: [Migration]) -> Vec<sql.Migration> {
+    let out: Vec<sql.Migration> = []
+    for m in migrations {
+        let list: Vec<str> = up_sql(m, .Sqlite) ?? []
+        // One has to hold a statement.
+        let up: str = if list.is_empty() { "SELECT 1" } else { std.text.join(list, ";\n") }
+        out.push(sql.Migration { version: m.version, name: m.name.clone(), up })
+    }
+    out
+}
+
+/// What the database says has run.
+@derive(sql.Row)
+priv struct Ran { version: i64, checksum: str }
+
+priv fn has_table(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found: Option<i64> = if sql.Db.dialect() == .Postgres {
+        sql"SELECT 1 FROM pg_class WHERE oid = to_regclass($name)".scalar_opt<i64>()?
+    } else {
+        sql"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = $name".scalar_opt<i64>()?
+    }
+    found is .Some
+}
+
+/// Whether `schema_migrations` is the one of Vein 0.1 and not that of Rails, which has no checksum.
+priv fn has_old_table() -> bool needs { sql.Db } fails { sql.Error } {
+    if !has_table("schema_migrations")? { return false }
+    for c in columns("schema_migrations")? { if c.name == "checksum" { return true } }
+    false
+}
+
+/// What has run, by version. Only reads, so a server may ask whenever it starts.
+priv fn ran() -> Vec<Ran> needs { sql.Db } fails { sql.Error } {
+    if has_table(TABLE)? { return sql"SELECT version, checksum FROM vein_migrations ORDER BY version".query_as<Ran>()? }
+    if has_old_table()? { return sql"SELECT version, checksum FROM schema_migrations ORDER BY version".query_as<Ran>()? }
+    []
+}
+
+/// Makes the table that says what has run. `IF NOT EXISTS` isn't enough on PostgreSQL: two programs that
+/// both see no table both create it, and one fails.
+priv fn create_record() needs { sql.Db } fails { sql.Error } {
+    if has_table(TABLE)? { return }
+    let tx = sql.Db.begin(.Immediate)?
+    let kept = false
+    defer { if !kept { let _ = (try sql.Db.rollback(tx)).ok() } }
+    provide { sql.InTx(tx) } { create_record_locked()? }
+    sql.Db.commit(tx)?
+    kept = true
+}
+
+priv fn create_record_locked() needs { sql.Db } fails { sql.Error } {
+    take_turn()?
+    if has_table(TABLE)? { return }
+    let adopt = has_old_table()?
+    let _ = sql"CREATE TABLE vein_migrations (version bigint PRIMARY KEY, name text NOT NULL, checksum text NOT NULL)".exec()?
+    if adopt { let _ = sql"INSERT INTO vein_migrations (version, name, checksum) SELECT version, name, checksum FROM schema_migrations".exec()? }
+}
+
+/// Waits until no other program is migrating. The lock ends with the transaction.
+priv fn take_turn() needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres { let _ = sql"SELECT pg_advisory_xact_lock($LOCK)::text".scalar<str>()? }
+}
+
+/// Runs every migration that hasn't run, oldest first, up to version `target` if there is one. Returns
+/// how many ran. Programs that migrate at the same moment take turns, except for a migration that runs
+/// [[Migration.without_transaction]].
+pub fn migrate(migrations: [Migration], target: Option<i64> = .None) -> u64 needs { sql.Db } fails { MigrationError } {
+    provide { Migrating.Plain } { migrate_by(migrations, target)? }
+}
+
+priv fn migrate_by(migrations: [Migration], target: Option<i64>) -> u64 needs { sql.Db, Migrating } fails { MigrationError } {
+    let dialect = sql.Db.dialect()
+    for i in 1..migrations.len() {
+        if migrations[i].version <= migrations[i - 1].version { fail MigrationError.OutOfOrder { version: migrations[i].version } }
+    }
+    create_record() catch { e => fail MigrationError.Database(e) }
+    let done = ran() catch { e => fail MigrationError.Database(e) }
+    for r in done {
+        for m in migrations {
+            if m.version == r.version && checksum(m, dialect) != r.checksum { fail MigrationError.Edited { version: m.version, name: m.name.clone() } }
+        }
+    }
+    let count: u64 = 0
+    for m in migrations {
+        if target is .Some(last) && m.version > last { break }
+        if has_run(done, m.version) { continue }
+        let .Some(list) = up_sql(m, dialect) else { fail MigrationError.Irreversible { version: m.version, name: m.name.clone() } }
+        if step(m, list, true)? { count += 1 }
+    }
+    count
+}
+
+priv fn has_run(done: [Ran], version: i64) -> bool {
+    for r in done { if r.version == version { return true } }
+    false
+}
+
+/// Undoes the last `steps` migrations that ran, newest first. Returns how many.
+pub fn rollback(migrations: [Migration], steps: u64 = 1) -> u64 needs { sql.Db } fails { MigrationError } {
+    provide { Migrating.Plain } { rollback_by(migrations, steps)? }
+}
+
+priv fn rollback_by(migrations: [Migration], steps: u64) -> u64 needs { sql.Db, Migrating } fails { MigrationError } {
+    let dialect = sql.Db.dialect()
+    create_record() catch { e => fail MigrationError.Database(e) }
+    let done = ran() catch { e => fail MigrationError.Database(e) }
+    let count: u64 = 0
+    while count < steps && count < done.len() {
+        let version = done[done.len() - 1 - count].version
+        let found: Option<Migration> = .None
+        for m in migrations { if m.version == version { found = .Some(m.clone()) } }
+        let .Some(m) = found else { fail MigrationError.Unknown { version } }
+        let .Some(list) = down_sql(m, dialect) else { fail MigrationError.Irreversible { version, name: m.name.clone() } }
+        let _ = step(m, list, false)?
+        count += 1
+    }
+    count
+}
+
+/// Runs or undoes only the migration `version`: Rails' `db:migrate:up` and `db:migrate:down`. Returns
+/// false when there was nothing to do.
+pub fn migrate_one(migrations: [Migration], version: i64, forwards: bool) -> bool needs { sql.Db } fails { MigrationError } {
+    provide { Migrating.Plain } { migrate_one_by(migrations, version, forwards)? }
+}
+
+priv fn migrate_one_by(migrations: [Migration], version: i64, forwards: bool) -> bool needs { sql.Db, Migrating } fails { MigrationError } {
+    let dialect = sql.Db.dialect()
+    create_record() catch { e => fail MigrationError.Database(e) }
+    let done = ran() catch { e => fail MigrationError.Database(e) }
+    for m in migrations {
+        if m.version != version { continue }
+        if has_run(done, version) == forwards { return false }
+        let found = if forwards { up_sql(m, dialect) } else { down_sql(m, dialect) }
+        let .Some(list) = found else { fail MigrationError.Irreversible { version, name: m.name.clone() } }
+        return step(m, list, forwards)?
+    }
+    fail MigrationError.Unknown { version }
+}
+
+/// Runs one migration forwards or backwards, and records it. Returns false when another program was
+/// quicker.
+priv fn step(m: Migration, list: Vec<str>, forwards: bool) -> bool needs { sql.Db, Migrating } fails { MigrationError } {
+    let at: u64 = 0
+    Migrating.started()
+    let outcome: Result<bool, sql.Error> = if m.in_transaction { try step_together(m, list, forwards, mut at) } else { try step_apart(m, list, forwards, mut at) }
+    match outcome {
+        .Ok(done) => {
+            if done { Migrating.finished(m.version, m.name, forwards) }
+            done
+        },
+        .Err(cause) => {
+            let statement: str = if at < list.len() { list[at].clone() } else { "the record in $TABLE" }
+            fail MigrationError.Refused { version: m.version, name: m.name.clone(), statement, cause }
+        },
+    }
+}
+
+priv fn step_together(m: Migration, list: Vec<str>, forwards: bool, mut at: u64) -> bool needs { sql.Db, Migrating } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    let kept = false
+    defer { if !kept { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let done = provide { sql.InTx(tx) } { step_locked(m, list, forwards, mut at)? }
+    sql.Db.commit(tx)?
+    kept = true
+    done
+}
+
+priv fn step_locked(m: Migration, list: Vec<str>, forwards: bool, mut at: u64) -> bool needs { sql.Db, Migrating } fails { sql.Error } {
+    // Whoever comes second waits here, and then finds the work done.
+    take_turn()?
+    let there = sql"SELECT 1 FROM vein_migrations WHERE version = ${m.version}".scalar_opt<i64>()?
+    if (there is .Some) == forwards { return false }
+    step_apart(m, list, forwards, mut at)?
+}
+
+priv fn step_apart(m: Migration, list: Vec<str>, forwards: bool, mut at: u64) -> bool needs { sql.Db, Migrating } fails { sql.Error } {
+    for s in list {
+        for actual in Migrating.statements(m.version, s) { let _ = sql.Db.run(.Auto, .Exec, actual, [], 0)? }
+        at += 1
+    }
+    if forwards {
+        let _ = sql"INSERT INTO vein_migrations (version, name, checksum) VALUES (${m.version}, ${m.name}, ${checksum(m, sql.Db.dialect())})".exec()?
+    } else {
+        let _ = sql"DELETE FROM vein_migrations WHERE version = ${m.version}".exec()?
+    }
+    true
+}
+
+/// The advisory lock that migrators share: "vein" in ASCII.
+priv const LOCK: i64 = 1_986_357_614
+
+/// The version the database is at, or 0.
+pub fn schema_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    let done = ran()?
+    if done.is_empty() { 0 } else { done[done.len() - 1].version }
+}
+
+/// One of each change, in every variation that changes the SQL.
+priv fn every_change() -> Vec<Change> {
+    let plain = [id(), references("author", "authors"), column("title", .Text).unique().comment("On the cover"), column("price", .Decimal { precision: 10, scale: 2 }).default("0").check("price >= 0"), column("tags", array_of(.Text)).optional(), timestamps()]
+    let extra = column("slug", .Varchar(80)).collate("C")
+    let by_title = index("books", ["title", "lower(slug)"])
+    let key = foreign_key("books", "editor_id", "people")
+    [
+        create_table("books", plain),
+        create_table("pages", [uuid_id(), references("book", "books").on_delete(.Cascade), column("size", .Int), column("double", .Int).generated("size * 2")]),
+        create_table("types", [
+            id(), column("a", .Text), column("b", .Varchar(9)), column("c", .Int), column("d", .Int4), column("e", .Int2), column("f", .Float), column("g", .Decimal { precision: 9, scale: 3 }),
+            column("h", .Bool), column("i", .Date), column("j", .Time), column("k", .DateTime), column("l", .Interval), column("m", .Uuid), column("n", .Json), column("o", .Binary),
+            column("p", array_of(.Int)), column("q", .Named("inet")),
+        ]),
+        create_table_keyed("places", ["shop", "book"], [column("shop", .Int), column("book", .Int)]),
+        create_join_table("books_shops", references("book", "books"), references("shop", "shops")),
+        rename_table("books", "works"), add_column("books", extra), rename_column("books", "slug", "handle"),
+        change_type("books", "pages", .Int, .Text), change_default("books", "price", FromTo { from: "0", to: "1" }),
+        require_column("books", "slug"), release_column("books", "slug"),
+        add_index(by_title), add_index(by_title.clone().named("fast").unique().nulls_not_distinct().where("price > 0").include(["price"])), add_index(by_title.clone().using("gin").concurrently()),
+        add_foreign_key(key), add_foreign_key(key.clone().on_delete(.SetNull).on_update_cascade().deferrable().not_valid()),
+        add_check("books", "cheap", "price < 100"), add_unique("books", "one_title", ["title"], UniqueOptions {}), validate_constraint("books", "cheap"),
+        add_exclusion("books", "no_overlap", Exclusion { clash: "during WITH &&" }),
+        create_enum("state", ["draft", "out"]), add_enum_value("state", "old"), rename_enum_value("state", "old", "gone"),
+        enable_extension("citext"), create_schema("shop"), create_view("cheap_books", "SELECT 1"), create_materialized_view("sums", "SELECT 1"),
+        comment_on_table("books", "", "What we sell"), drop_column("books", extra), drop_index(by_title), drop_foreign_key(key), drop_check("books", "cheap", "price < 100"),
+        drop_table("books", plain),
+    ]
+}
+
+test "a change writes the same SQL for ever" {
+    // Apps recorded the checksum of this SQL. If it changes, db:migrate refuses every migration they have
+    // run as edited. So don't update these numbers: give the new SQL a function of its own.
+    let m = migration(1, "all", every_change())
+    assert checksum(m, .Postgres) == "635da2ce2b6d50763d97b9e2f4674d0ee245aa03c842f9c8497cc8635523e791"
+    assert checksum(m, .Sqlite) == "c0b2d7fcb08b1575b00da3863ddf9a6ab65f4edaf944c550dc0824a59dbbd1de"
+}
+
+/// The changes that came after those above.
+priv fn later_changes() -> Vec<Change> {
+    let plain = [column("id", .Int), column("at", .DateTime), column("note", .Text).comment("Free text")]
+    [
+        create_table_keyed("events", ["id", "at"], plain).with_options("PARTITION BY RANGE (at)"),
+        create_partition("events_2027", "events", "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')"),
+        drop_table("events", plain).with_options("PARTITION BY RANGE (at)"),
+        change_together([
+            add_column("books", column("pages", .Int).default("0")), release_column("books", "slug"), add_check("books", "thick", "pages > 9"),
+            rename_column("books", "slug", "handle"), drop_column("books", column("size", .Int)),
+            add_column("shops", column("city", .Text)), add_column("shops", column("owner", .Text).comment("A person")), drop_column("shops", column("zip", .Text)),
+        ]),
+    ]
+}
+
+test "changes to one table share a statement" {
+    let changes = later_changes()
+    assert change_up(changes[0], .Postgres)[0].ends_with(") PARTITION BY RANGE (at)") && !change_up(changes[0], .Sqlite)[0].contains("PARTITION")
+    assert change_down(changes[2], .Postgres) is .Some(again) && again[0].starts_with("CREATE TABLE \"events\"") && again[0].ends_with(") PARTITION BY RANGE (at)")
+    assert change_up(changes[3], .Postgres) == [
+        r#"ALTER TABLE "books" ADD COLUMN "pages" bigint NOT NULL DEFAULT 0, ALTER COLUMN "slug" DROP NOT NULL, ADD CONSTRAINT "thick" CHECK (pages > 9)"#,
+        r#"ALTER TABLE "books" RENAME COLUMN "slug" TO "handle""#,
+        r#"ALTER TABLE "books" DROP COLUMN "size""#,
+        r#"ALTER TABLE "shops" ADD COLUMN "city" text NOT NULL, ADD COLUMN "owner" text NOT NULL"#,
+        r#"COMMENT ON COLUMN "shops"."owner" IS 'A person'"#,
+        r#"ALTER TABLE "shops" DROP COLUMN "zip""#,
+    ]
+    // SQLite takes one at a time.
+    for s in change_up(changes[3], .Sqlite) { assert !s.contains(", ADD") && !s.contains(", DROP") }
+    // The words inside a rule don't count.
+    assert joined_changes([r#"ALTER TABLE "a" ADD CONSTRAINT "b" CHECK (c <> '" ADD COLUMN ')"#, r#"ALTER TABLE "a" ADD COLUMN "d" text"#]).len() == 1
+    assert joined_changes([r#"ALTER TABLE "a" ADD COLUMN "b" text"#, r#"ALTER TABLE "ab" ADD COLUMN "b" text"#]).len() == 2
+}
+
+test "the later changes write the same SQL for ever too" {
+    let m = migration(1, "later", later_changes())
+    assert checksum(m, .Postgres) == "b091ebabd7d8a52c66b39054aedba1061afb9b223f1f7a9888fa631aefa010f0"
+    assert checksum(m, .Sqlite) == "cc6f9e8bd195f4873a22454e5e74057668df8054c373abab5eecc06c1d106c0a"
+}

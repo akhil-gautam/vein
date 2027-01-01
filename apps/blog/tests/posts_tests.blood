@@ -2,15 +2,16 @@
 namespace blog.posts
 
 test "posts can be created, read, updated and destroyed" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let body = r#"{"post":{"title":"example","body":"example","subtitle":"example","published":true}}"#
         let created = vein.request(.Post, "/posts", body: body.clone())
         assert created.status == 201
-        assert created.header("Location") == .Some("/posts/1")
+        let path: str = created.header("Location") ?? ""
+        assert path.starts_with("/posts/")
         assert vein.request(.Get, "/posts").header("X-Total-Count") == .Some("1")
-        assert vein.request(.Patch, "/posts/1", body: body).status == 200
-        assert vein.request(.Get, "/posts/1").status == 200
-        assert vein.request(.Delete, "/posts/1").status == 204
-        assert vein.request(.Get, "/posts/1").status == 404
+        assert vein.request(.Patch, path, body: body).status == 200
+        assert vein.request(.Get, path).status == 200
+        assert vein.request(.Delete, path).status == 204
+        assert vein.request(.Get, path).status == 404
     }
 }

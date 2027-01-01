@@ -10,8 +10,8 @@ pub struct Product {
     pub price_cents: i64,
     pub stock: i64,
     pub archived: bool,
-    pub created_at: str,
-    pub updated_at: str,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
 }
 
 impl vein.Model for Product {
@@ -23,8 +23,8 @@ impl vein.Model for Product {
             price_cents: 0,
             stock: 0,
             archived: false,
-            created_at: "",
-            updated_at: "",
+            created_at: vein.DateTime { micros: 0 },
+            updated_at: vein.DateTime { micros: 0 },
         }
     }
 
@@ -43,6 +43,8 @@ impl vein.Model for Product {
         errors.range("stock", product.stock, min: 0)
         errors.check("sku", !product.sku.contains(" "), "can't contain spaces")
     }
+
+    fn unique() -> Vec<vein.Unique> { [vein.unique(["sku"])] }
 }
 
 /// A scope: products still on sale.

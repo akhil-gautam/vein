@@ -1,0 +1,60 @@
+/// The order in which a worker answers the connections that are ready at the same time.
+namespace vein
+
+/// Polling that reports first whoever has waited longest since its last answer.
+///
+/// A worker answers everything that's ready, and then looks again. Whoever it answered last has only just
+/// got a reply, so its next request misses that look and waits for the one after. kqueue keeps the order
+/// of the connections that stay busy and puts a returning one at the end, so the same few would be last
+/// each time and wait twice as long as the others, for as long as they're connected.
+priv layer FairPoll: std.sys.Poll needs { std.sys.Poll } {
+    /// The place of each token in the turn before this one.
+    let places: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new<Map<u64, u64>>(Map.new<u64, u64>())
+
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        // Without events nobody had a turn, and the order stays.
+        if n > 0 { places.with { mut before => longest_waiting_first(mut out, mut before) } }
+        n
+    }
+
+    ..
+}
+
+/// Puts the events that had no turn last time first, then the others in the order of that turn, and
+/// remembers the new order.
+priv fn longest_waiting_first(mut events: Vec<std.sys.PollEvent>, mut places: Map<u64, u64>) {
+    if events.len() > 1 { events.sort_by_key(|e| places.lookup(e.token.raw) ?? 0) }
+    places.clear()
+    for i in 0..events.len() { places.insert(events[i].token.raw, i + 1) }
+}
+
+/// The order in which the descriptors in `ready` get their turn.
+priv fn turn(mut p: std.sys.Poller, ready: [i32]) -> Vec<u64> needs { std.sys.Poll } fails { std.sys.IoError } {
+    for fd in ready { std.sys.test_poll_ready(mut p, fd, std.sys.ReadySet.of(.Readable))? }
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    let _ = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+    let order: Vec<u64> = Vec.new()
+    for e in out { order.push(e.token.raw) }
+    order
+}
+
+test "whoever missed a turn goes first in the next one" {
+    provide { std.sys.Poll.Test } {
+        provide { FairPoll } {
+            let p = std.sys.Poll.open()?
+            for fd in 1..5 { std.sys.Poll.register(mut p, fd.to_i32(), std.sys.Token { raw: fd }, std.sys.Interest.of(.Readable))? }
+            assert turn(mut p, [1, 2, 3, 4])? == [1, 2, 3, 4]
+            // 4 was answered last, so its next request comes too late for this turn.
+            assert turn(mut p, [1, 2, 3])? == [1, 2, 3]
+            // It has waited longest. Without the layer it would be last again.
+            assert turn(mut p, [1, 2, 3, 4])? == [4, 1, 2, 3]
+            assert turn(mut p, [1, 2, 3, 4])? == [4, 1, 2, 3]
+            assert turn(mut p, [1, 2, 4])? == [4, 1, 2]
+            // A pause doesn't count as a turn.
+            assert turn(mut p, [])? == []
+            assert turn(mut p, [1, 2, 3, 4])? == [3, 4, 1, 2]
+            std.sys.Poll.close(mut p)?
+        }
+    }
+}

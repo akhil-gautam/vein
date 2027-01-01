@@ -7,6 +7,12 @@ pub service Application {
     fn routes(mut r: Routes)
     /// Runs `c.controller` and `c.action`. A failure becomes a problem+json response.
     fn call(c: Ctx) -> http.Response fails { Error, sql.Error }
+    /// Fills the database with what the app starts from, when `db:seed` asks for it.
+    fn seed() fails { Error, sql.Error } { }
+    /// What the commands run in place of a `statement` of migration `version`. To give up when a table
+    /// stays locked, for example: `["SET LOCAL lock_timeout = '5s'", statement.clone()]`. Vein still
+    /// recognizes the migration by the original.
+    fn migrating(_version: i64, statement: str) -> Vec<str> { [statement.clone()] }
 }
 
 /// The table `Application.routes` draws.
@@ -43,7 +49,7 @@ pub layer Rack: http.App needs { Application, std.Log } {
             return problem(405, "Method Not Allowed", "").with_header("Allow", req.allow)
         }
         let index: u64 = req.route_id().to_u64()
-        if index == table.items.len() { return http.Response.json(200, Health {}) }
+        if index == table.items.len() { return json_response(200, Health {}) }
         if index > table.items.len() { return problem(404, "Not Found", "No route matches this path") }
         run_action(table.items[index], req)
     }
