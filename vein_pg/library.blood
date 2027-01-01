@@ -1,0 +1,323 @@
+/// The models the tests use: a library with authors, books, tags and reviews. They cover every kind of
+/// association and a column of most PostgreSQL types.
+namespace vein_pg
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "authors")
+pub struct Author {
+    pub id: i64,
+    pub name: str,
+    pub email: str,
+    pub books_count: i64,
+    pub lock_version: i64,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
+}
+
+pub fn author(name: str) -> Author {
+    let a: Author = vein.Model.blank<Author>()
+    a.name = name.clone()
+    a.email = "$name@example.com"
+    a
+}
+
+impl vein.Model for Author {
+    fn blank() -> Author {
+        Author { id: 0, name: "", email: "", books_count: 0, lock_version: 0, created_at: vein.DateTime { micros: 0 }, updated_at: vein.DateTime { micros: 0 } }
+    }
+    fn assign(mut a: Author, mut p: vein.Params) {
+        p.set("name", mut a.name)
+        p.set("email", mut a.email)
+    }
+    fn validate(a: Author, mut errors: vein.Errors) { errors.presence("name", a.name) }
+    fn unique() -> Vec<vein.Unique> {
+        let email = vein.unique(["email"])
+        email.ignore_case = true
+        [email]
+    }
+    fn before_validation(mut a: Author) { a.name = a.name.trim().clone() }
+    fn dependents() -> Vec<vein.Dependent> { [vein.Dependent.delete(Book.author())] }
+}
+
+@derive(vein.Enum, Copy, Eq)
+pub enum Status { Draft, InPrint, SoldOut }
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "books")
+pub struct Book {
+    pub id: vein.Uuid,
+    pub author_id: Option<i64>,
+    pub title: str,
+    pub status: Status,
+    pub price: vein.Decimal,
+    pub pages: i64,
+    pub tags: vein.Array<str>,
+    pub meta: vein.Json,
+    pub released_on: Option<vein.Date>,
+    pub created_at: vein.DateTime,
+}
+
+pub fn book(author_id: i64, title: str, price: str) -> Book {
+    let b: Book = vein.Model.blank<Book>()
+    b.author_id = .Some(author_id)
+    b.title = title.clone()
+    b.price = vein.Decimal.parse(price) ?? vein.Decimal.zero()
+    b
+}
+
+impl vein.Model for Book {
+    fn blank() -> Book {
+        Book {
+            id: vein.Uuid.nil(), author_id: .None, title: "", status: .Draft, price: vein.Decimal.zero(), pages: 0,
+            tags: vein.Array.of<str>([]), meta: vein.Json.empty(), released_on: .None, created_at: vein.DateTime { micros: 0 },
+        }
+    }
+    fn assign(mut b: Book, mut p: vein.Params) {
+        p.set("title", mut b.title)
+        p.set("status", mut b.status)
+        p.set("price", mut b.price)
+        p.set("tags", mut b.tags)
+        p.set("meta", mut b.meta)
+        p.set("released_on", mut b.released_on)
+    }
+    fn validate(b: Book, mut errors: vein.Errors) { errors.presence("title", b.title) }
+    fn upkeep() -> Vec<vein.Upkeep> { [vein.Upkeep.count(Book.author(), "books_count")] }
+    fn after_create(b: Book) -> vein.Effects { vein.Effects.of([sql"INSERT INTO audits (note) VALUES (${"created ${b.title}"})"]) }
+    fn after_destroy(b: Book) -> vein.Effects { vein.Effects.of([sql"INSERT INTO audits (note) VALUES (${"destroyed ${b.title}"})"]) }
+}
+
+pub fn Book.author() -> vein.BelongsTo<Book, Author> { vein.belongs_to("author_id") }
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "topics")
+pub struct Topic { pub id: i64, pub name: str }
+
+impl vein.Model for Topic {
+    fn blank() -> Topic { Topic { id: 0, name: "" } }
+    fn assign(mut t: Topic, mut p: vein.Params) { p.set("name", mut t.name) }
+    fn validate(t: Topic, mut errors: vein.Errors) { errors.presence("name", t.name) }
+}
+
+/// Links books and topics.
+@derive(Copy, sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "labels")
+pub struct Label { pub id: i64, pub book_id: vein.Uuid, pub topic_id: i64 }
+
+impl vein.Model for Label {
+    fn blank() -> Label { Label { id: 0, book_id: vein.Uuid.nil(), topic_id: 0 } }
+    fn assign(mut _l: Label, mut _p: vein.Params) { }
+    fn validate(_l: Label, mut _errors: vein.Errors) { }
+}
+
+pub fn Label.book() -> vein.BelongsTo<Label, Book> { vein.belongs_to("book_id") }
+
+pub fn Label.topic() -> vein.BelongsTo<Label, Topic> { vein.belongs_to("topic_id") }
+
+/// About an author or a book.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "reviews")
+pub struct Review { pub id: i64, pub subject_type: str, pub subject_id: str, pub stars: i64 }
+
+impl vein.Model for Review {
+    fn blank() -> Review { Review { id: 0, subject_type: "", subject_id: "", stars: 0 } }
+    fn assign(mut r: Review, mut p: vein.Params) { p.set("stars", mut r.stars) }
+    fn validate(r: Review, mut errors: vein.Errors) { errors.range("stars", r.stars, min: 1, max: 5) }
+}
+
+pub fn Review.author() -> vein.BelongsTo<Review, Author> { vein.belongs_to_any("subject", "Author") }
+
+pub fn Review.book() -> vein.BelongsTo<Review, Book> { vein.belongs_to_any("subject", "Book") }
+
+/// Empty tables in a schema of their own, so tests can run at the same time.
+pub fn prepare(schema: str) needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(schema)
+    let steps: Vec<sql.Query> = [
+        sql"DROP SCHEMA IF EXISTS $name CASCADE",
+        sql"CREATE SCHEMA $name",
+        sql"SET search_path TO $name",
+        sql"CREATE TYPE status AS ENUM ('draft', 'in_print', 'sold_out')",
+        sql"CREATE TABLE authors (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL, email text NOT NULL UNIQUE, books_count bigint NOT NULL DEFAULT 0, lock_version bigint NOT NULL DEFAULT 0, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL)",
+        sql"CREATE TABLE books (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), author_id bigint REFERENCES authors, title text NOT NULL, status status NOT NULL, price numeric(10,2) NOT NULL, pages bigint NOT NULL, tags text[] NOT NULL, meta jsonb NOT NULL, released_on date, created_at timestamptz NOT NULL)",
+        sql"CREATE TABLE topics (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL UNIQUE)",
+        sql"CREATE TABLE labels (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, book_id uuid NOT NULL REFERENCES books ON DELETE CASCADE, topic_id bigint NOT NULL REFERENCES topics)",
+        sql"CREATE TABLE reviews (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, subject_type text NOT NULL, subject_id text NOT NULL, stars bigint NOT NULL)",
+        sql"CREATE TABLE audits (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, note text NOT NULL)",
+    ]
+    for q in steps { let _ = q.clone().with_prepare(.Never).exec()? }
+}
+
+pub fn pool(connections: u64 = 1) -> sql.pg.PoolConfig needs { std.sys.Env } fails { pg.Error } {
+    let url = vein.env("TEST_DATABASE_URL", "")
+    // These tests need a PostgreSQL they may fill. Without one, run: blood test --skip-tag postgres
+    assert url != ""
+    let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+    config.max_size = connections
+    config
+}
+
+/// Waits until no other test uses extensions, until this one's connection closes, and removes them. They
+/// belong to the whole database: creating one twice at the same moment fails, and one that another test
+/// left behind is in that test's schema, where this one doesn't look.
+pub fn alone() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Asking again and again, because CREATE INDEX CONCURRENTLY waits for a statement that waits.
+    while !sql"SELECT pg_try_advisory_lock(4711)".scalar<bool>()? { std.time.sleep(std.time.millis(10)) }
+    let _ = sql"DROP EXTENSION IF EXISTS hstore, ltree, btree_gist CASCADE".with_prepare(.Never).exec()?
+}
+
+/// A schema with nothing in it, which the connection then uses.
+pub fn empty_schema(schema: str) needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(schema)
+    let steps: Vec<sql.Query> = [sql"DROP SCHEMA IF EXISTS $name CASCADE", sql"CREATE SCHEMA $name", sql"SET search_path TO $name"]
+    for q in steps { let _ = q.clone().with_prepare(.Never).exec()? }
+}
+
+/// Cars and boats share the table `vehicles`: single-table inheritance.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "vehicles")
+pub struct Car { pub id: i64, pub kind: str, pub name: str, pub seats: Option<i64> }
+
+impl vein.Model for Car {
+    fn blank() -> Car { Car { id: 0, kind: "Car", name: "", seats: .None } }
+    fn assign(mut c: Car, mut p: vein.Params) { p.set("name", mut c.name) }
+    fn validate(_c: Car, mut _errors: vein.Errors) { }
+    fn scope() -> Option<sql.Query> { .Some(sql"vehicles.kind = 'Car'") }
+}
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "vehicles")
+pub struct Boat { pub id: i64, pub kind: str, pub name: str }
+
+impl vein.Model for Boat {
+    fn blank() -> Boat { Boat { id: 0, kind: "Boat", name: "" } }
+    fn assign(mut b: Boat, mut p: vein.Params) { p.set("name", mut b.name) }
+    fn validate(_b: Boat, mut _errors: vein.Errors) { }
+    fn scope() -> Option<sql.Query> { .Some(sql"vehicles.kind = 'Boat'") }
+}
+
+/// Its key is two columns.
+@derive(Copy, sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "seats")
+pub struct Seat {
+    @sql.Table(pk: true) pub hall: i64,
+    pub number: i64,
+    pub taken: bool,
+}
+
+impl vein.Model for Seat {
+    fn blank() -> Seat { Seat { hall: 0, number: 0, taken: false } }
+    fn assign(mut s: Seat, mut p: vein.Params) { p.set("taken", mut s.taken) }
+    fn validate(_s: Seat, mut _errors: vein.Errors) { }
+    fn key() -> Vec<str> { ["hall", "number"] }
+}
+
+/// One column of every type that isn't in `Book`. Those without a type in Vein are text.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "samples")
+pub struct Sample {
+    pub id: i64,
+    pub small: i32,
+    pub real8: f64,
+    pub flag: bool,
+    pub bytes: vein.Binary,
+    pub at: vein.Time,
+    pub lasts: vein.Interval,
+    pub during: vein.Range<vein.Date>,
+    pub window: vein.Range<vein.DateTime>,
+    pub numbers: vein.Array<i64>,
+    pub grid: vein.Array<vein.Array<i64>>,
+    pub gaps: vein.Array<Option<str>>,
+    pub days: vein.Array<vein.Date>,
+    pub extras: vein.Hstore,
+    pub address: str,
+    pub network: str,
+    pub mac: str,
+    pub bits: str,
+    pub place: str,
+    pub area: str,
+    pub money: str,
+    pub path: str,
+    pub search: str,
+    pub pair: str,
+    pub secret: vein.Encrypted,
+    pub twice: i64,
+}
+
+impl vein.Model for Sample {
+    fn blank() -> Sample {
+        let none: Option<vein.Date> = .None
+        let never: Option<vein.DateTime> = .None
+        Sample {
+            id: 0, small: 0, real8: 0.0, flag: false, bytes: vein.Binary { bytes: [] }, at: vein.Time { micros: 0 },
+            lasts: vein.Interval { months: 0, days: 0, micros: 0 }, during: vein.Range { lower: none, upper: none },
+            window: vein.Range { lower: never, upper: never }, numbers: vein.Array.of<i64>([]), grid: vein.Array.of<vein.Array<i64>>([]),
+            gaps: vein.Array.of<Option<str>>([]), days: vein.Array.of<vein.Date>([]), extras: vein.Hstore { pairs: [] },
+            address: "", network: "", mac: "", bits: "", place: "", area: "", money: "", path: "", search: "", pair: "", secret: vein.Encrypted.empty(), twice: 0,
+        }
+    }
+    fn assign(mut _s: Sample, mut _p: vein.Params) { }
+    fn validate(_s: Sample, mut _errors: vein.Errors) { }
+    fn generated() -> Vec<str> { ["twice"] }
+}
+
+/// An order is known by its shop and its number in that shop.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "orders")
+pub struct Order {
+    pub shop_id: i64,
+    @sql.Table(pk: true) pub number: i64,
+    pub note: str,
+    pub lines_count: i64,
+    pub updated_at: vein.DateTime,
+}
+
+impl vein.Model for Order {
+    fn blank() -> Order { Order { shop_id: 0, number: 0, note: "", lines_count: 0, updated_at: vein.DateTime { micros: 0 } } }
+    fn assign(mut o: Order, mut p: vein.Params) { p.set("note", mut o.note) }
+    fn validate(_o: Order, mut _errors: vein.Errors) { }
+    fn key() -> Vec<str> { ["shop_id", "number"] }
+    fn dependents() -> Vec<vein.Dependent> { [vein.Dependent.restrict(Refund.order()), vein.Dependent.delete(Line.order())] }
+}
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "lines")
+pub struct Line { pub id: i64, pub shop_id: i64, pub order_number: Option<i64>, pub sku: str }
+
+impl vein.Model for Line {
+    fn blank() -> Line { Line { id: 0, shop_id: 0, order_number: .None, sku: "" } }
+    fn assign(mut l: Line, mut p: vein.Params) { p.set("sku", mut l.sku) }
+    fn validate(l: Line, mut errors: vein.Errors) { errors.presence("sku", l.sku) }
+    fn upkeep() -> Vec<vein.Upkeep> { [vein.Upkeep.count(Line.order(), "lines_count"), vein.Upkeep.touch(Line.order())] }
+    fn dependents() -> Vec<vein.Dependent> { [vein.Dependent.nullify(Refund.line())] }
+}
+
+pub fn Line.order() -> vein.BelongsTo<Line, Order> { vein.belongs_to<Line, Order>("order_number").references("number").and_by("shop_id", "shop_id") }
+
+@derive(Copy, sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "refunds")
+pub struct Refund { pub id: i64, pub shop_id: i64, pub order_number: Option<i64>, pub line_id: Option<i64> }
+
+impl vein.Model for Refund {
+    fn blank() -> Refund { Refund { id: 0, shop_id: 0, order_number: .None, line_id: .None } }
+    fn assign(mut _r: Refund, mut _p: vein.Params) { }
+    fn validate(_r: Refund, mut _errors: vein.Errors) { }
+}
+
+pub fn Refund.order() -> vein.BelongsTo<Refund, Order> { vein.belongs_to<Refund, Order>("order_number").references("number").and_by("shop_id", "shop_id") }
+
+pub fn Refund.line() -> vein.BelongsTo<Refund, Line> { vein.belongs_to("line_id") }
+
+/// A category in a tree, and a person who can sign in.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "people")
+pub struct Person { pub id: i64, pub boss_id: Option<i64>, pub name: str, pub password: vein.Password }
+
+impl vein.Model for Person {
+    fn blank() -> Person { Person { id: 0, boss_id: .None, name: "", password: vein.Password.none() } }
+    fn assign(mut p: Person, mut params: vein.Params) {
+        params.set("name", mut p.name)
+        params.set("password", mut p.password)
+    }
+    fn validate(p: Person, mut errors: vein.Errors) { errors.presence("name", p.name) }
+}
+
+pub fn Person.boss() -> vein.BelongsTo<Person, Person> { vein.belongs_to("boss_id") }

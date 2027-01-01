@@ -1,0 +1,63 @@
+/// An app that reads from one database and writes to another, as with a replica.
+namespace vein_pg.replica
+
+layer App(primary: sql.pg.Pool, replica: sql.pg.Pool): vein.Application
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    fn routes(mut r: vein.Routes) { r.resources("topics") }
+
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        if c.may_read_replica() {
+            provide { sql.pg.Pooled(replica), sql.ReadOnly } { topics(c)? }
+        } else {
+            provide { sql.pg.Pooled(primary) } { topics(c)? }
+        }
+    }
+}
+
+fn topics(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => c.paginate(vein.from<vein_pg.Topic>())?,
+        "create" => {
+            let p = c.params("topic")?
+            let topic = vein.create(vein.build<vein_pg.Topic>(mut p)?)?
+            c.created(topic, topic.id)
+        },
+        _ => fail c.no_action(),
+    }
+}
+
+fn total(move headers: str) -> Option<str> needs { http.App } { vein.request(.Get, "/topics", headers: headers).header("X-Total-Count") }
+
+@tag("postgres")
+test "reads go to the replica, except just after a write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let first = vein_pg.pool()?
+        first.pg.options = "-c search_path=original_test"
+        let second = vein_pg.pool()?
+        second.pg.options = "-c search_path=copy_test"
+        let primary = sql.pg.Pool.open(first)?
+        defer primary.close()
+        let replica = sql.pg.Pool.open(second)?
+        defer replica.close()
+        provide { sql.pg.Pooled(primary) } { vein_pg.prepare("original_test")? }
+        provide { sql.pg.Pooled(replica) } { vein_pg.prepare("copy_test")? }
+
+        let german = vein.Catalog.new().add("de", [("blank", "muss ausgefüllt werden")])
+        provide { std.Log.Null, App(primary, replica), vein.Translated(move german), vein.Rack, vein.ReadYourWrites(2) } {
+            assert total("") == .Some("0")
+            let made = vein.request(.Post, "/topics", body: r#"{"name":"art"}"#)
+            assert made.status == 201
+            let cookie = made.header("Set-Cookie") ?? ""
+            assert cookie.starts_with("vein_wrote=1; Max-Age=2;")
+            // The replica hasn't got it yet, so only the one who wrote it looks in the primary.
+            assert total("") == .Some("0") && total("Cookie: a=b; vein_wrote=1") == .Some("1")
+            assert vein.request(.Get, "/topics").header("Set-Cookie") is .None
+
+            let refused = vein.request(.Post, "/topics", body: r#"{"name":""}"#, headers: "Accept-Language: de-AT, en;q=0.5")
+            assert refused.status == 422 && refused.header("Set-Cookie") is .None
+            assert vein.body_text(refused).contains("muss ausgefüllt werden")
+            assert vein.body_text(vein.request(.Post, "/topics", body: r#"{"name":""}"#)).contains("can't be blank")
+        }
+    }
+}

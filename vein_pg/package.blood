@@ -1,0 +1,15 @@
+/// vein_pg: Vein's tests against a real PostgreSQL, the one in `TEST_DATABASE_URL`. Not part of a release.
+Package {
+    name: "vein_pg"
+    deps: [
+        Dep { name: "vein", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+}

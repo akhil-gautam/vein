@@ -1,0 +1,87 @@
+/// What the database looks like now, read from its own catalogue.
+namespace vein
+
+/// A column as the database has it.
+@derive(sql.Row, Eq, Show)
+pub struct ColumnInfo {
+    pub name: str,
+    /// In the database's words: `bigint`, `numeric(10,2)`, `text[]`.
+    pub kind: str,
+    pub optional: bool,
+    pub default: Option<str>,
+}
+
+/// An index or a constraint, with its definition in SQL.
+@derive(sql.Row, Eq, Show)
+pub struct Definition { pub name: str, pub sql: str }
+
+/// The tables of the current schema, by name: Rails' `connection.tables`.
+pub fn tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres {
+        return sql.column<str>(sql"SELECT relname::text FROM pg_class WHERE relkind IN ('r', 'p') AND relnamespace = current_schema()::regnamespace ORDER BY relname")?
+    }
+    sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+}
+
+pub fn table_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } { has_table(name)? }
+
+/// The columns of `table`, in order.
+pub fn columns(table: str) -> Vec<ColumnInfo> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres {
+        return sql"SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS kind, NOT a.attnotnull AS optional, pg_get_expr(d.adbin, d.adrelid) AS default FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = to_regclass($table) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum".query_as<ColumnInfo>()?
+    }
+    // Blood 0.0.28's SQLite has the statement but not the table-valued function.
+    let found: Vec<TableInfo> = sql"PRAGMA table_info(${sql.ident(table)})".with_prepare(.Never).query_as<TableInfo>()?
+    [ColumnInfo { name: c.name.clone(), kind: c.type_.clone(), optional: c.notnull == 0, default: c.dflt_value.clone() } for c in found]
+}
+
+/// What SQLite's `PRAGMA table_info` returns.
+@derive(sql.Row)
+priv struct TableInfo {
+    name: str,
+    @sql.Row(column: "type") type_: str,
+    notnull: i64,
+    dflt_value: Option<str>,
+    /// The place in the key, from 1, or 0.
+    pk: i64,
+}
+
+/// The columns of the primary key of `table`.
+priv fn key_of_table(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres {
+        return sql.column<str>(sql"SELECT a.attname::text FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) WHERE i.indrelid = to_regclass($table) AND i.indisprimary ORDER BY a.attnum")?
+    }
+    let found: Vec<TableInfo> = sql"PRAGMA table_info(${sql.ident(table)})".with_prepare(.Never).query_as<TableInfo>()?
+    [c.name.clone() for c in found if c.pk > 0]
+}
+
+/// The indexes of `table`.
+pub fn indexes(table: str) -> Vec<Definition> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres {
+        return sql"SELECT c.relname::text AS name, pg_get_indexdef(i.indexrelid) AS sql FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass($table) ORDER BY c.relname".query_as<Definition>()?
+    }
+    sql"SELECT name, coalesce(sql, '') AS sql FROM sqlite_master WHERE type = 'index' AND tbl_name = $table ORDER BY name".query_as<Definition>()?
+}
+
+/// PostgreSQL: the constraints of `table`.
+pub fn constraints(table: str) -> Vec<Definition> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return [] }
+    sql"SELECT conname::text AS name, pg_get_constraintdef(oid) AS sql FROM pg_constraint WHERE conrelid = to_regclass($table) AND contype <> 'n' ORDER BY conname".query_as<Definition>()?
+}
+
+/// What `db:schema` prints.
+priv fn describe_schema() -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = ""
+    for table in tables()? {
+        out.push("$table\n")
+        for c in columns(table)? {
+            out.push("  ${c.name}  ${c.kind}${if c.optional { "" } else { "  required" }}")
+            if c.default is .Some(d) { out.push("  default $d") }
+            out.push("\n")
+        }
+        for i in indexes(table)? { out.push("  ${i.sql}\n") }
+        for k in constraints(table)? { out.push("  ${k.name}  ${k.sql}\n") }
+        out.push("\n")
+    }
+    out
+}

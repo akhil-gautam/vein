@@ -12,9 +12,9 @@ pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails 
     }
 }
 
-/// `?page=`, `?per_page=` and `?sort=` work here.
+/// `?page=`, `?per_page=` and `?sort=` work here. Give every column you add to the list an index.
 priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
-    let order = c.sort(["id", "created_at", "updated_at"], "id")?
+    let order = c.sort(["id", "created_at"], "id")?
     c.paginate(vein.from<blog.Comment>().order(order))?
 }
 
@@ -30,12 +30,13 @@ priv fn create(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fai
 
 priv fn update(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     let comment = vein.find<blog.Comment>(c.id()?)?
+    let edited = comment.clone()
     let p = c.params("comment")?
-    vein.assign(mut comment, mut p)?
-    c.render(200, vein.save(comment)?)
+    vein.assign(mut edited, mut p)?
+    c.render(200, vein.update(comment, edited)?)
 }
 
-priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error, sql.Error } {
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     vein.destroy<blog.Comment>(c.id()?)?
     c.no_content()
 }

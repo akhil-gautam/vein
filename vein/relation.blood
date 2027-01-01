@@ -1,39 +1,384 @@
 /// Chainable queries: `vein.from<Post>().where_eq("author_id", 7).order("-created_at").all()?`.
+///
+/// Nothing runs until you ask for rows, a count or a change.
 namespace vein
 
-/// A query over `T`'s table that runs when you ask for rows. Column names are checked and quoted,
+/// A query over `T`'s table that runs when you ask for rows. The database parses each distinct query
+/// once per connection and then reuses it. Column names are checked and quoted,
 /// and values are always bound, never pasted into the SQL.
+///
+/// A column is `"title"`, or `"authors.name"` for one of a joined table.
 pub struct Relation<T> {
-    priv filters: Vec<sql.Query>,
-    priv orders: Vec<sql.Query>,
+    priv filters: Vec<Filter>,
+    priv orders: Vec<Order>,
     priv limit: Option<u64>,
     priv offset: u64,
+    priv joins: Vec<sql.Query>,
+    priv groups: Vec<sql.Query>,
+    priv havings: Vec<sql.Query>,
+    priv distinct: bool,
+    priv distinct_on: Vec<sql.Query>,
+    priv with: Vec<sql.Query>,
+    priv recursive: bool,
+    /// Rows to read in place of the table's.
+    priv source: Option<sql.Query>,
+    priv lock: Option<sql.Query>,
+    priv ordered: bool,
+    /// A comment at the end of the SQL.
+    priv note: str,
+    priv hint: str,
 }
 
-/// Starts a query over every `T`.
-pub fn from<T: sql.Table>() -> Relation<T> {
-    Relation { filters: [], orders: [], limit: .None, offset: 0 }
+/// One condition. `In` waits for the dialect, because PostgreSQL can take the whole list as one value.
+priv enum Filter {
+    Where(sql.Query),
+    /// A condition on one column, so `rewhere` can find it.
+    On { column: str, query: sql.Query },
+    In { name: str, column: sql.Query, values: Vec<sql.Val>, negate: bool },
+    /// Any of these groups, each of which must hold as a whole.
+    Any { groups: Vec<Vec<Filter>> },
+    Not { filters: Vec<Filter> },
 }
 
-/// Keeps rows whose `column` is `value`. Several filters must all hold.
-pub fn Relation.where_eq<T, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
-    r.filters.push(sql.eq(sql.ident(column), value))
+priv struct Order {
+    priv query: sql.Query,
+    /// The same column the other way round, for `last` and `reverse_order`.
+    priv reversed: sql.Query,
+    priv descending: bool,
+    priv is_key: bool,
+}
+
+/// Starts a query over every `T`, or over those in `Model.scope` if it has one.
+pub fn from<T: Model + sql.Table>() -> Relation<T> {
+    let r = unscoped<T>()
+    match Model.scope<T>() { .Some(q) => r.where(q), .None => r }
+}
+
+/// Starts a query over every row of `T`'s table, whatever `Model.scope` says. It also reads tables and
+/// views whose struct isn't a model.
+pub fn unscoped<T: sql.Table>() -> Relation<T> {
+    Relation {
+        filters: [], orders: [], limit: .None, offset: 0, joins: [], groups: [], havings: [], distinct: false,
+        distinct_on: [], with: [], recursive: false, source: .None, lock: .None, ordered: true, note: "", hint: "",
+    }
+}
+
+/// `"title"` as `"posts"."title"`, and `"authors.name"` as `"authors"."name"`.
+priv fn column_of<T: sql.Table>(name: str) -> sql.Query {
+    let at: Option<u64> = try name.find(".")
+    match at {
+        .Some(i) => {
+            let table = sql.ident(name[0..i].clone())
+            let column = sql.ident(name[i + 1..name.len()].clone())
+            sql"$table.$column"
+        },
+        .None => {
+            let table: sql.Query = sql.Table.table<T>()
+            let column = sql.ident(name)
+            sql"$table.$column"
+        },
+    }
+}
+
+// Conditions
+
+/// Keeps rows whose `column` is `value`. Several filters must all hold. A value of `.None` keeps the
+/// rows where the column is `NULL`.
+pub fn Relation.where_eq<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    let bound = sql.bind(value)
+    r.filters.push(.On { column: column.clone(), query: if is_null(value) { sql"$col IS NULL" } else { sql"$col = $bound" } })
     r
+}
+
+/// Keeps rows whose `column` has a value other than `value`.
+pub fn Relation.where_not<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    let bound = sql.bind(value)
+    r.filters.push(.On { column: column.clone(), query: if is_null(value) { sql"$col IS NOT NULL" } else { sql"$col <> $bound" } })
+    r
+}
+
+priv fn is_null<V: sql.ToVal>(value: V) -> bool {
+    let encoded: Option<sql.Val> = try sql.ToVal.to_val(value)
+    encoded is .Some(.Null)
+}
+
+/// Keeps rows whose `column` is one of `values`. On PostgreSQL the list is one value, so a longer or
+/// shorter one is still the same prepared query. An empty list keeps nothing.
+pub fn Relation.where_in<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, values: [V]) -> Relation<T> {
+    r.filters.push(membership<T, V>(column, values, false))
+    r
+}
+
+/// Keeps rows whose `column` is none of `values`.
+pub fn Relation.where_not_in<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, values: [V]) -> Relation<T> {
+    r.filters.push(membership<T, V>(column, values, true))
+    r
+}
+
+priv fn membership<T: sql.Table, V: sql.ToVal>(column: str, values: [V], negate: bool) -> Filter {
+    let encoded: Vec<sql.Val> = []
+    for value in values {
+        let v: Option<sql.Val> = try sql.ToVal.to_val(value)
+        match v {
+            .Some(x) => encoded.push(x),
+            // Binding it records the error, which then stops the query.
+            .None => return .Where(sql.bind(value)),
+        }
+    }
+    .In { name: column.clone(), column: column_of<T>(column), values: encoded, negate }
+}
+
+pub fn Relation.where_null<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col IS NULL")
+}
+
+pub fn Relation.where_present<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col IS NOT NULL")
+}
+
+/// Keeps rows whose `column` is greater than `value`.
+pub fn Relation.where_gt<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col > ${sql.bind(value)}")
+}
+
+/// Keeps rows whose `column` is `value` or greater.
+pub fn Relation.where_gte<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col >= ${sql.bind(value)}")
+}
+
+/// Keeps rows whose `column` is less than `value`.
+pub fn Relation.where_lt<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col < ${sql.bind(value)}")
+}
+
+/// Keeps rows whose `column` is `value` or less.
+pub fn Relation.where_lte<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col <= ${sql.bind(value)}")
+}
+
+/// Keeps rows whose `column` is from `low` to `high`, both included.
+pub fn Relation.where_between<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, low: V, high: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col BETWEEN ${sql.bind(low)} AND ${sql.bind(high)}")
+}
+
+/// Keeps rows whose `column` contains `text`, in either case. `%` and `_` in `text` mean themselves.
+/// PostgreSQL needs a trigram index to do this quickly.
+pub fn Relation.where_contains_text<T: sql.Table>(move r: Relation<T>, column: str, text: str) -> Relation<T> {
+    let col = column_of<T>(column)
+    let pattern: str = "%${escape_like(text)}%"
+    r.on(column, sql"lower($col) LIKE lower($pattern) ESCAPE '!'")
+}
+
+/// Keeps rows whose `column` starts with `text`.
+pub fn Relation.where_starts_with<T: sql.Table>(move r: Relation<T>, column: str, text: str) -> Relation<T> {
+    let col = column_of<T>(column)
+    let pattern: str = "${escape_like(text)}%"
+    r.on(column, sql"$col LIKE $pattern ESCAPE '!'")
+}
+
+/// `text` for use in a `LIKE ... ESCAPE '!'` pattern, so its `%` and `_` mean themselves.
+pub fn escape_like(text: str) -> str { text.replace("!", "!!").replace("%", "!%").replace("_", "!_") }
+
+/// PostgreSQL: keeps rows whose array, range or `jsonb` column contains all of `value` (`@>`). A GIN
+/// index answers it: `posts.where_contains("tags", vein.Array.of(["blood"]))`.
+pub fn Relation.where_contains<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col @> ${sql.bind(value)}")
+}
+
+/// PostgreSQL: keeps rows whose array, range or `jsonb` column lies within `value` (`<@`).
+pub fn Relation.where_within<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col <@ ${sql.bind(value)}")
+}
+
+/// PostgreSQL: keeps rows whose array or range column has something in common with `value` (`&&`).
+pub fn Relation.where_overlaps<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, value: V) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"$col && ${sql.bind(value)}")
+}
+
+/// PostgreSQL: keeps rows whose text matches a search as people type it into a search box: words,
+/// `"a phrase"`, `or` and `-without`. `language` is such as `"english"`.
+pub fn Relation.where_matches<T: sql.Table>(move r: Relation<T>, column: str, search: str, language: str) -> Relation<T> {
+    let col = column_of<T>(column)
+    r.on(column, sql"to_tsvector($language::regconfig, $col) @@ websearch_to_tsquery($language::regconfig, $search)")
 }
 
 /// Keeps rows matching any condition: `.where(sql"views > $n")`.
 pub fn Relation.where<T>(move r: Relation<T>, move condition: sql.Query) -> Relation<T> {
-    r.filters.push(condition)
+    r.filters.push(.Where(condition))
     r
 }
 
-/// Sorts by `column`, or in reverse by `"-column"`. Later calls break ties.
-pub fn Relation.order<T>(move r: Relation<T>, column: str) -> Relation<T> {
-    if column.starts_with("-") {
-        r.orders.push(sql.desc(sql.ident(column[1..column.len()].clone())))
-    } else {
-        r.orders.push(sql.asc(sql.ident(column)))
+/// Keeps rows that match the filters so far or those of `other`.
+pub fn Relation.or<T>(move r: Relation<T>, move other: Relation<T>) -> Relation<T> {
+    let mine = std.mem.take(mut r.filters)
+    let theirs = std.mem.take(mut other.filters)
+    // No filters means every row, and every row or some of them is every row.
+    if mine.is_empty() || theirs.is_empty() { return r }
+    r.filters = [.Any { groups: [mine, theirs] }]
+    r
+}
+
+/// Adds the filters, joins and order of `other`, such as a scope's.
+pub fn Relation.merge<T>(move r: Relation<T>, move other: Relation<T>) -> Relation<T> {
+    for filter in move std.mem.take(mut other.filters) { r.filters.push(filter) }
+    for join in move std.mem.take(mut other.joins) { r.joins.push(join) }
+    for order in move std.mem.take(mut other.orders) { r.orders.push(order) }
+    if other.limit is .Some { r.limit = other.limit }
+    r
+}
+
+/// Keeps the rows that the filters so far leave out.
+pub fn Relation.invert<T>(move r: Relation<T>) -> Relation<T> {
+    let filters = std.mem.take(mut r.filters)
+    r.filters = [.Not { filters }]
+    r
+}
+
+priv fn Relation.on<T>(move r: Relation<T>, column: str, move query: sql.Query) -> Relation<T> {
+    r.filters.push(.On { column: column.clone(), query })
+    r
+}
+
+/// Drops the filters on `column`, so you can add another: Rails' `rewhere` and `unscope(where: ..)`.
+/// `posts.unfiltered_by("status").where_eq("status", Status.Draft)`.
+pub fn Relation.unfiltered_by<T>(move r: Relation<T>, column: str) -> Relation<T> {
+    let filters = std.mem.take(mut r.filters)
+    for f in move filters {
+        let same = match f { .On { column: c, .. } => c == column, .In { name, .. } => name == column, _ => false }
+        if !same { r.filters.push(f) }
     }
+    r
+}
+
+/// Drops every filter so far, `Model.scope` included.
+pub fn Relation.unfiltered<T>(move r: Relation<T>) -> Relation<T> {
+    r.filters.clear()
+    r
+}
+
+/// Keeps nothing, for a list someone may not see.
+pub fn Relation.none<T>(move r: Relation<T>) -> Relation<T> { r.where(sql"1 = 0") }
+
+// Joins
+
+/// Joins another table: `.join(sql"JOIN authors ON authors.id = posts.author_id")`.
+pub fn Relation.join<T>(move r: Relation<T>, move join: sql.Query) -> Relation<T> {
+    r.joins.push(join)
+    r
+}
+
+/// Joins what each row belongs to, and drops rows without one: `.joins(Book.author())`.
+pub fn Relation.joins<T: sql.Table, P: sql.Table>(move r: Relation<T>, a: BelongsTo<T, P>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<P>()
+    r.join(sql"INNER JOIN $table ON ${tie(a)}")
+}
+
+/// Joins what each row belongs to, and keeps rows without one.
+pub fn Relation.left_joins<T: sql.Table, P: sql.Table>(move r: Relation<T>, a: BelongsTo<T, P>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<P>()
+    r.join(sql"LEFT OUTER JOIN $table ON ${tie(a)}")
+}
+
+/// Joins the records that belong to each row: `authors.joins_children(Book.author())`. A row comes
+/// back once per child, so you may want `distinct` or `with_children`.
+pub fn Relation.joins_children<T: sql.Table, C: sql.Table>(move r: Relation<T>, a: BelongsTo<C, T>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<C>()
+    r.join(sql"INNER JOIN $table ON ${tie(a)}")
+}
+
+/// Joins the records that belong to each row, and keeps rows without any.
+pub fn Relation.left_joins_children<T: sql.Table, C: sql.Table>(move r: Relation<T>, a: BelongsTo<C, T>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<C>()
+    r.join(sql"LEFT OUTER JOIN $table ON ${tie(a)}")
+}
+
+/// Keeps rows that something belongs to, each once: Rails' `where.associated`.
+pub fn Relation.with_children<T: sql.Table, C: sql.Table>(move r: Relation<T>, a: BelongsTo<C, T>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<C>()
+    r.where(sql"EXISTS (SELECT 1 FROM $table WHERE ${tie(a)})")
+}
+
+/// Keeps rows that nothing belongs to: Rails' `where.missing`.
+pub fn Relation.without_children<T: sql.Table, C: sql.Table>(move r: Relation<T>, a: BelongsTo<C, T>) -> Relation<T> {
+    let table: sql.Query = sql.Table.table<C>()
+    r.where(sql"NOT EXISTS (SELECT 1 FROM $table WHERE ${tie(a)})")
+}
+
+// Order, slices and shape
+
+/// Sorts by `column`, or in reverse by `"-column"`. Later calls break ties, and the id breaks the
+/// last ones. Rows without a value come where the database puts them: first on SQLite and last on
+/// PostgreSQL, and the other way round in reverse.
+pub fn Relation.order<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    let descending = column.starts_with("-")
+    let name: str = if descending { column[1..column.len()].clone() } else { column.clone() }
+    let key: str = sql.Table.pk_column<T>()
+    r.orders.push(ordering(column_of<T>(name), descending, name == key))
+    r
+}
+
+priv fn ordering(move column: sql.Query, descending: bool, is_key: bool) -> Order {
+    let up = sql"$column ASC"
+    let down = sql"$column DESC"
+    if descending { Order { query: down, reversed: up, descending, is_key } } else { Order { query: up, reversed: down, descending, is_key } }
+}
+
+/// Sorts by any expression: `.order_by(sql"lower(title) DESC NULLS LAST")`. Give the same order
+/// reversed in `reversed`, which `last` and `reverse_order` use.
+pub fn Relation.order_by<T>(move r: Relation<T>, move query: sql.Query, move reversed: sql.Query) -> Relation<T> {
+    r.orders.push(Order { query, reversed, descending: false, is_key: false })
+    r
+}
+
+/// Sorts rows by where their `column` comes in `values`, and the rest after them.
+pub fn Relation.in_order_of<T: sql.Table, V: sql.ToVal>(move r: Relation<T>, column: str, values: [V]) -> Relation<T> {
+    let col = column_of<T>(column)
+    let cases: Vec<sql.Query> = []
+    let position: i64 = 0
+    for value in values {
+        cases.push(sql"WHEN $col = ${sql.bind(value)} THEN ${sql.unsafe_raw("$position")}")
+        position += 1
+    }
+    if cases.is_empty() { return r }
+    let list = sql.join_queries(cases, " ")
+    let last = sql.unsafe_raw("$position")
+    r.orders.push(ordering(sql"CASE $list ELSE $last END", false, false))
+    r
+}
+
+/// Drops the order so far, and sorts by `column` instead.
+pub fn Relation.reorder<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    r.orders.clear()
+    r.order(column)
+}
+
+/// The same rows from last to first.
+pub fn Relation.reverse_order<T: sql.Table>(move r: Relation<T>) -> Relation<T> {
+    if r.orders.is_empty() { r.orders.push(ordering(column_of<T>(sql.Table.pk_column<T>()), false, true)) }
+    let orders = std.mem.take(mut r.orders)
+    for o in move orders {
+        let Order { query, reversed, descending, is_key } = move o
+        r.orders.push(Order { query: reversed, reversed: query, descending: !descending, is_key })
+    }
+    r
+}
+
+/// Rows in whatever order the database finds quickest.
+pub fn Relation.unordered<T>(move r: Relation<T>) -> Relation<T> {
+    r.orders.clear()
+    r.ordered = false
     r
 }
 
@@ -47,28 +392,306 @@ pub fn Relation.offset<T>(move r: Relation<T>, n: u64) -> Relation<T> {
     r
 }
 
-priv fn Relation.select<T: sql.Table + sql.Row>(r: Relation<T>) -> sql.Query {
-    let table: sql.Query = sql.Table.table<T>()
-    let columns: sql.Query = sql.Table.cols<T>()
-    let filter = sql.where_all(r.filters)
-    // Ties broken by id keep pages from repeating or skipping rows.
-    let orders: Vec<sql.Query> = r.orders.clone()
-    orders.push(sql.asc(sql.ident(sql.Table.pk_column<T>())))
-    let order = sql.order_by(orders)
-    let limit: i64 = match r.limit {
-        .Some(n) => std.num.min(n, std.i64.MAX.to_u64()).to_i64(),
-        .None => std.i64.MAX,
-    }
-    let offset: i64 = std.num.min(r.offset, std.i64.MAX.to_u64()).to_i64()
-    sql"SELECT $columns FROM $table $filter $order LIMIT $limit OFFSET $offset"
+/// Drops rows that are the same as another, such as those a join repeats.
+pub fn Relation.distinct<T>(move r: Relation<T>) -> Relation<T> {
+    r.distinct = true
+    r
 }
 
+/// PostgreSQL: keeps the first row for each value of `column`. The order has to start with that
+/// column: `.distinct_on("author_id").order("author_id").order("-created_at")`.
+pub fn Relation.distinct_on<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    r.distinct_on.push(column_of<T>(column))
+    r
+}
+
+/// Groups rows, for use with `select` and `having`.
+pub fn Relation.group<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    r.groups.push(column_of<T>(column))
+    r
+}
+
+/// Groups by `column` instead of what was asked before.
+pub fn Relation.regroup<T: sql.Table>(move r: Relation<T>, column: str) -> Relation<T> {
+    r.groups.clear()
+    r.group(column)
+}
+
+/// Keeps groups that match: `.group("author_id").having(sql"count(*) > 3")`.
+pub fn Relation.having<T>(move r: Relation<T>, move condition: sql.Query) -> Relation<T> {
+    r.havings.push(condition)
+    r
+}
+
+/// Names a query that the rest can read from: `.with("recent", sql"SELECT ...")`.
+pub fn Relation.with<T>(move r: Relation<T>, name: str, move query: sql.Query) -> Relation<T> {
+    r.with.push(sql"${sql.ident(name)} AS ($query)")
+    r
+}
+
+/// Like `with`, for a query that reads from itself, such as one that walks a tree.
+pub fn Relation.with_recursive<T>(move r: Relation<T>, name: str, move query: sql.Query) -> Relation<T> {
+    r.recursive = true
+    r.with(name, query)
+}
+
+/// Reads the rows of `query` in place of the table's. They need all of `T`'s columns.
+pub fn Relation.from_query<T>(move r: Relation<T>, move query: sql.Query) -> Relation<T> {
+    r.source = .Some(query)
+    r
+}
+
+/// The rows that are in `r`, in `other` or in both, each once.
+pub fn Relation.union<T: sql.Table>(r: Relation<T>, other: Relation<T>) -> Relation<T> needs { sql.Db } { combine<T>(r, other, sql"UNION") }
+
+/// The rows of both, where a row that is in both comes twice.
+pub fn Relation.union_all<T: sql.Table>(r: Relation<T>, other: Relation<T>) -> Relation<T> needs { sql.Db } { combine<T>(r, other, sql"UNION ALL") }
+
+/// The rows that are in both.
+pub fn Relation.intersect<T: sql.Table>(r: Relation<T>, other: Relation<T>) -> Relation<T> needs { sql.Db } { combine<T>(r, other, sql"INTERSECT") }
+
+/// The rows of `r` that aren't in `other`.
+pub fn Relation.except<T: sql.Table>(r: Relation<T>, other: Relation<T>) -> Relation<T> needs { sql.Db } { combine<T>(r, other, sql"EXCEPT") }
+
+priv fn combine<T: sql.Table>(a: Relation<T>, b: Relation<T>, op: sql.Query) -> Relation<T> needs { sql.Db } {
+    let left = subquery(a, all_columns<T>())
+    let right = subquery(b, all_columns<T>())
+    // SQLite takes no parentheses around the sides, so each is a table of its own.
+    unscoped<T>().from_query(sql"SELECT * FROM ($left) AS a $op SELECT * FROM ($right) AS b")
+}
+
+/// How rows are locked until the transaction ends.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    /// `FOR UPDATE`: nobody else can change, delete or lock them.
+    Update,
+    /// `FOR NO KEY UPDATE`: like `Update`, but rows that point to them can still be added.
+    NoKeyUpdate,
+    /// `FOR SHARE`: others can read and share them, but not change them.
+    Share,
+    /// `FOR UPDATE SKIP LOCKED`: leaves out rows someone else has locked, as a job queue needs.
+    SkipLocked,
+    /// `FOR UPDATE NOWAIT`: fails as `Busy` instead of waiting.
+    NoWait,
+}
+
+/// Locks the rows until the transaction ends, so nobody changes them in between. SQLite has no row
+/// locks: there, a write transaction already keeps others out.
+pub fn Relation.lock<T: sql.Table>(move r: Relation<T>, how: Lock = .Update) -> Relation<T> {
+    // Only T's rows, or PostgreSQL would refuse a query with an outer join.
+    let table: sql.Query = sql.Table.table<T>()
+    r.lock = .Some(match how {
+        .Update => sql"FOR UPDATE OF $table",
+        .NoKeyUpdate => sql"FOR NO KEY UPDATE OF $table",
+        .Share => sql"FOR SHARE OF $table",
+        .SkipLocked => sql"FOR UPDATE OF $table SKIP LOCKED",
+        .NoWait => sql"FOR UPDATE OF $table NOWAIT",
+    })
+    r
+}
+
+// SQL
+
+priv fn all_columns<T: sql.Table>() -> sql.Query {
+    let name: str = sql.Table.table_name<T>()
+    sql.Table.cols_as<T>(name)
+}
+
+priv fn bound_limit(n: u64) -> i64 { std.num.min(n, std.i64.MAX.to_u64()).to_i64() }
+
+priv fn filter_sql(f: Filter, dialect: sql.Dialect) -> sql.Query {
+    match f {
+        .Where(q) => q.clone(),
+        .On { query, .. } => query.clone(),
+        .In { column, values, negate, .. } => membership_sql(column, values, negate, dialect),
+        .Any { groups } => {
+            let options: Vec<sql.Query> = []
+            for group in groups { options.push(sql.and_all(filters_sql(group, dialect))) }
+            sql.or_all(options)
+        },
+        .Not { filters } => if filters.is_empty() { sql"1 = 0" } else { sql"NOT (${sql.and_all(filters_sql(filters, dialect))})" },
+    }
+}
+
+priv fn filters_sql(filters: [Filter], dialect: sql.Dialect) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = []
+    for f in filters { out.push(filter_sql(f, dialect)) }
+    out
+}
+
+priv fn membership_sql(column: sql.Query, values: [sql.Val], negate: bool, dialect: sql.Dialect) -> sql.Query {
+    let given: Vec<sql.Val> = []
+    for v in values { if !v.is_null() { given.push(v.clone()) } }
+    let has_null = given.len() < values.len()
+    let found: sql.Query = if dialect == .Postgres {
+        let texts: Vec<Option<str>> = []
+        for v in given { texts.push(val_text(v)) }
+        let list = Array { items: texts }
+        if negate { sql"$column <> ALL($list)" } else { sql"$column = ANY($list)" }
+    } else if negate { sql.not_in_list(column, given) } else { sql.in_list(column, given) }
+    if !has_null { return found }
+    if negate { sql"$found AND $column IS NOT NULL" } else { sql"($found OR $column IS NULL)" }
+}
+
+/// A value as PostgreSQL reads it inside an array.
+priv fn val_text(v: sql.Val) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Bool(b) => .Some(if b { "t" } else { "f" }),
+        .Int(n) => .Some("$n"),
+        .Real(x) => .Some("$x"),
+        .Text(t) => .Some(t.clone()),
+        .Bytes(b) => .Some("\\x${std.enc.hex_str(b)}"),
+        .Ext { .. } => .None,
+    }
+}
+
+/// `FROM`, the joins and `WHERE`.
+priv fn Relation.body<T: sql.Table>(r: Relation<T>, dialect: sql.Dialect) -> sql.Query {
+    let table: sql.Query = sql.Table.table<T>()
+    let source: sql.Query = match r.source { .Some(q) => sql"($q) AS $table", .None => table }
+    let filter = sql.where_all(filters_sql(r.filters, dialect))
+    if r.joins.is_empty() { return sql"FROM $source $filter" }
+    let joins = sql.join_queries(r.joins, " ")
+    sql"FROM $source $joins $filter"
+}
+
+priv fn Relation.prefix<T>(r: Relation<T>) -> sql.Query {
+    if r.with.is_empty() { return sql"" }
+    let list = sql.join_queries(r.with, ", ")
+    if r.recursive { sql"WITH RECURSIVE $list " } else { sql"WITH $list " }
+}
+
+/// Whether each row of the table can come back at most once and with all its columns, so counting and
+/// changing need no subquery.
+priv fn Relation.is_plain<T>(r: Relation<T>) -> bool {
+    r.joins.is_empty() && r.groups.is_empty() && r.havings.is_empty() && !r.distinct && r.distinct_on.is_empty() && r.with.is_empty() && r.source is .None
+}
+
+priv fn Relation.ordering_sql<T: sql.Table>(r: Relation<T>) -> sql.Query {
+    if !r.ordered { return sql"" }
+    // Ties broken by id keep pages from repeating or skipping rows. An id has no ties, and naming it
+    // twice would make the database sort the table instead of walking an index. So would `NULLS LAST`,
+    // which `sql.desc` adds, and an id in the other direction.
+    let orders: Vec<sql.Query> = []
+    let by_key = false
+    let last_descends = false
+    for o in r.orders {
+        orders.push(o.query.clone())
+        last_descends = o.descending
+        if o.is_key {
+            by_key = true
+            break
+        }
+    }
+    // A group or a distinct column has no id to sort by.
+    if !by_key && r.groups.is_empty() && r.distinct_on.is_empty() {
+        orders.push(ordering(column_of<T>(sql.Table.pk_column<T>()), last_descends, true).query.clone())
+    }
+    sql.order_by(orders)
+}
+
+/// The whole query, reading `columns`.
+priv fn Relation.build<T: sql.Table>(r: Relation<T>, columns: sql.Query, dialect: sql.Dialect) -> sql.Query {
+    let prefix = r.prefix()
+    let distinct: sql.Query = if r.distinct_on.len() > 0 {
+        sql"DISTINCT ON (${sql.join_queries(r.distinct_on, ", ")}) "
+    } else if r.distinct { sql"DISTINCT " } else { sql"" }
+    let body = r.body(dialect)
+    let grouped: sql.Query = if r.groups.is_empty() { sql"" } else { sql" GROUP BY ${sql.join_queries(r.groups, ", ")}" }
+    let having: sql.Query = if r.havings.is_empty() { sql"" } else { sql" HAVING ${sql.and_all(r.havings)}" }
+    let order = r.ordering_sql()
+    let limit: i64 = match r.limit { .Some(n) => bound_limit(n), .None => std.i64.MAX }
+    let offset: i64 = bound_limit(r.offset)
+    let lock: sql.Query = match r.lock {
+        .Some(q) if dialect == .Postgres => sql" $q",
+        _ => sql"",
+    }
+    sql"${r.hints()}${prefix}SELECT $distinct$columns $body$grouped$having $order LIMIT $limit OFFSET $offset$lock${r.comment()}".with_prepare(.Always)
+}
+
+/// The first `n` rows for each value of `columns`, in the order of `r`. The database numbers them, so the
+/// others never leave it. Fails for groups and distinct rows, which would be numbered before they're formed.
+priv fn first_of_each<T: sql.Table>(r: Relation<T>, columns: [str], n: u64) -> Relation<T> needs { sql.Db } fails { sql.Error } {
+    if r.distinct || !r.distinct_on.is_empty() || !r.groups.is_empty() { fail sql.Error.Usage }
+    let table: sql.Query = sql.Table.table<T>()
+    let groups = sql.join_queries([column_of<T>(c) for c in columns], ", ")
+    let out = unscoped<T>().from_query(sql"${r.prefix()}SELECT $table.*, row_number() OVER (PARTITION BY $groups ${r.ordering_sql()}) AS vein_place ${r.body(sql.Db.dialect())}")
+    out = out.where(sql"vein_place <= ${bound_limit(n)}").order_by(sql"vein_place", sql"vein_place DESC")
+    out.limit = r.limit
+    out.offset = r.offset
+    out
+}
+
+/// Adds a comment to the SQL, to find the query again in PostgreSQL's log and statistics: Rails'
+/// `annotate`. Keep it the same for every request, because each distinct text is parsed anew.
+pub fn Relation.annotate<T>(move r: Relation<T>, note: str) -> Relation<T> {
+    // Without a star, nothing in it can end the comment.
+    r.note = note.replace("*", "")
+    r
+}
+
+/// Tells the `pg_hint_plan` extension how to run the query: Rails' `optimizer_hints`. Without the
+/// extension, PostgreSQL ignores it. `.optimizer_hint("IndexScan(books)")`.
+pub fn Relation.optimizer_hint<T>(move r: Relation<T>, hint: str) -> Relation<T> {
+    r.hint.push(if r.hint.is_empty() { "" } else { " " })
+    r.hint.push(hint.replace("*", ""))
+    r
+}
+
+priv fn Relation.hints<T>(r: Relation<T>) -> sql.Query { if r.hint.is_empty() { sql"" } else { sql.unsafe_raw("/*+ ${r.hint} */ ") } }
+
+priv fn Relation.comment<T>(r: Relation<T>) -> sql.Query { if r.note.is_empty() { sql"" } else { sql.unsafe_raw(" /* ${r.note} */") } }
+
+/// Every column of every matching row.
+priv fn Relation.rows_query<T: sql.Table>(r: Relation<T>, dialect: sql.Dialect) -> sql.Query {
+    let columns: sql.Query = if r.joins.is_empty() && r.source is .None { sql.Table.cols<T>() } else { all_columns<T>() }
+    r.build(columns, dialect)
+}
+
+priv fn subquery<T: sql.Table>(r: Relation<T>, columns: sql.Query) -> sql.Query needs { sql.Db } { r.build(columns, sql.Db.dialect()) }
+
+/// The SQL this query runs, with placeholders for the values.
+pub fn Relation.to_sql<T: sql.Table>(r: Relation<T>) -> str needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let (text, _) = r.rows_query(dialect).build(dialect)?
+    text
+}
+
+/// How the database would run this query, one line per step. With `analyze`, PostgreSQL runs it and
+/// reports how long each step took.
+pub fn Relation.explain<T: sql.Table>(r: Relation<T>, analyze: bool = false) -> str needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let query = r.rows_query(dialect)
+    if dialect == .Postgres {
+        let options: sql.Query = if analyze { sql"(ANALYZE, BUFFERS) " } else { sql"" }
+        return std.text.join(sql.column<str>(sql"EXPLAIN $options$query".with_prepare(.Never))?, "\n")
+    }
+    let steps: Vec<Step4> = sql"EXPLAIN QUERY PLAN $query".with_prepare(.Never).query_as<Step4>()?
+    std.text.join([s.detail.clone() for s in steps], "\n")
+}
+
+@derive(sql.Row)
+priv struct Step4 { detail: str }
+
+// Rows
+
 pub fn Relation.all<T: sql.Table + sql.Row>(r: Relation<T>) -> Vec<T> needs { sql.Db } fails { sql.Error } {
-    r.select().query_as<T>()?
+    r.rows_query(sql.Db.dialect()).query_as<T>()?
 }
 
 pub fn Relation.first<T: sql.Table + sql.Row>(move r: Relation<T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
-    r.limit(1).select().query_opt<T>()?
+    r.limit(1).rows_query(sql.Db.dialect()).query_opt<T>()?
+}
+
+/// Any matching row, whichever the database finds first: Rails' `take`.
+pub fn Relation.take<T: sql.Table + sql.Row>(move r: Relation<T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    r.unordered().first()?
+}
+
+/// The last row in this order, or the newest by id without one.
+pub fn Relation.last<T: sql.Table + sql.Row>(move r: Relation<T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    r.reverse_order().first()?
 }
 
 /// Like `first`, failing with `Error.NotFound` when nothing matches.
@@ -81,13 +704,252 @@ pub fn Relation.first_or_fail<T: sql.Table + sql.Row>(move r: Relation<T>) -> T
     record
 }
 
-/// How many rows match, whatever `limit` and `offset` say.
-pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { sql.Error } {
-    let table: sql.Query = sql.Table.table<T>()
-    let filter = sql.where_all(r.filters)
-    sql"SELECT count(*) FROM $table $filter".scalar<i64>()?
+/// The only matching row. Fails with `Error.NotFound` when there is none and `Error.Conflict` when
+/// there are more.
+pub fn Relation.sole<T: sql.Table + sql.Row>(move r: Relation<T>) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let found: Vec<T> = r.limit(2).all()?
+    if found.len() > 1 { fail Error.Conflict { detail: "More than one record matches" } }
+    let only: Option<T> = try found.pop()
+    let .Some(record) = only else { fail not_found<T>() }
+    record
 }
 
+/// Rows of your own shape, from the columns you name:
+/// `let sales: Vec<Sales> = orders.group("product_id").select(sql"product_id, sum(quantity) AS sold")?`.
+pub fn Relation.select<T: sql.Table, R: sql.Row>(r: Relation<T>, columns: sql.Query) -> Vec<R> needs { sql.Db } fails { sql.Error } {
+    r.build(columns, sql.Db.dialect()).query_as<R>()?
+}
+
+/// The values of one column: `let names: Vec<str> = authors.pluck("name")?`.
+pub fn Relation.pluck<T: sql.Table, V: sql.FromVal>(r: Relation<T>, column: str) -> Vec<V> needs { sql.Db } fails { sql.Error } {
+    sql.column<V>(r.build(column_of<T>(column), sql.Db.dialect()))?
+}
+
+/// One column of the first row: `let newest: Option<str> = posts.order("-id").pick("title")?`.
+pub fn Relation.pick<T: sql.Table, V: sql.FromVal>(move r: Relation<T>, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } {
+    r.limit(1).build(column_of<T>(column), sql.Db.dialect()).scalar_opt<V>()?
+}
+
+/// The values of two columns: `let names: Vec<(i64, str)> = authors.pluck_two("id", "name")?`.
+pub fn Relation.pluck_two<T: sql.Table, A: sql.FromVal, B: sql.FromVal>(r: Relation<T>, first: str, second: str) -> Vec<(A, B)> needs { sql.Db } fails { sql.Error } {
+    let a = column_of<T>(first)
+    let b = column_of<T>(second)
+    let rows: Vec<Pair<A, B>> = r.build(sql"$a AS a, $b AS b", sql.Db.dialect()).query_as<Pair<A, B>>()?
+    pairs(move rows)
+}
+
+priv struct Pair<A, B> { priv a: A, priv b: B }
+
+impl<A: sql.FromVal, B: sql.FromVal> sql.Row for Pair<A, B> {
+    fn columns() -> Vec<str> { ["a", "b"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Pair<A, B> fails { sql.Error } {
+        Pair { a: sql.internal.decode_at<A>(r, map, 0)?, b: sql.internal.decode_at<B>(r, map, 1)? }
+    }
+}
+
+priv fn pairs<A, B>(move rows: Vec<Pair<A, B>>) -> Vec<(A, B)> {
+    let out: Vec<(A, B)> = []
+    for row in move rows {
+        let Pair { a, b } = move row
+        out.push((a, b))
+    }
+    out
+}
+
+/// The ids of the matching rows.
+pub fn Relation.ids<T: sql.Table>(r: Relation<T>) -> Vec<Key> needs { sql.Db } fails { sql.Error } {
+    let values: Vec<AnyValue> = r.pluck(sql.Table.pk_column<T>())?
+    let out: Vec<Key> = []
+    for v in values { if key_of_val(v.value) is .Some(k) { out.push(k) } }
+    out
+}
+
+priv struct AnyValue { priv value: sql.Val }
+
+impl sql.FromVal for AnyValue {
+    fn from_val(v: sql.Val) -> AnyValue fails { sql.Error } { AnyValue { value: v.clone() } }
+}
+
+/// Reads every row a batch at a time, so a huge table never has to fit in memory. Rows come by id,
+/// whatever `order` says, and rows added meanwhile may or may not be seen.
+///
+///     let batches = vein.from<User>().batches(1000)
+///     while batches.next()? is .Some(users) { .. }
+pub fn Relation.batches<T: sql.Table>(move r: Relation<T>, size: u64 = 1000) -> Batches<T> {
+    Batches { relation: r, size: if size == 0 { 1 } else { size }, after: .None, done: false }
+}
+
+pub struct Batches<T> {
+    priv relation: Relation<T>,
+    priv size: u64,
+    priv after: Option<Key>,
+    priv done: bool,
+}
+
+/// The next rows, or `.None` after the last.
+pub fn Batches.next<T: sql.Table + sql.Row + sql.Params>(mut b: Batches<T>) -> Option<Vec<T>> needs { sql.Db } fails { sql.Error } {
+    if b.done { return .None }
+    let key: str = sql.Table.pk_column<T>()
+    let r = b.relation.clone().reorder(key).limit(b.size)
+    if b.after is .Some(last) { r = r.where_gt(key, last) }
+    let rows: Vec<T> = r.all()?
+    b.done = rows.len() < b.size
+    if rows.is_empty() { return .None }
+    b.after = id_of(rows[rows.len() - 1])?
+    .Some(rows)
+}
+
+// Numbers
+
+/// How many rows match, whatever `limit` and `offset` say. With `distinct`, a row a join repeats
+/// counts once. With `group`, it's the number of groups.
+pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    r.counting(sql.Db.dialect()).scalar<i64>()?
+}
+
+priv fn Relation.counting<T: sql.Table>(r: Relation<T>, dialect: sql.Dialect) -> sql.Query {
+    let body = r.body(dialect)
+    if r.is_plain() { return sql"SELECT count(*) AS total $body".with_prepare(.Always) }
+    let inner = r.unsliced().build(if r.groups.is_empty() { all_columns<T>() } else { sql"1 AS one" }, dialect)
+    sql"SELECT count(*) AS total FROM ($inner) AS counted".with_prepare(.Always)
+}
+
+/// The same rows without a limit, an order or locks.
+priv fn Relation.unsliced<T>(r: Relation<T>) -> Relation<T> {
+    let all = r.clone()
+    all.limit = .None
+    all.offset = 0
+    all.lock = .None
+    if all.distinct_on.is_empty() { all.ordered = false }
+    all
+}
+
+/// Whether any row matches. Stops at the first one, so it stays quick on a large table.
 pub fn Relation.exists<T: sql.Table>(r: Relation<T>) -> bool needs { sql.Db } fails { sql.Error } {
-    r.count()? > 0
+    let found: Option<i64> = r.unsliced().limit(1).build(sql"1 AS one", sql.Db.dialect()).scalar_opt<i64>()?
+    found is .Some
+}
+
+/// Whether more than one row matches: Rails' `many?`.
+pub fn Relation.many<T: sql.Table>(r: Relation<T>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.column<i64>(r.unsliced().limit(2).build(sql"1 AS one", sql.Db.dialect()))?.len() > 1
+}
+
+/// The sum of `column`, or `.None` without rows: `let total: Option<vein.Decimal> = orders.sum("total")?`.
+/// PostgreSQL adds `bigint` up to a `numeric`, so read that as a `vein.Decimal`.
+pub fn Relation.sum<T: sql.Table, V: sql.FromVal>(r: Relation<T>, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } { r.aggregate(sql"sum", column)? }
+
+pub fn Relation.average<T: sql.Table, V: sql.FromVal>(r: Relation<T>, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } { r.aggregate(sql"avg", column)? }
+
+pub fn Relation.minimum<T: sql.Table, V: sql.FromVal>(r: Relation<T>, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } { r.aggregate(sql"min", column)? }
+
+pub fn Relation.maximum<T: sql.Table, V: sql.FromVal>(r: Relation<T>, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } { r.aggregate(sql"max", column)? }
+
+/// How many different values `column` has.
+pub fn Relation.count_distinct<T: sql.Table>(r: Relation<T>, column: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let n: Option<i64> = r.aggregate(sql"count", "$column distinct")?
+    n ?? 0
+}
+
+priv fn Relation.aggregate<T: sql.Table, V: sql.FromVal>(r: Relation<T>, function: sql.Query, column: str) -> Option<V> needs { sql.Db } fails { sql.Error } {
+    let unique = column.ends_with(" distinct")
+    let col = column_of<T>(if unique { column[0..column.len() - 9].clone() } else { column.clone() })
+    let what: sql.Query = if unique { sql"$function(DISTINCT $col)" } else { sql"$function($col)" }
+    r.unsliced().build(sql"$what AS value", sql.Db.dialect()).scalar_opt<V>()?
+}
+
+/// How many rows each value of `column` has, most first: `let by_status: Vec<(str, i64)> = orders.tally("status")?`.
+pub fn Relation.tally<T: sql.Table, K: sql.FromVal>(r: Relation<T>, column: str) -> Vec<(K, i64)> needs { sql.Db } fails { sql.Error } {
+    let col = column_of<T>(column)
+    let grouped = r.unsliced().group(column)
+    grouped.ordered = true
+    let sorted = grouped.order_by(sql"count(*) DESC, $col", sql"count(*), $col DESC")
+    let rows: Vec<Pair<K, i64>> = sorted.build(sql"$col AS a, count(*) AS b", sql.Db.dialect()).query_as<Pair<K, i64>>()?
+    pairs(move rows)
+}
+
+@derive(sql.Row, Copy)
+priv struct Total { total: i64 }
+
+/// The rows, and how many match without the limit. Stops counting at `most`, so the count takes no
+/// longer on a huge table.
+priv fn rows_and_count<T: sql.Table + sql.Row>(r: Relation<T>, most: u64) -> (Vec<T>, i64) needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let limit: i64 = most.to_i64()
+    let batch = sql.batch()
+    let rows = batch.query_all<T>(r.rows_query(dialect))
+    let one: sql.Query = if r.distinct { all_columns<T>() } else { sql"1 AS total" }
+    if dialect == .Postgres {
+        // One trip to the database.
+        let counted = r.unsliced().limit(most).build(one, dialect)
+        let total = batch.query_one<Total>(sql"SELECT count(*) AS total FROM ($counted) AS counted".with_prepare(.Always))
+        let out = batch.run()?
+        return (out.rows(rows)?, out.one(total)?.total)
+    }
+    // Several threads running that on Blood 0.0.28's SQLite use up a little more memory each time, so
+    // ask for the last row that counts, and count the rest only when it isn't there.
+    let beyond = batch.query_all<Total>(r.unsliced().limit(1).offset(most - 1).build(sql"1 AS total", dialect))
+    let out = batch.run()?
+    let items: Vec<T> = out.rows(rows)?
+    if out.rows(beyond)?.len() > 0 { return (items, limit) }
+    // A page that isn't full is the last one, unless it's empty because it's past the end.
+    let full: bool = !(r.limit is .Some(size)) || items.len() >= size
+    if !full && (items.len() > 0 || r.offset == 0) { return (items, (r.offset + items.len()).to_i64()) }
+    (items, r.count()?)
+}
+
+// Changes to many rows at once
+
+/// The rows to change, as a condition on `T`'s table.
+priv fn Relation.target<T: sql.Table>(r: Relation<T>, dialect: sql.Dialect) -> sql.Query {
+    if r.is_plain() && r.limit is .None && r.offset == 0 { return sql.where_all(filters_sql(r.filters, dialect)) }
+    let key = column_of<T>(sql.Table.pk_column<T>())
+    let chosen = r.build(key, dialect)
+    sql"WHERE $key IN ($chosen)"
+}
+
+/// Changes every matching row with one `UPDATE`, and says how many. It skips validations and
+/// callbacks, as in Rails: `posts.update_all(sql"views = views + 1")?`.
+pub fn Relation.update_all<T: sql.Table>(r: Relation<T>, set: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let target = r.target(sql.Db.dialect())
+    sql"UPDATE $table SET $set $target".with_prepare(.Always).exec()?
+}
+
+/// Deletes every matching row with one `DELETE`, and says how many. It skips callbacks and dependents.
+pub fn Relation.delete_all<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let target = r.target(sql.Db.dialect())
+    sql"DELETE FROM $table $target".with_prepare(.Always).exec()?
+}
+
+/// Sets `updated_at` of every matching row to now.
+pub fn Relation.touch_all<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = timestamp()
+    r.update_all(sql"updated_at = $now")?
+}
+
+@derive(sql.Table, sql.Params)
+@sql.Table(name: "notes")
+priv struct Note {
+    id: i64,
+    text: str,
+}
+
+test "ORDER BY is one that an index can answer" {
+    let (by_id, _) = unscoped<Note>().order("-id").rows_query(.Sqlite).build(.Sqlite)?
+    assert by_id.contains("ORDER BY \"notes\".\"id\" DESC LIMIT")
+    let (by_text, _) = unscoped<Note>().order("text").rows_query(.Sqlite).build(.Sqlite)?
+    assert by_text.contains("ORDER BY \"notes\".\"text\" ASC, \"notes\".\"id\" ASC LIMIT")
+    let (newest, _) = unscoped<Note>().order("-text").rows_query(.Postgres).build(.Postgres)?
+    assert newest.contains("ORDER BY \"notes\".\"text\" DESC, \"notes\".\"id\" DESC LIMIT")
+}
+
+test "a list is one value on PostgreSQL and several elsewhere" {
+    let r = unscoped<Note>().where_in("id", [1i64, 2i64])
+    let (pg, values) = r.rows_query(.Postgres).build(.Postgres)?
+    assert pg.contains("\"notes\".\"id\" = ANY($1)")
+    assert values[0] == sql.text("{\"1\",\"2\"}")
+    let (lite, _) = r.rows_query(.Sqlite).build(.Sqlite)?
+    assert lite.contains("IN (")
 }

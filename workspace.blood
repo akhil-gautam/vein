@@ -1,11 +1,10 @@
 /// Vein: a Rails-like REST framework for Blood, its generator CLI, and example apps.
 /// Apps from `vein new` are projects of their own, outside this workspace; `apps/blog` is an example.
 Workspace {
-    members: ["vein", "vein_cli", "apps/*"]
-    toolchain: "0.0.28"
+    members: ["vein", "vein_cli", "vein_pg", "apps/*"]
+    toolchain: "0.0.30"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

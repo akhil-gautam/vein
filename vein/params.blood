@@ -97,8 +97,41 @@ pub fn Params.set<T: Attr>(mut p: Params, key: str, mut slot: T) {
     let .Some(v) = found else { return }
     match Attr.read<T>(v) {
         .Some(x) => slot = x,
-        .None => p.errors.add(key, "must be ${Attr.expected<T>()}"),
+        .None => p.errors.add_kind(key, "must be ${Attr.expected<T>()}", kind: "type", value: Attr.expected<T>()),
     }
+}
+
+/// The object in `key`, to build a second record from: `{"post": {"title": "..", "author": {..}}}`.
+/// `.None` when it's missing. Fails with `Error.Invalid` when it's something else.
+pub fn Params.object(p: Params, key: str) -> Option<Params> fails { Error } {
+    let found: Option<std.json.Value> = try p.body.get(key)
+    let .Some(v) = found else { return .None }
+    if !(v is .Object { .. }) { fail invalid(key, "must be an object") }
+    .Some(Params { body: v, errors: Errors.new() })
+}
+
+/// The objects of the list in `key`, to build several records from, as Rails'
+/// `accepts_nested_attributes_for` does. Empty when it's missing. Fails with `Error.Invalid` when it's
+/// something else.
+///
+///     for mut line in p.list("lines")? { lines.push(vein.build<Line>(mut line)?) }
+pub fn Params.list(p: Params, key: str) -> Vec<Params> fails { Error } {
+    let found: Option<std.json.Value> = try p.body.get(key)
+    let .Some(v) = found else { return [] }
+    let .List { items } = v else { fail invalid(key, "must be a list of objects") }
+    let out: Vec<Params> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if !(item is .Object { .. }) { fail invalid(key, "must be a list of objects") }
+        out.push(Params { body: item, errors: Errors.new() })
+    }
+    out
+}
+
+priv fn invalid(field: str, message: str) -> Error {
+    let errors = Errors.new()
+    errors.add(field, message)
+    Error.Invalid { errors }
 }
 
 /// The type errors `set` found so far.

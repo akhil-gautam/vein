@@ -32,7 +32,7 @@ Two parts of the signature are worth knowing:
 
 | Call | Gives |
 |---|---|
-| `c.id()?` | The `{id}` in the path as an `i64`. Anything but a positive integer answers 404 |
+| `c.id()?` | The `{id}` in the path, as a `vein.Key` for `vein.find`, `vein.destroy` and so on. One that can't be an id of that model answers 404 |
 | `c.id("post_id")?` | The same for another path parameter |
 | `c.param("slug")` | A path parameter as `Option<str>` |
 | `c.query("q")` | A query-string value as `Option<str>`, decoded |
@@ -65,6 +65,8 @@ It reads `str`, `bool`, `i64`, `f64` and `Option` of these.
 | `c.created(post, post.id)` | 201, with `Location: <request path>/<id>` |
 | `c.no_content()` | 204 with no body |
 | `c.paginate(rows)?` | 200 with one page of a [query](queries.md) |
+| `c.list(rows)?` | 200 with one page, without counting the rest |
+| `c.paginate_by_id(rows)?` | 200 with one page of a long list, by id |
 
 Each returns an `http.Response`, so you can add headers: `c.render(200, post).with_header("Cache-Control", "no-store")`.
 
@@ -78,11 +80,11 @@ Each returns an `http.Response`, so you can add headers: `c.render(200, post).wi
 pub struct Summary {
     pub id: i64,
     pub quantity: i64,
-    pub placed_at: str,
+    pub placed_at: vein.DateTime,
 }
 
 priv fn summary(o: store.Order) -> Summary {
-    Summary { id: o.id, quantity: o.quantity, placed_at: o.created_at.clone() }
+    Summary { id: o.id, quantity: o.quantity, placed_at: o.created_at }
 }
 ```
 
@@ -98,8 +100,21 @@ priv fn index(c: vein.Ctx) -> http.Response needs { sql.Db } fails { vein.Error,
 ```
 
 - **Pages:** `?page=2&per_page=50`. Pages start at 1 and hold 25 rows, or up to 100 if the client asks. Zero, negative and non-numeric values answer 400.
-- **Sorting:** `?sort=title`, or `?sort=-title` for the reverse. The first argument lists the columns a client may sort by; any other answers 400. The second is the order when the client doesn't say.
+- **Sorting:** `?sort=title`, or `?sort=-title` for the reverse. The first argument lists the columns a client may sort by; any other answers 400. The second is the order when the client doesn't say. **Give every column in the list an index.** Without one, each request makes the database sort the whole table.
 - **Headers:** `X-Total-Count` is the number of rows on all pages. `Link` has the URLs of the previous and next pages, and keeps the other query parameters.
+- **Long lists:** counting and skipping rows is slow, so `paginate` stops at 10,000. A longer list has no `X-Total-Count`, and a page past that point answers 400. For another limit, pass it: `c.paginate(rows, 50_000)?`.
+
+### Without a total
+
+`c.list(rows)?` works like `paginate`, and leaves out `X-Total-Count`. It sends one query where `paginate` sends two, so use it when nobody reads the total.
+
+### Reading a long list to its end
+
+```blood
+c.paginate_by_id(vein.from<blog.Post>())?
+```
+
+This sends rows in id order, and the URL of the next page in `Link`: `</posts?after=25>; rel="next"`. The last page has no `Link`. It never counts or skips rows, so it stays quick however long the table is, and rows added or deleted meanwhile don't shift the pages. The query can have filters, but no `order`.
 
 ## Before an action
 

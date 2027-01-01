@@ -1,6 +1,6 @@
 # Vein reference for AI agents
 
-The complete API of Vein 0.1.0, a Rails-like framework for JSON REST APIs in Blood 0.0.28. It's enough to build an app without reading Vein's source.
+The API of Vein 0.2.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
 
 Blood is a new language and Vein a new framework. Your training data probably has neither, so don't fill gaps from Rust, Ruby or Rails. If something isn't here, look it up:
 
@@ -30,7 +30,7 @@ In the examples, the app is `blog`. Its namespace is the package name.
 | `routes.blood` | `blog` | `fn draw(mut r: vein.Routes)` |
 | `models/post.blood` | `blog` | `struct Post`, `impl vein.Model for Post` |
 | `controllers/posts.blood` | `blog.posts` | `fn call(c: vein.Ctx)`, one function per action |
-| `db/migrations.blood` | `blog` | `fn migrations() -> Vec<sql.Migration>` |
+| `db/migrations.blood` | `blog` | `fn migrations() -> Vec<vein.Migration>` |
 | `tests/posts_tests.blood` | `blog.posts` | request tests |
 
 There are no imports. Use full names from other namespaces: `blog.Post`, `vein.find`, `http.Response`.
@@ -38,19 +38,25 @@ There are no imports. Use full names from other namespaces: `blog.Post`, `vein.f
 ## CLI
 
 ```text
-vein new APP
-vein g scaffold NAME [FIELD:TYPE ...]     model, migration, controller, routes, dispatch, test
-vein g model NAME [FIELD:TYPE ...]        model, migration
-vein g controller NAME [ACTION ...]       controller with GET /NAME/ACTION routes
-vein g migration NAME "SQL"
+vein new APP [--postgres]
+vein g scaffold NAME [FIELD ...] [--uuid]    model, migration, controller, routes, dispatch, test
+vein g model NAME [FIELD ...] [--uuid]       model, migration
+vein g controller NAME [ACTION ...]          controller with GET /NAME/ACTION routes
+vein g migration add_X_to_TABLE FIELD ...    add columns; also remove_X_from_TABLE
+vein g migration NAME "SQL" ["UNDO SQL"]
 vein version
 
-types: str int float bool references      append ? for optional: 'subtitle:str?'
+FIELD is name:type
+types:   str int float decimal bool date time datetime uuid json binary enum(draft,live) references
+after:   ? optional, [] array: 'subtitle:str?' 'tags:str[]'
+options: email:str:unique sku:str:index
 
-blood run APP.main -- server|routes|db:migrate|db:status
+blood run APP.main -- server|routes
+blood run APP.main -- db:migrate [VERSION]|db:rollback [STEPS]|db:redo [STEPS]|db:up VERSION|db:down VERSION
+blood run APP.main -- db:prepare|db:seed|db:status|db:version|db:schema|db:dump [FILE]|db:load FILE
 ```
 
-`references` adds `NAME_id` with a foreign key to the plural table, which must be created by an earlier migration. Quote fields containing `?`. The generators insert above the comments `// vein:routes`, `// vein:controllers` and `// vein:migrations`: keep them.
+`references` adds `NAME_id` with a foreign key to the plural table, which an earlier migration must create, and the association function. Quote fields that contain `?`, `[]` or `()`. The generators insert above the comments `// vein:routes`, `// vein:controllers` and `// vein:migrations`: keep them.
 
 ## Routes
 
@@ -90,9 +96,10 @@ pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails 
         },
         "update" => {
             let post = vein.find<blog.Post>(c.id()?)?
+            let edited = post.clone()
             let p = c.params("post")?
-            vein.assign(mut post, mut p)?
-            c.render(200, vein.save(post)?)
+            vein.assign(mut edited, mut p)?
+            c.render(200, vein.update(post, edited)?)
         },
         "destroy" => {
             vein.destroy<blog.Post>(c.id()?)?
@@ -108,22 +115,26 @@ pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails 
 ```blood
 c.controller: str    c.action: str    c.request: http.Request
 c.param(name: str) -> Option<str>                                  // path parameter
-c.id(name: str = "id") -> i64 fails { vein.Error }                 // positive integer, else 404
+c.id(name: str = "id") -> vein.Key fails { vein.Error }            // for find, destroy and so on; an id of the wrong kind is 404
 c.query(name: str) -> Option<str>                                  // decoded query value
 c.params(root: str = "") -> vein.Params fails { vein.Error }       // body, wrapped in {root: ..} or not
 c.page() -> vein.Page fails { vein.Error }                         // .number .size
 c.sort(allowed: [str], default: str) -> str fails { vein.Error }   // "title" or "-title"
 c.require_token(expected: str) fails { vein.Error }                // Bearer token, else 401
 c.render(status: u16, value) -> http.Response                      // value: anything with std.Json
-c.created(value, id: i64) -> http.Response                         // 201 + Location
+c.created(value, id) -> http.Response                              // 201 + Location; id: i64, Uuid or str
 c.no_content() -> http.Response                                    // 204
 c.paginate(move rows: vein.Relation<T>) -> http.Response
-    needs { sql.Db } fails { vein.Error, sql.Error }               // X-Total-Count + Link
+    needs { sql.Db } fails { vein.Error, sql.Error }               // X-Total-Count + Link, first 10,000 rows
+c.list(move rows: vein.Relation<T>) -> http.Response               // pages without a total: one query, quickest
+    needs { sql.Db } fails { vein.Error, sql.Error }               // Link: rel="prev" and rel="next"
+c.paginate_by_id(move rows: vein.Relation<T>) -> http.Response     // ?after=ID, any length; no .order
+    needs { sql.Db } fails { vein.Error, sql.Error }               // Link: rel="next"
 c.no_action() -> vein.Error
 response.with_header(name, value) -> http.Response
 ```
 
-`page` and `per_page` default to 1 and 25; `per_page` is capped at 100.
+`page` and `per_page` default to 1 and 25; `per_page` is capped at 100. `paginate` answers 400 past 10,000 rows; `c.paginate(rows, 50_000)?` sets another limit. Every column passed to `sort` needs an index.
 
 ## Model
 
@@ -133,15 +144,20 @@ namespace blog
 @derive(sql.Table, sql.Params, std.Json, Eq, Show)
 @sql.Table(name: "posts")
 pub struct Post {
-    pub id: i64,
+    pub id: i64,                       // or vein.Uuid, or str
+    pub author_id: i64,
     pub title: str,
     pub subtitle: Option<str>,
-    pub created_at: str,
-    pub updated_at: str,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
 }
 
+pub fn Post.author() -> vein.BelongsTo<Post, Author> { vein.belongs_to("author_id") }
+
 impl vein.Model for Post {
-    fn blank() -> Post { Post { id: 0, title: "", subtitle: .None, created_at: "", updated_at: "" } }
+    fn blank() -> Post {
+        Post { id: 0, author_id: 0, title: "", subtitle: .None, created_at: vein.DateTime.blank(), updated_at: vein.DateTime.blank() }
+    }
 
     fn assign(mut post: Post, mut p: vein.Params) {
         p.set("title", mut post.title)
@@ -154,59 +170,143 @@ impl vein.Model for Post {
 }
 ```
 
-- Field types: `str`, `i64`, `f64`, `bool`, `Option` of these. Field names equal column names.
-- `created_at` and `updated_at` are set by Vein. Never assign them.
+- Field names equal column names. Vein sets `created_at` and `updated_at`: never assign them.
 - `assign` lists what a request may set. Leave out ids, owners, roles and anything taken from the path.
 - `render(200, post)` sends every field. For private columns, render another struct with `@derive(std.Json)`.
 
-Validation, inside `validate`:
+### Field types
+
+`str i64 i32 f64 bool`, `Option` of any, and:
+
+| Blood | PostgreSQL | Make one |
+|---|---|---|
+| `vein.DateTime`, `vein.Date`, `vein.Time` | `timestamptz`, `date`, `time` | `.now()`, `.today()`, `.parse(text) -> Option`, `Date.of(2026, 12, 31) -> Option`, `.plus(seconds or days)` |
+| `vein.Decimal` | `numeric`, exact | `.parse("9.50") -> Option`, `.from_i64(n)`, `.from_cents(n)`, `.add .sub .mul .round(2)` |
+| `vein.Uuid` | `uuid` | `.nil()` for a new key, `.random()?`, `.ordered()?`, `.parse(text) -> Option` |
+| `vein.Json` | `jsonb` | `.empty()`, `.of(value)`, `.parse(text) -> Option`, `.get("k")`, `.set("k", v)`, `.decode<T>()` |
+| `vein.Array<T>` | `T[]` | `vein.Array.of(["a"])`, read `.items` |
+| `vein.Range<T>` | `daterange`, `tstzrange`, ... | `.of(from, to)`, `.through(from, to)`, `.since(from)` |
+| `vein.Interval`, `vein.Binary`, `vein.Hstore` | `interval`, `bytea`, `hstore` | |
+| an enum with `@derive(vein.Enum, Copy, Eq)` | enum type or `text` | `Status.InPrint` is `in_print` in SQL and JSON |
+| `vein.Password` | `text` | `.none()`, `.hash(text)?`, `.matches(text)`. JSON and logs show `[FILTERED]` |
+| `vein.Encrypted` | `text` | `cipher.encrypt("table.column", text)?`, `cipher.decrypt("table.column", value)?` |
+
+Everything else PostgreSQL has (`inet`, `money`, `point`, ...) is a `str`. Your own type: `@derive(vein.Column)` and `impl vein.Scalar` with `write`, `read` and `expected`.
+
+### Validation
 
 ```blood
-errors.presence(field, value: str)
-errors.length(field, value: str, min: 2, max: 80)       // min and max each optional
-errors.range(field, value: i64, min: 1, max: 5)         // min and max each optional
-errors.inclusion(field, value: str, ["a", "b"])
-errors.email(field, value: str)
-errors.check(field, ok: bool, message: str)
-errors.add(field, message: str)
+errors.presence(field, str)                             errors.absence(field, str)
+errors.required(field, option)                          errors.length(field, str, min: 2, max: 80)
+errors.range(field, i64, min: 1, max: 5)                errors.compare(field, a, .Less, b)   // .AtMost .Equal .Other .AtLeast .Greater
+errors.inclusion(field, str, ["a", "b"])                errors.exclusion(field, str, ["admin"])
+errors.email(field, str)                                errors.odd(field, i64)   errors.even(field, i64)
+errors.confirmation(field, str, again)                  errors.acceptance(field, bool)
+errors.nested(field, record)                            errors.check(field, ok: bool, message)
+errors.add(field, message)                              errors.add_base(message)
+errors.add_kind(field, message, kind: "expired")        errors.is_kind(field, "blank") -> bool   errors.full_messages() -> Vec<str>
 if post.subtitle is .Some(text) { errors.length("subtitle", text, max: 200) }
 ```
 
-`validate` can't query the database. For uniqueness, use `UNIQUE` in the migration: a duplicate answers 409.
+`min` and `max` are each optional. `validate` can't query the database. Translations: `vein.Translated(vein.Catalog.new().add("de", [("blank", "...")]))`, provided between `App` and `vein.Rack`.
 
-Persistence:
+### Optional functions of `vein.Model`
 
 ```blood
-vein.build<T>(mut p) -> T fails { vein.Error }                     // from a request, validated, unsaved
-vein.assign(mut record, mut p) fails { vein.Error }                // apply a request, then validate
-vein.validate(record) fails { vein.Error }
-vein.create(record) -> T    needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error }
-vein.save(record) -> T      needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error }
-vein.destroy<T>(id)         needs { sql.Db }                fails { vein.Error, sql.Error }
-vein.find<T>(id) -> T       needs { sql.Db }                fails { vein.Error, sql.Error }
-vein.find_by<T, V>(column, value: V) -> Option<T>   needs { sql.Db } fails { sql.Error }
-vein.all<T>() -> Vec<T>                             needs { sql.Db } fails { sql.Error }
+fn validate_new(r, mut errors)   fn validate_saved(r, mut errors)
+fn unique() -> Vec<vein.Unique> { [vein.unique(["slug", "blog_id"])] }        // checked before a write: 422. Add a unique index too
+fn before_validation(mut r)   fn before_save(mut r)   fn before_create(mut r)   fn before_update(mut r)
+fn after_create(r) -> vein.Effects { vein.Effects.of([sql"INSERT INTO ..."]) }  // SQL that runs in the same transaction
+fn after_update  fn after_save  fn before_destroy  fn after_destroy             // the same; vein.Effects.none() for nothing
+fn dependents() -> Vec<vein.Dependent> { [vein.Dependent.delete(Comment.post())] }   // or .nullify, .restrict (409)
+fn upkeep() -> Vec<vein.Upkeep> { [vein.Upkeep.count(Post.author(), "posts_count"), vein.Upkeep.touch(Post.author())] }
+fn scope() -> Option<sql.Query> { .Some(sql"posts.deleted_at IS NULL") }        // default scope; vein.unscoped<T>() skips it
+fn key() -> Vec<str> { ["hall", "number"] }                                     // key of several columns
+fn generated() -> Vec<str> { ["slug"] }                                         // columns the database fills in
 ```
 
-- Use what `create` and `save` return. The argument isn't changed.
+Write the types of `r` and `errors` as in `validate`. A column `lock_version: i64` turns on optimistic locking: a stale `update`, `save` or `destroy_record` answers 409.
+
+### Reading and writing
+
+Writes need `{ sql.Db, std.sys.Clock }`, reads `{ sql.Db }`. They fail with `{ vein.Error, sql.Error }`.
+
+```blood
+vein.key(x) -> vein.Key                          // from an i64, vein.Uuid or str. c.id()? is one already
+vein.build<T>(mut p)? -> T                       // from a request: validated, unsaved
+vein.assign(mut record, mut p)?                  // apply a request, then validate
+vein.validate(record)?
+vein.create(record)? -> T
+vein.update(before, after)? -> T                 // writes the columns that differ. Prefer it to save
+vein.save(record)? -> T                          // writes every column
+vein.destroy<T>(key)?   vein.destroy_record(record)?   vein.destroy_all(query)? -> i64   // with callbacks and dependents
+vein.delete<T>(key)?                             // the row only
+vein.find<T>(key)? -> T                          // 404 when missing
+vein.find_many<T>([key])? -> Vec<T>              // 404 when one is missing
+vein.find_keyed<T>([key, key])? -> T             // a key of several columns
+vein.find_keyed<T>(c.keys<T>()?)?                // the same from a URL such as /seats/1_12. vein.url_key(record)? writes it
+vein.from<T>().where_in_keys(["a", "b"], [[key, key], [key, key]])?   // rows by several columns together
+vein.find_locked<T>(key)? -> T                   // FOR UPDATE, in a transaction
+vein.find_by<T, V>("column", value)? -> Option<T>
+vein.all<T>()? -> Vec<T>
+vein.find_or_create(query, record)?   vein.create_or_find(record, query)?   vein.find_or_build(query, record)?
+vein.increment<T>(key, "column", 1)?   vein.toggle<T>(key, "column")?   vein.touch<T>(key)?
+vein.update_column<T, V>(key, "column", value)?  // no validation, no callbacks
+vein.insert_all([records])? -> Vec<T>            // one statement, no validation, no callbacks
+vein.upsert_all([records], vein.Conflicts { unique_by: ["id"], update: ["name"] })? -> Vec<T>
+vein.changed(before, after)? -> Vec<str>         // columns that differ. vein.changes has .column .from .to
+vein.reset_count(key, Comment.post(), "comments_count")?
+```
+
+- Use what `create`, `update` and `save` return. The argument isn't changed.
 - A record from code: `blog.Post { title: "Hi", ..vein.Model.blank<blog.Post>() }`.
 
-Body values without a model: `p.get<str>("email") -> Option<str>`, `p.has("email") -> bool`.
+Body values without a model: `p.get<str>("email") -> Option<str>`, `p.has("email") -> bool`, `p.object("address")? -> Option<vein.Params>`, `p.list("items")? -> Vec<vein.Params>`.
+
+## Associations
+
+One function per foreign key, on the model that has it. It serves both directions:
+
+```blood
+pub fn Comment.post() -> vein.BelongsTo<Comment, Post> { vein.belongs_to("post_id") }
+
+vein.parent(comment, Comment.post())? -> Option<Post>
+vein.children(post, Comment.post())? -> vein.Relation<Comment>     // .order(..).all()?
+vein.child(post, Comment.post())? -> Option<Comment>               // has_one
+vein.children_of(posts_query, Comment.post())                      // queries, for going through a table
+vein.parents_of(labels_query, Label.topic())
+let posts = vein.load_parents(comments, Comment.post())?           // one query for many: posts.of(comment) -> Option<Post>
+let theirs = vein.load_children(posts, Comment.post(), vein.from<Comment>())?   // theirs.of(post) -> Vec<Comment>. A 4th argument, 3, loads the first 3 of each
+```
+
+Variants: `vein.belongs_to_any("subject", "Post")` (polymorphic: columns `subject_type`, `subject_id`), `.references("code")` for another key, `.and_by("shop_id", "shop_id")` for a second column. On those two, give the types: `vein.belongs_to<Line, Order>("number").references("number")`.
+
+Never call `vein.parent` in a loop: use `load_parents`.
 
 ## Queries
 
 ```blood
 vein.from<blog.Post>()
-    .where_eq("published", true)
+    .where_eq("published", true)       // where_not where_gt where_gte where_lt where_lte where_between(c, a, b)
+    .where_in("status", ["a", "b"])    // where_not_in where_null(c) where_present(c)
+    .where_contains_text("title", q)   // ignores case. where_starts_with(c, text) does not
+    .where_contains("tags", array)     // @>. where_within <@, where_overlaps &&, where_matches(c, text, "english")
     .where(sql"views > $minimum")
-    .order("-created_at")
-    .limit(10)
-    .offset(20)
+    .order("-created_at")              // reorder reverse_order in_order_of(c, [..]) unordered order_by(sql, sql)
+    .limit(10).offset(20).distinct()   // distinct_on(c) group(c) having(sql"..")
+    .lock()                            // .lock(.SkipLocked), .Share, .NoKeyUpdate; in a transaction
 ```
 
-End with `.all()?` (`Vec<T>`), `.first()?` (`Option<T>`), `.first_or_fail()?` (`T`, else 404), `.count()?` (`i64`), `.exists()?` (`bool`), or `c.paginate(query)?`. Conditions are joined with AND. A query held in a variable is passed with `move`: `c.paginate(move rows)?`.
+- **Combine:** `.or(query)`, `.merge(query)`, `.invert()`, `.none()`, `.unfiltered_by("column")`, `.unfiltered()`, `.union(q)`, `.union_all(q)`, `.intersect(q)`, `.except(q)`, `.with("name", sql)`, `.with_recursive("name", sql)`, `.from_query(sql)`.
+- **Join:** `.joins(Post.author())`, `.left_joins(..)`, `.joins_children(Comment.post())`, `.left_joins_children(..)`, `.with_children(..)` (has any), `.without_children(..)` (has none), `.join(sql"JOIN ...")`. Then name columns with their table: `"authors.name"`.
+- **Rows:** `.all()? .first()? .last()? .take()?` (`Option`), `.first_or_fail()?` (404), `.sole()?`, `.ids()?`.
+- **Columns:** `.pluck("title")?`, `.pluck_two("id", "title")?`, `.pick("title")?`, `.select(sql"author_id, count(*) AS n")?` into your struct with `@derive(sql.Row)`. Give the result a type: `let titles: Vec<str> = ...`.
+- **Numbers:** `.count()? .exists()? .many()? .count_distinct("c")? .tally("status")?`, and `.sum("c")? .average .minimum .maximum`, which return an `Option` whose type you give.
+- **Large tables:** `let b = query.batches(500)`, then `while b.next()? is .Some(rows) { }`.
+- **Writes:** `.update_all(sql"views = views + 1")?`, `.delete_all()?`, `.touch_all()?`.
+- **Look:** `.to_sql()?`, `.explain()?`, `.explain(true)?` (runs it), `.annotate("note")`, `.optimizer_hint("SeqScan(posts)")`.
 
-A scope is a function returning `vein.Relation<Post>`. Associations are queries: `vein.from<blog.Comment>().where_eq("post_id", post.id)`.
+A query held in a variable is passed with `move`: `c.paginate(move rows)?`. A scope is a function returning `vein.Relation<Post>`.
 
 Raw SQL, always with `sql"..."` so that `$value` is bound:
 
@@ -226,17 +326,39 @@ pub fn place(order: Order) -> Order needs { sql.Db, std.sys.Clock } fails { vein
 }
 ```
 
-`sql.InTx` is required, and the work must be in a separate function. Without it, `vein.save` waits on the open transaction and fails with `sql.Error.Busy` (503).
+`sql.InTx` is required, and the work must be in a separate function. Without it, `vein.create` waits on the open transaction and fails with `sql.Error.Busy` (503).
+
+Requests run at the same time, so never read a number, check it and save the result: two requests can both take the last one. Check and change it in one statement, and fail when it changed no row:
+
+```blood
+let taken = sql"UPDATE products SET stock = stock - $n WHERE id = $id AND stock >= $n".exec()?
+if taken == 0 { fail vein.Error.Conflict { detail: "Out of stock" } }
+```
+
+PostgreSQL only: `vein.advisory_lock("name")?` and `vein.try_advisory_lock("name")?` in a transaction, and `vein.notify("channel", "text")`, a query to run or return from a callback. `c.may_read_replica()` and the layer `vein.ReadYourWrites(2)` are for an app with a replica: see [databases.md](databases.md).
 
 ## Migrations
 
 ```blood
-sql.Migration { version: 20270101000000, name: "add_slug", up: r##"
-ALTER TABLE posts ADD COLUMN slug TEXT;
-"## },
+vein.migration(20270101000000, "create_posts", [
+    vein.create_table("posts", [
+        vein.id(),                                                    // or vein.uuid_id()
+        vein.references("author_id", "authors").on_delete(.Cascade),  // column, foreign key, index; .Uuid as third argument
+        vein.column("title", .Text),
+        vein.column("slug", .Text).optional().unique(),
+        vein.column("price", .Decimal { precision: 10, scale: 2 }).default("0").check("price >= 0"),
+        vein.timestamps(),
+    ]),
+    vein.add_index(vein.index("posts", ["-created_at"])),
+]),
 ```
 
-SQLite's SQL, oldest first, forward only. Never edit one that has run: `db:migrate` then fails with `MigrationMismatch`. A new column takes five steps: migration, struct field, `blank`, `assign` if clients may set it, `validate` if it has rules.
+- **Types:** `.Text .Varchar(n) .Int .Int4 .Int2 .Float .Decimal{..} .Bool .Date .Time .DateTime .Interval .Uuid .Json .Binary .Named("inet")`, `vein.array_of(.Text)`.
+- **Columns** are `NOT NULL` unless `.optional()`. Also `.generated(sql) .comment(text) .collate(name)`.
+- **Changes:** `add_column(table, column)`, `drop_column(table, column)`, `rename_column(table, from, to)`, `change_type(table, column, from, to, using)`, `change_default(table, column, from: "0", to: "1")`, `require_column`, `release_column`, `rename_table`, `drop_table(name, columns)`, `add_index`, `drop_index`, `add_foreign_key(vein.foreign_key(table, column, to))`, `add_check(table, name, sql)`, `add_unique(table, name, columns)`, `add_exclusion(table, name, clash: "..")`, `create_enum(name, values)`, `add_enum_value`, `create_view(name, sql)`, `create_materialized_view`, `enable_extension(name)`, `create_join_table(name, references, references)`, `create_table_keyed(name, key, columns)`, `execute(up, down)`, `execute_postgres(up, down)`. All start with `vein.`.
+- **An index:** `vein.index(table, columns).unique().named(n).using("gin").where(sql).include(columns).concurrently()`. `concurrently` needs `vein.migration(..).without_transaction()`.
+
+Oldest first. Changes undo themselves. Index every column you filter or sort by. Never edit a migration that has run: `db:migrate` then stops. A new column takes five steps: migration, struct field, `blank`, `assign` if clients may set it, `validate` if it has rules.
 
 ## Errors
 
@@ -251,7 +373,7 @@ Stop an action with `fail`:
 | `Conflict { detail: "..." }` | 409 |
 | `Invalid { errors }` (a `vein.Errors`) | 422 |
 
-Automatic: unique or foreign key violation 409, other constraint 422, database busy 503, other database error 500 with the cause only in the log. Bodies are `application/problem+json`: `{"status","title","detail","errors"?}`. The client sees `detail`.
+Automatic: a `unique()` rule 422, a unique index or foreign key 409, other constraint 422, database busy or unreachable 503, other database error 500 with the cause only in the log. Bodies are `application/problem+json`: `{"status","title","detail","errors"?}`. The client sees `detail`.
 
 ## main.blood
 
@@ -265,14 +387,20 @@ pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
             _ => fail c.no_action(),
         }
     }
+
+    // Optional: what db:seed runs. Write it so that it can run twice.
+    fn seed() fails { vein.Error, sql.Error } { }
+    fn migrating(_version: i64, statement: str) -> Vec<str> { [statement.clone()] }   // optional: what db:migrate runs instead
 }
 ```
 
-`main` provides, in order: log layers, `sql.sqlite.Open(path, .{})`, `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
+`main` provides `std.sys.Host` and `std.tasks.PoolTasks`, then, in order: `vein.Log(.{})`, `sql.sqlite.Open(path, readers: vein.workers())` (or `vein.PatientNet, sql.pg.Open(pool)`), `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
 
 - Middleware goes after `vein.Rack`, and the last one listed sees a request first: `vein.Cors(move cors)`, `vein.RequestLog`.
 - Settings: `vein.env("NAME", "default")` in `main`, passed as a layer parameter: `pub layer App(admin_token: str): vein.Application ...`, provided as `App(admin_token)`.
-- Read from the environment by Vein: `PORT`, `HOST` (`0.0.0.0` for every interface), `DATABASE_PATH` (in the generated `main`).
+- Read from the environment by Vein: `PORT`, `HOST` (`0.0.0.0` for every interface), `PROCESSES`, `WORKERS`, and in the generated `main` `DATABASE_PATH`, or `DATABASE_URL` and `DATABASE_CA`.
+- All workers share the layers, so one you write must be thread-safe: `std.sync.Atomic` or `std.sync.Mutex`, not a cell.
+- An index out of bounds or an integer overflow ends the server process, not only the request. Check a number from a client before you calculate or index with it.
 
 Custom middleware:
 
@@ -289,7 +417,7 @@ pub layer NoStore: http.App needs { http.App } {
 
 ```blood
 test "posts can be created" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let res = vein.request(.Post, "/posts", body: r#"{"title":"Hi"}"#, headers: "Authorization: Bearer x")
         assert res.status == 201
         assert res.header("Location") == .Some("/posts/1")
@@ -300,7 +428,7 @@ test "posts can be created" {
 }
 ```
 
-Every layer in that `provide` list is needed, in that order. Each test gets its own database.
+Every layer in that `provide` list is needed, in that order. Each test gets its own database. For many records: `vein.load_fixtures(r#"{"posts": {"hi": {"title": "Hi"}}}"#)?`, whose ids are `vein.fixture_id("hi")`.
 
 ## Blood, for people who know other languages
 
@@ -315,10 +443,11 @@ Every layer in that `provide` list is needed, in that order. Each test gets its 
 - **Catching:** `try { f()? } catch { vein.Error.NotFound { .. } => fallback, _ => ? }`.
 - **Strings:** `"$name ${a.b}"` interpolates. `r#"{"json":true}"#` is raw and doesn't.
 - **Last expression** is the return value. No semicolons needed.
-- **Unused results** must be dropped openly: `let _ = vein.save(post)?`.
+- **Unused results** must be dropped openly: `let _ = vein.create(post)?`.
+- **Printing:** `std.sys.Stdio.eprintln(text)`. There is no `println`.
 - **Struct update:** `Post { title: "Hi", ..other }`.
 - **List comprehension:** `[summary(o) for o in orders]`.
 
 ## What Vein doesn't have
 
-HTML, forms, sessions, cookies, file uploads, callbacks, association methods, eager loading, background jobs, mailers, a console, rollback, code reloading, TLS, and concurrent actions. Don't invent an API for these. Say that it's missing, or write it in plain Blood.
+HTML, forms, sessions, cookies, file uploads, background jobs, mailers, a console, code reloading, and TLS for clients. Don't invent an API for these. Say that it's missing, or write it in plain Blood.

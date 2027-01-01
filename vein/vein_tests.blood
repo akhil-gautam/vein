@@ -73,6 +73,10 @@ fn posts(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { v
             vein.destroy<Post>(c.id()?)?
             c.no_content()
         },
+        "top" => c.paginate(vein.from<Post>(), 4)?,
+        "stream" => c.list(vein.from<Post>().order("id"), 4)?,
+        "feed" => c.paginate_by_id(vein.from<Post>().where_eq("published", false))?,
+        "offline" => fail sql.Error.Connection,
         "secret" => {
             c.require_token("s3cret")?
             c.render(200, "in")
@@ -105,7 +109,11 @@ layer Blog: vein.Application needs { sql.Db, std.sys.Clock } {
         r.namespace("/api") { mut r =>
             r.resources("posts")
             r.nested("posts", "post_id") { mut r => r.resources("comments", only: ["index", "create"]) }
+            r.get("/feed", "posts#feed")
+            r.get("/top", "posts#top")
+            r.get("/stream", "posts#stream")
             r.get("/secret", "posts#secret")
+            r.get("/offline", "posts#offline")
             r.get("/broken", "posts#broken")
             r.get("/missing", "posts#missing")
         }
@@ -166,9 +174,9 @@ test "type errors and validation errors are reported together" {
 test "null clears an optional attribute and is refused for a required one" {
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
         let _ = vein.request(.Post, "/api/posts", body: r#"{"title":"Hi","subtitle":"there"}"#)
-        assert vein.find<Post>(1)?.subtitle == .Some("there")
+        assert vein.find<Post>(vein.key(1i64))?.subtitle == .Some("there")
         assert vein.request(.Patch, "/api/posts/1", body: r#"{"subtitle":null}"#).status == 200
-        assert vein.find<Post>(1)?.subtitle == .None
+        assert vein.find<Post>(vein.key(1i64))?.subtitle == .None
         assert vein.request(.Patch, "/api/posts/1", body: r#"{"title":null}"#).status == 422
     }
 }
@@ -287,4 +295,285 @@ test "timestamps always have six fraction digits, so they sort as text" {
     assert vein.fixed_micros("2026-12-31T14:17:52Z") == "2026-12-31T14:17:52.000000Z"
     assert vein.fixed_micros("2026-12-31T14:17:52.81085Z") == "2026-12-31T14:17:52.810850Z"
     assert vein.fixed_micros("2026-12-31T14:17:52.123456789Z") == "2026-12-31T14:17:52.123456Z"
+}
+
+test "paginate_by_id walks a table without skipping or repeating" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        for i in 1..=5 { assert post_title("Post $i").status == 201 }
+        let seen: Vec<i64> = []
+        let next: str = "/api/feed?per_page=2"
+        let pages: u64 = 0
+        while !next.is_empty() {
+            let res = vein.request(.Get, next)
+            assert res.status == 200 && res.header("X-Total-Count") is .None
+            for post in std.json.decode<Vec<Post>>(vein.body_text(res))? { seen.push(post.id) }
+            pages += 1
+            next = match res.header("Link") {
+                .Some(link) => link.replace("<", "").replace(">; rel=\"next\"", ""),
+                .None => "",
+            }
+        }
+        let wanted: Vec<i64> = [1, 2, 3, 4, 5]
+        assert seen == wanted && pages == 3
+        assert vein.request(.Get, "/api/feed?after=x").status == 400
+        assert vein.body_text(vein.request(.Get, "/api/feed?after=9000000000000000000")) == "[]"
+    }
+}
+
+test "a list longer than it counts says so instead of ending early" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        for i in 1..=4 { assert post_title("Post $i").status == 201 }
+        let all = vein.request(.Get, "/api/top?per_page=2&page=2")
+        assert all.header("X-Total-Count") == .Some("4") && !(all.header("Link") ?? "").contains("next")
+        assert post_title("Post 5").status == 201
+        let part = vein.request(.Get, "/api/top?per_page=2&page=2")
+        assert part.header("X-Total-Count") is .None && (part.header("Link") ?? "").contains("page=3>; rel=\"next\"")
+        assert vein.request(.Get, "/api/top?per_page=2&page=3").status == 400
+        assert vein.request(.Get, "/api/posts?page=900000000000000000").status == 400
+    }
+}
+
+test "a list without a total still links to its neighbours" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        for i: i64 in 1..=3 { assert post_title("Post $i").status == 201 }
+        let first = vein.request(.Get, "/api/stream?per_page=2")
+        assert first.status == 200 && first.header("X-Total-Count") == .None
+        assert first.header("Link") == .Some("</api/stream?per_page=2&page=2>; rel=\"next\"")
+        assert std.json.decode<Vec<Post>>(vein.body_text(first))?.len() == 2
+        let second = vein.request(.Get, "/api/stream?per_page=2&page=2")
+        assert second.header("Link") == .Some("</api/stream?per_page=2&page=1>; rel=\"prev\"")
+        assert std.json.decode<Vec<Post>>(vein.body_text(second))?.len() == 1
+        assert vein.request(.Get, "/api/stream?per_page=2&page=3").status == 400
+    }
+}
+
+test "every check adds its message only when it fails" {
+    let good = vein.Errors.new()
+    good.absence("a", " ")
+    good.required("a", Option.Some(1i64))
+    good.acceptance("a", true)
+    good.confirmation("a", "x", "x")
+    good.exclusion("a", "ann", ["admin"])
+    good.compare("a", 1i64, .Less, 2i64)
+    good.compare("a", 2i64, .AtLeast, 2i64)
+    good.odd("a", -3)
+    good.even("a", 0)
+    assert good.is_empty()
+
+    let bad = vein.Errors.new()
+    let missing: Option<i64> = .None
+    bad.absence("absence", "x")
+    bad.required("required", missing)
+    bad.acceptance("acceptance", false)
+    bad.confirmation("confirmation", "x", "y")
+    bad.exclusion("exclusion", "admin", ["admin"])
+    bad.compare("less", 2i64, .Less, 2i64)
+    bad.compare("other", 2i64, .Other, 2i64)
+    bad.odd("odd", 2)
+    bad.even("even", -1)
+    bad.nested("nested", vein.Model.blank<Post>())
+    for field in ["absence", "required", "acceptance", "exclusion", "less", "other", "odd", "even"] { assert bad.has(field) }
+    // Rails puts this one on the second field: the one to type again.
+    assert bad.has("confirmation_confirmation")
+    assert bad.len() >= 10
+    bad.clear()
+    bad.add_base("is closed")
+    assert bad.on("base") == ["is closed"]
+}
+
+test "queries sort by several columns and stop at the id" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        for i in 1..=3 { assert post_title("Post $i").status == 201 }
+        let ids = [p.id for p in vein.from<Post>().order("-id").order("title").all()?]
+        let wanted: Vec<i64> = [3, 2, 1]
+        assert ids == wanted
+        assert vein.from<Post>().where_eq("title", "Post 2").exists()?
+        assert !vein.from<Post>().where_eq("title", "Post 9").exists()?
+    }
+}
+
+test "an unreachable database answers 503, so a load balancer can try elsewhere" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: migrations()), Blog, vein.Rack } {
+        let res = vein.request(.Get, "/api/offline")
+        assert res.status == 503 && res.header("Retry-After") == .Some("1")
+    }
+}
+
+/// Standard error, kept in memory.
+service Written { fn text() -> str }
+
+fn empty_bytes() -> std.sync.Mutex<std.bytes.Bytes> { std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new()) }
+
+fn drop_bytes(move m: std.sync.Mutex<std.bytes.Bytes>) { let _ = std.sync.Mutex.into_inner<std.bytes.Bytes>(move m) }
+
+layer MemoryStdio: std.sys.Stdio, Written {
+    let err: std.sync.Mutex<std.bytes.Bytes> = empty_bytes()
+    defer drop_bytes(move err)
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(b: [u8]) fails { std.sys.IoError } { err.with { mut kept => kept.push_bytes(b) } }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn text() -> str { err.with { mut kept => std.bytes.to_str(kept.view_of()) ?? "not UTF-8" } }
+}
+
+test "vein.Log gathers lines, and writes an error at once" {
+    provide { std.sys.Clock.Test, MemoryStdio, vein.Log(.{}) } {
+        std.Log.debug("too quiet", [])
+        std.Log.info("GET /posts 200", [.Float("ms", 0.5)])
+        assert Written.text() == ""
+        vein.LogBuffer.flush()
+        assert Written.text().contains("\"level\":\"info\",\"msg\":\"GET /posts 200\",\"ms\":0.5}\n")
+        assert !Written.text().contains("too quiet")
+        std.Log.error("database failure", [.Str("cause", "say \"hi\"")])
+        assert Written.text().contains("\"cause\":\"say \\\"hi\\\"\"}\n")
+    }
+}
+
+test "a client can't forge a second line in a text log" {
+    provide { std.sys.Clock.Test, MemoryStdio, vein.Log(.{ format: .Text }) } {
+        std.Log.warn("GET /a\nwarn forged", [.Str("who", "x\r\ny")])
+        assert Written.text().lines().len() == 1
+    }
+}
+
+test "PROCESSES and WORKERS share out the CPUs" {
+    let settings = std.sys.EnvMap.from([("PROCESSES", "3"), ("WORKERS", "9000")])?
+    provide { std.tasks.Tasks.Deterministic, std.sys.Env.Fixed(move settings) } {
+        assert vein.processes() == 3 && vein.workers() == 200
+    }
+    provide { std.tasks.Tasks.Deterministic, std.sys.Env.Empty } {
+        assert vein.processes() >= 1 && vein.workers() >= 1
+    }
+}
+
+test "migrations run, roll back and refuse edits on SQLite too" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: []) } {
+        let books = vein.create_table("books", [vein.id(), vein.column("title", .Text), vein.timestamps()])
+        let all = [
+            vein.migration(1, "create_books", [books]),
+            vein.migration(2, "add_pages", [vein.add_column("books", vein.column("pages", .Int).default("0")), vein.add_index(vein.index("books", ["pages"]))]),
+            vein.sql_migration(3, "fill", "INSERT INTO books (title, created_at, updated_at) VALUES ('a;b', '', ''); UPDATE books SET pages = 3"),
+        ]
+        assert vein.migrate(all)? == 3
+        assert vein.migrate(all)? == 0
+        assert sql"SELECT pages FROM books".scalar<i64>()? == 3
+        assert vein.schema_version()? == 3
+        assert (try vein.rollback(all)) is .Err(.Irreversible { .. })
+
+        let first = all[0..2]
+        let edited = [vein.migration(1, "create_books", []), all[1].clone()]
+        assert (try vein.migrate(edited)) is .Err(.Edited { version: 1, .. })
+        assert (try vein.rollback(first)) is .Err(.Unknown { version: 3 })
+    }
+}
+
+test "the schema can be read back on SQLite" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        assert vein.tables()? == ["comments", "posts", "schema_migrations"]
+        let found = vein.columns("posts")?
+        assert found[1].name == "title" && found[1].kind == "TEXT" && !found[1].optional
+        assert found[3].name == "subtitle" && found[3].optional
+        let _ = sql"CREATE INDEX by_views ON posts (views)".exec()?
+        let list = vein.indexes("posts")?
+        assert list[0].name == "by_views"
+
+        // `schema_migrations` is what Vein 0.1 left behind, and it still counts.
+        let first = vein.sql_migration(1, "create_posts", migrations()[0].up)
+        assert vein.migrate([first.clone(), vein.sql_migration(2, "create_comments", migrations()[1].up), vein.migration(3, "nothing", [])])? == 1
+        assert (try vein.migrate([vein.sql_migration(1, "create_posts", "SELECT 2")])) is .Err(.Edited { version: 1, .. })
+    }
+}
+
+test "fixtures refer to each other by label" {
+    let list = [
+        vein.migration(1, "a", [vein.create_table("people", [vein.id(), vein.column("name", .Text), vein.column("admin", .Bool).default("false"), vein.timestamps()])]),
+        vein.migration(2, "b", [vein.create_table("pets", [vein.uuid_id(), vein.references("owner_id", "people"), vein.column("name", .Text)])]),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(list)) } {
+        let n = vein.load_fixtures(r#"{"people": {"ann": {"name": "Ann", "admin": true}}, "pets": {"rex": {"owner": "ann", "name": "Rex"}}}"#)?
+        assert n == 2
+        assert sql"SELECT name FROM people WHERE id = ${vein.fixture_id("ann")} AND admin".scalar<str>()? == "Ann"
+        assert sql"SELECT name FROM pets WHERE id = ${vein.fixture_uuid("rex")} AND owner_id = ${vein.fixture_id("ann")}".scalar<str>()? == "Rex"
+        assert vein.fixture_id("ann") != vein.fixture_id("ben") && vein.fixture_id("ann") < 2_000_000_000
+        // Keys of several columns.
+        let _ = sql"CREATE TABLE halls (shop INTEGER, number INTEGER, name TEXT NOT NULL, PRIMARY KEY (shop, number))".exec()?
+        let _ = sql"CREATE TABLE tickets (id INTEGER PRIMARY KEY, hall_shop INTEGER NOT NULL, hall_number INTEGER NOT NULL, FOREIGN KEY (hall_shop, hall_number) REFERENCES halls (shop, number))".exec()?
+        assert vein.load_fixtures(r#"{"halls": {"big": {"name": "Big"}}, "tickets": {"one": {"hall": "big"}}}"#)? == 2
+        assert sql"SELECT h.name FROM tickets t JOIN halls h ON h.shop = t.hall_shop AND h.number = t.hall_number WHERE h.shop = ${vein.fixture_id("big/shop")}".scalar<str>()? == "Big"
+        for bad in [r#"{"pets": {"x": {"colour": "red"}}}"#, r#"{"cars": {}}"#, "[]", "no"] {
+            let made: Option<i64> = try vein.load_fixtures(bad)
+            assert made is .None
+        }
+    }
+}
+
+test "a schema survives a dump and a load" {
+    let list = [
+        vein.migration(1, "it's a start", [vein.create_table("people", [vein.id(), vein.column("name", .Text).unique(), vein.timestamps()])]),
+        vein.migration(2, "more", [vein.add_index(vein.index("people", ["created_at"]))]),
+    ]
+    let text: str = provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = vein.migrate(list)?
+        vein.dump_schema()?
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        vein.load_schema(text)?
+        assert vein.dump_schema()? == text
+        assert vein.migrate(list)? == 0 && vein.schema_version()? == 2
+        let again: Option<()> = try vein.load_schema(text)
+        assert again is .None
+    }
+}
+
+/// A seat is known by its hall and its number in that hall.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "seats")
+pub struct Seat {
+    @sql.Table(pk: true) pub hall: i64,
+    pub row: str,
+}
+
+impl vein.Model for Seat {
+    fn blank() -> Seat { Seat { hall: 0, row: "" } }
+    fn assign(mut seat: Seat, mut p: vein.Params) {
+        p.set("hall", mut seat.hall)
+        p.set("row", mut seat.row)
+    }
+    fn validate(_seat: Seat, mut _errors: vein.Errors) { }
+    fn key() -> Vec<str> { ["hall", "row"] }
+}
+
+layer Hall: vein.Application needs { sql.Db, std.sys.Clock } {
+    fn routes(mut r: vein.Routes) { r.resources("seats", only: ["show", "create"]) }
+
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        match c.action {
+            "show" => c.render(200, vein.find_keyed<Seat>(c.keys<Seat>()?)?),
+            "create" => {
+                let p = c.params("seat")?
+                let seat = vein.create(vein.build<Seat>(mut p)?)?
+                c.created(seat, vein.url_key(seat)?)
+            },
+            _ => fail c.no_action(),
+        }
+    }
+}
+
+test "a key of several columns in a URL" {
+    let setup: Vec<sql.Migration> = [sql.Migration { version: 1, name: "create_seats", up: "CREATE TABLE seats (hall INTEGER, row TEXT, PRIMARY KEY (hall, row))" }]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: setup), Hall, vein.Rack } {
+        let made = vein.request(.Post, "/seats", body: r#"{"hall":3,"row":"b c"}"#)
+        assert made.status == 201 && made.header("Location") == .Some("/seats/3_b%20c")
+        let found = vein.request(.Get, "/seats/3_b%20c")
+        assert found.status == 200 && vein.body_text(found) == r#"{"hall":3,"row":"b c"}"#
+        for path in ["/seats/3", "/seats/3_", "/seats/_b", "/seats/3_b_c", "/seats/x_b", "/seats/4_b%20c"] { assert vein.request(.Get, path).status == 404 }
+        for path in ["/seats/3_b%2", "/seats/3_b%ff"] {
+            let status = vein.request(.Get, path).status
+            assert status == 400 || status == 404
+        }
+        let unclear: Option<vein.Key> = try vein.url_key(Seat { hall: 1, row: "a_b" })
+        assert unclear is .None
+    }
 }

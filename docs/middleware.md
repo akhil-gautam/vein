@@ -4,8 +4,8 @@ Middleware wraps the whole app. In Blood it's a layer that provides `http.App` a
 
 ```blood
 provide {
-    std.Log.Null, log.Stderr(format: .Auto),
-    sql.sqlite.Open(path, .{}),
+    vein.Log(.{}),
+    sql.sqlite.Open(path, readers: vein.workers()),
     App, vein.Rack, vein.Cors(move cors), vein.RequestLog,
 } {
     vein.run(migrations())
@@ -19,10 +19,18 @@ provide {
 `vein.RequestLog` is on in every new app. It writes one line per request to stderr:
 
 ```text
-2026-12-31T14:17:52.811006Z INFO  PATCH /posts/1 200 ms=0.388917
+2026-12-31T14:17:52.811006Z info PATCH /posts/1 200 ms=0.388917
+```
+
+When stderr isn't a terminal, each line is JSON:
+
+```json
+{"time":"2026-12-31T14:17:52.811006Z","level":"info","msg":"PATCH /posts/1 200","ms":0.388917}
 ```
 
 It leaves out the query string, which can hold secrets.
+
+`vein.Log` writes both. It collects lines and writes them ten times a second, and at once for a warning or an error, so if the process crashes, the last tenth of a second of request lines can be lost. To choose the format or leave out request lines: `vein.Log(.{ format: .Json, min_level: .Warn })`.
 
 ## CORS
 

@@ -1,0 +1,307 @@
+/// Column types: how a value travels between PostgreSQL, JSON and a request.
+///
+/// `str`, `bool`, the integers, `f64` and `Option<T>` work as they are. The other types here cover the
+/// rest of PostgreSQL. For one of your own, say how it reads and writes as text, and derive the rest:
+///
+///     @derive(Copy, Eq, vein.Column)
+///     pub struct Percent { pub value: i64 }
+///
+///     impl vein.Scalar for Percent {
+///         fn write(x: Percent) -> str { "${x.value}" }
+///         fn read(text: str) -> Option<Percent> { .. }
+///         fn expected() -> str { "a whole percentage" }
+///     }
+///
+/// For a fixed set of words, derive `vein.Enum` on an enum instead.
+namespace vein
+
+/// A value with one text form, which PostgreSQL accepts for its type.
+pub trait Scalar {
+    /// The text PostgreSQL reads.
+    fn write(x: Self) -> str
+    /// `.None` when `text` isn't one.
+    fn read(text: str) -> Option<Self>
+    /// What `text` should have been, as in "must be a date, such as 2026-12-31".
+    fn expected() -> str
+    /// What a response holds, when that isn't `write`.
+    fn json(x: Self) -> str { Scalar.write(x) }
+    /// Writes what a response holds at `at` and moves `at` past it, whether or not it fits, because
+    /// `std.json.encode` asks twice: first for the length. Write your own only if this is too slow.
+    fn write_json(x: Self, mut out: [u8], mut at: u64) {
+        if Scalar.is_json<Self>() {
+            std.json.put(mut out, mut at, Scalar.json(x))
+        } else {
+            std.Json.to_json(Scalar.json(x), mut out, mut at)
+        }
+    }
+    /// What logs and `"$x"` show, when that isn't `write`.
+    fn shown(x: Self) -> str { Scalar.write(x) }
+    /// Reads what a request holds, when that isn't what PostgreSQL writes.
+    fn from_request(text: str) -> Option<Self> { Scalar.read<Self>(text) }
+    /// Whether `json` gives JSON, to be copied as it is, and `from_request` takes it. Otherwise both
+    /// are the inside of a JSON string.
+    fn is_json() -> bool { false }
+}
+
+/// Derived beside `vein.Scalar`: lets the type be a column, an attribute, an array element, a value
+/// in `sql"..."` and a JSON value.
+@deriver(
+    vein.derive_column,
+    outputs: [
+        "default",
+        "impl sql.FromVal for {T}",
+        "impl sql.ToVal for {T}",
+        "impl sql.Param for {T}",
+        "impl vein.Attr for {T}",
+        "impl vein.Element for {T}",
+        "impl std.Show for {T}",
+        "impl std.Json for {T}",
+    ],
+    uses: [
+        sql.FromVal, sql.ToVal, sql.Param, vein.Attr, vein.Element, std.Show, std.Json,
+        vein.internal.from_val, vein.internal.to_val, vein.internal.param, vein.internal.attr, vein.internal.expected,
+        vein.internal.to_item, vein.internal.from_item, vein.internal.show,
+        vein.internal.to_json, vein.internal.from_json, vein.internal.from_json_at, vein.internal.absent,
+    ],
+)
+pub trait Column {
+    /// Says that the type is stored as text PostgreSQL converts.
+    fn is_column() -> bool
+}
+
+/// Derived on an enum without fields: a column holding one of its names in `snake_case`, for a
+/// PostgreSQL enum type or a text column.
+///
+///     @derive(Copy, Eq, vein.Enum)
+///     pub enum Status { Draft, InReview, Published }
+///
+/// `Status.InReview` is `in_review` in the database, in JSON and in a request.
+@deriver(
+    vein.derive_enum,
+    outputs: [
+        "default",
+        "impl vein.Scalar for {T}",
+        "impl sql.FromVal for {T}",
+        "impl sql.ToVal for {T}",
+        "impl sql.Param for {T}",
+        "impl vein.Attr for {T}",
+        "impl vein.Element for {T}",
+        "impl std.Show for {T}",
+        "impl std.Json for {T}",
+    ],
+    uses: [
+        vein.Scalar, sql.FromVal, sql.ToVal, sql.Param, vein.Attr, vein.Element, std.Show, std.Json,
+        vein.internal.from_val, vein.internal.to_val, vein.internal.param, vein.internal.attr, vein.internal.expected,
+        vein.internal.to_item, vein.internal.from_item, vein.internal.show,
+        vein.internal.to_json, vein.internal.from_json, vein.internal.from_json_at, vein.internal.absent,
+        vein.internal.expected_one_of, std.Option,
+    ],
+)
+pub trait Enum {
+    /// Every name, in the order declared.
+    fn names() -> Vec<str>
+}
+
+/// An element of a `vein.Array`. `.None` is SQL's `NULL`.
+pub trait Element {
+    fn to_item(x: Self) -> Option<str>
+    fn from_item(text: Option<str>) -> Option<Self>
+    /// Whether elements are arrays themselves, which are written without quotes.
+    fn is_array() -> bool { false }
+}
+
+/// `InReview` as `in_review`.
+priv fn snake_case(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > 0 { out.push("_") }
+            out.push_byte(b + 32)
+        } else {
+            out.push(name[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: std.meta.OverflowMode.Default, body }
+}
+
+priv fn impl_item(s: std.meta.Schema, self_type: std.meta.Ty, path: str, fns: Vec<std.meta.ImplFn>) -> std.meta.Item fails { std.meta.Refused } {
+    std.meta.Item.Impl { trait_def: std.meta.declared_use(s, path)?, self_type, fns: fns.clone() }
+}
+
+/// The impls that `vein.Column` and `vein.Enum` share. Each calls a generic function below.
+priv fn column_items(s: std.meta.Schema, mut b: std.meta.Builder) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    let target = s.target
+    let self_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: target, args: [] })
+    let p0 = std.meta.param(mut b, 0u32)
+    let p1 = std.meta.param(mut b, 1u32)
+    let p2 = std.meta.param(mut b, 2u32)
+    let from_val = std.meta.declared_use(s, "vein.internal.from_val")?
+    let to_val = std.meta.declared_use(s, "vein.internal.to_val")?
+    let param = std.meta.declared_use(s, "vein.internal.param")?
+    let attr = std.meta.declared_use(s, "vein.internal.attr")?
+    let expected = std.meta.declared_use(s, "vein.internal.expected")?
+    let to_item = std.meta.declared_use(s, "vein.internal.to_item")?
+    let from_item = std.meta.declared_use(s, "vein.internal.from_item")?
+    let show = std.meta.declared_use(s, "vein.internal.show")?
+    let to_json = std.meta.declared_use(s, "vein.internal.to_json")?
+    let from_json = std.meta.declared_use(s, "vein.internal.from_json")?
+    let from_json_at = std.meta.declared_use(s, "vein.internal.from_json_at")?
+    let absent = std.meta.declared_use(s, "vein.internal.absent")?
+    [
+        impl_item(s, self_type, "sql.FromVal", [impl_fn("from_val", quote { $from_val::<$(self_type)>($p0)? })])?,
+        impl_item(s, self_type, "sql.ToVal", [impl_fn("to_val", quote { $to_val::<$(self_type)>($p0) })])?,
+        impl_item(s, self_type, "sql.Param", [impl_fn("write_sql", quote { $param::<$(self_type)>($p0, mut $p1) })])?,
+        impl_item(s, self_type, "vein.Attr", [
+            impl_fn("read", quote { $attr::<$(self_type)>($p0) }),
+            impl_fn("expected", quote { $expected::<$(self_type)>() }),
+        ])?,
+        impl_item(s, self_type, "vein.Element", [
+            impl_fn("to_item", quote { $to_item::<$(self_type)>($p0) }),
+            impl_fn("from_item", quote { $from_item::<$(self_type)>($p0) }),
+        ])?,
+        impl_item(s, self_type, "std.Show", [impl_fn("show", quote { $show::<$(self_type)>($p0, mut $p1) })])?,
+        impl_item(s, self_type, "std.Json", [
+            impl_fn("to_json", quote { $to_json::<$(self_type)>($p0, mut $p1, mut $p2) }),
+            impl_fn("from_json", quote { $from_json::<$(self_type)>($p0, mut $p1)? }),
+            impl_fn("from_json_at", quote { $from_json_at::<$(self_type)>($p0, mut $p1, $p2)? }),
+            impl_fn("absent", quote { $absent::<$(self_type)>()? }),
+        ])?,
+    ]
+}
+
+/// Behind `@derive(vein.Column)`.
+@budget(max_steps: 500000)
+pub fn derive_column(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let self_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+        let marker = std.meta.Item.Impl { trait_def: s.trait_def, self_type, fns: [impl_fn("is_column", std.meta.bool_lit(mut b, true))] }
+        let items: Vec<std.meta.Item> = [marker]
+        for item in move column_items(s, mut b)? { items.push(move item) }
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Behind `@derive(vein.Enum)`.
+@budget(max_steps: 500000)
+pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let variants = match std.meta.def_info(s, s.target).shape {
+            .Enum { linear: false, variants } => variants,
+            _ => fail std.meta.Refused { field: "", reason: "vein.Enum is for an enum without fields" },
+        }
+        if variants.is_empty() { fail std.meta.Refused { field: "", reason: "vein.Enum needs at least one name" } }
+        let b = std.meta.builder(s)
+        let target = s.target
+        let self_type = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: target, args: [] })
+        let writes: Vec<std.meta.MatchArm> = []
+        let reads: Vec<std.meta.MatchArm> = []
+        let names: Vec<std.meta.Expr> = []
+        for v in variants {
+            if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "vein.Enum is for an enum without fields" } }
+            let name = v.name
+            let word = snake_case(name)
+            names.push(std.meta.str_lit(mut b, word))
+            let from = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: name.clone(), fields: [] })
+            let text = std.meta.str_lit(mut b, word)
+            writes.push(std.meta.arm(mut b, from, text))
+            let key = std.meta.push_pat(mut b, std.meta.PatNode.Str { value: word })
+            let value = quote { std.Option.Some { value: $target.$name {} } }
+            reads.push(std.meta.arm(mut b, key, value))
+        }
+        let other = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+        let none = quote { std.Option.None }
+        reads.push(std.meta.arm(mut b, other, none))
+        let subject = std.meta.param(mut b, 0u32)
+        let write = std.meta.match_expr(mut b, subject, writes)
+        let read = std.meta.match_expr(mut b, subject, reads)
+        let list: std.meta.Expr = quote { [..$names] }
+        let one_of = std.meta.declared_use(s, "vein.internal.expected_one_of")?
+        let scalar: Vec<std.meta.ImplFn> = [
+            impl_fn("write", write),
+            impl_fn("read", read),
+            impl_fn("expected", quote { $one_of($list) }),
+            impl_fn("json", write),
+            impl_fn("from_request", read),
+            impl_fn("is_json", std.meta.bool_lit(mut b, false)),
+        ]
+        let items: Vec<std.meta.Item> = [
+            std.meta.Item.Impl { trait_def: s.trait_def, self_type, fns: [impl_fn("names", list)] },
+            impl_item(s, self_type, "vein.Scalar", scalar)?,
+        ]
+        for item in move column_items(s, mut b)? { items.push(move item) }
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// "one of draft, in_review, published"
+pub fn vein.internal.expected_one_of(names: Vec<str>) -> str { "one of ${std.text.join(names, ", ")}" }
+
+pub fn vein.internal.from_val<T: Scalar>(v: sql.Val) -> T from {} fails { sql.Error } {
+    let found: Option<T> = match v {
+        .Text(text) => Scalar.read<T>(text),
+        .Int(n) => Scalar.read<T>("$n"),
+        .Real(x) => Scalar.read<T>("$x"),
+        .Bytes(bytes) => Scalar.read<T>("\\x${std.enc.hex_str(bytes)}"),
+        _ => .None,
+    }
+    let .Some(x) = found else { fail sql.Error.Decode }
+    x
+}
+
+pub fn vein.internal.to_val<T: Scalar>(x: T) -> sql.Val from {} { sql.text(Scalar.write(x)) }
+
+pub fn vein.internal.param<T: Scalar>(x: T, mut b: sql.QueryBuilder) from {} { b.push_val(sql.text(Scalar.write(x))) }
+
+/// A JSON string is its text. Anything else is read as the JSON it is, so `12.50` is a decimal and an
+/// object is a `vein.Json`.
+pub fn vein.internal.attr<T: Scalar>(v: std.json.Value) -> Option<T> {
+    if Scalar.is_json<T>() { return Scalar.from_request<T>(std.json.encode(v)) }
+    match v {
+        .Str { value } => Scalar.from_request<T>(value),
+        .Number { .. } => Scalar.from_request<T>(std.json.encode(v)),
+        _ => .None,
+    }
+}
+
+pub fn vein.internal.expected<T: Scalar>() -> str { Scalar.expected<T>() }
+
+pub fn vein.internal.to_item<T: Scalar>(x: T) -> Option<str> { .Some(Scalar.write(x)) }
+
+pub fn vein.internal.from_item<T: Scalar>(text: Option<str>) -> Option<T> {
+    match text {
+        .Some(t) => Scalar.read<T>(t),
+        .None => .None,
+    }
+}
+
+pub fn vein.internal.show<T: Scalar>(x: T, mut s: str) { s.push(Scalar.shown(x)) }
+
+pub fn vein.internal.to_json<T: Scalar>(x: T, mut out: [u8], mut at: u64) { Scalar.write_json(x, mut out, mut at) }
+
+pub fn vein.internal.from_json<T: Scalar>(bytes: [u8], mut at: u64) -> T from {} fails { std.json.Bad } {
+    vein.internal.from_json_at<T>(bytes, mut at, 0)?
+}
+
+pub fn vein.internal.from_json_at<T: Scalar>(bytes: [u8], mut at: u64, depth: u64) -> T from {} fails { std.json.Bad } {
+    let start = at
+    let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+    let .Some(x) = vein.internal.attr<T>(value) else {
+        at = start
+        fail std.json.Bad { at: start, field: .None, expected: Scalar.expected<T>(), found: .Other }
+    }
+    x
+}
+
+pub fn vein.internal.absent<T: Scalar>() -> T from {} fails { std.json.Bad } {
+    fail std.json.Bad { at: 0, field: .None, expected: Scalar.expected<T>(), found: .Missing }
+}

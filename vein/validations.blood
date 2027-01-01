@@ -17,21 +17,21 @@ pub struct RangeOptions {
 
 /// Requires something other than spaces.
 pub fn Errors.presence(mut e: Errors, field: str, value: str) {
-    if value.trim().is_empty() { e.add(field, "can't be blank") }
+    if value.trim().is_empty() { e.add_kind(field, "can't be blank", kind: "blank") }
 }
 
 /// Requires `min..=max` characters: `errors.length("title", post.title, max: 120)`.
 pub fn Errors.length(mut e: Errors, field: str, value: str, options: LengthOptions) {
     let n: u64 = 0
     for _ in value.chars() { n += 1 }
-    if n < options.min { e.add(field, "is too short (minimum is ${options.min} characters)") }
-    if n > options.max { e.add(field, "is too long (maximum is ${options.max} characters)") }
+    if n < options.min { e.add_kind(field, "is too short (minimum is ${options.min} characters)", kind: "too_short", value: "${options.min}") }
+    if n > options.max { e.add_kind(field, "is too long (maximum is ${options.max} characters)", kind: "too_long", value: "${options.max}") }
 }
 
 /// Requires a number in `min..=max`: `errors.range("rating", review.rating, min: 1, max: 5)`.
 pub fn Errors.range(mut e: Errors, field: str, value: i64, options: RangeOptions) {
-    if value < options.min { e.add(field, "must be greater than or equal to ${options.min}") }
-    if value > options.max { e.add(field, "must be less than or equal to ${options.max}") }
+    if value < options.min { e.add_kind(field, "must be greater than or equal to ${options.min}", kind: "greater_than_or_equal_to", value: "${options.min}") }
+    if value > options.max { e.add_kind(field, "must be less than or equal to ${options.max}", kind: "less_than_or_equal_to", value: "${options.max}") }
 }
 
 /// Requires one of `allowed`.
@@ -39,17 +39,72 @@ pub fn Errors.inclusion(mut e: Errors, field: str, value: str, allowed: [str]) {
     for option in allowed {
         if option == value { return }
     }
-    e.add(field, "is not included in the list")
+    e.add_kind(field, "is not included in the list", kind: "inclusion")
 }
 
 /// Requires something shaped like an email address: one `@` with text around it and no spaces.
 pub fn Errors.email(mut e: Errors, field: str, value: str) {
     let parts: Vec<str> = value.split("@")
     let ok = parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && !value.contains(" ")
-    if !ok { e.add(field, "is not an email address") }
+    if !ok { e.add_kind(field, "is not an email address", kind: "email") }
 }
 
 /// Requires `ok`, with your own message.
 pub fn Errors.check(mut e: Errors, field: str, ok: bool, message: str) {
     if !ok { e.add(field, message) }
+}
+
+/// Requires nothing but spaces.
+pub fn Errors.absence(mut e: Errors, field: str, value: str) {
+    if !value.trim().is_empty() { e.add_kind(field, "must be blank", kind: "present") }
+}
+
+/// Requires a value: `errors.required("author_id", book.author_id)`.
+pub fn Errors.required<T>(mut e: Errors, field: str, value: Option<T>) {
+    if value is .None { e.add_kind(field, "can't be blank", kind: "blank") }
+}
+
+/// Requires that the client agreed, such as to the terms.
+pub fn Errors.acceptance(mut e: Errors, field: str, accepted: bool) {
+    if !accepted { e.add_kind(field, "must be accepted", kind: "accepted") }
+}
+
+/// Requires the same text twice: `errors.confirmation("email", user.email, user.email_confirmation)`.
+pub fn Errors.confirmation(mut e: Errors, field: str, value: str, again: str) {
+    if value != again { e.add_kind("${field}_confirmation", "doesn't match $field", kind: "confirmation", value: field.clone()) }
+}
+
+/// Refuses each of `reserved`.
+pub fn Errors.exclusion(mut e: Errors, field: str, value: str, reserved: [str]) {
+    for word in reserved { if word == value { e.add_kind(field, "is reserved", kind: "exclusion") } }
+}
+
+/// How two values must compare, in `Errors.compare` and `Errors.number`.
+@derive(Copy, Eq, Show)
+pub enum Is { Less, AtMost, Equal, Other, AtLeast, Greater }
+
+/// Requires a relation between two values of a kind, such as dates:
+/// `errors.compare("ends_on", event.ends_on, .Greater, event.starts_on)`.
+pub fn Errors.compare<T: std.Ord + std.Eq + std.Show>(mut e: Errors, field: str, value: T, relation: Is, other: T) {
+    let (ok, words) = match relation {
+        .Less => (value < other, "less than"),
+        .AtMost => (value <= other, "less than or equal to"),
+        .Equal => (value == other, "equal to"),
+        .Other => (value != other, "other than"),
+        .AtLeast => (value >= other, "greater than or equal to"),
+        .Greater => (value > other, "greater than"),
+    }
+    if !ok { e.add_kind(field, "must be $words ${std.text.show(other)}", kind: words.replace(" ", "_"), value: std.text.show(other)) }
+}
+
+pub fn Errors.odd(mut e: Errors, field: str, value: i64) { if value % 2 == 0 { e.add_kind(field, "must be odd", kind: "odd") } }
+
+pub fn Errors.even(mut e: Errors, field: str, value: i64) { if value % 2 != 0 { e.add_kind(field, "must be even", kind: "even") } }
+
+/// Adds the errors of another record under `field`: Rails' `validates_associated`. An invalid title of
+/// the second item becomes `items[1].title`.
+pub fn Errors.nested<T: Model>(mut e: Errors, field: str, record: T) {
+    let theirs = Errors.new()
+    Model.validate(record, mut theirs)
+    for item in theirs.items { e.add_kind("$field.${item.field}", item.message, kind: item.kind.clone(), value: item.value.clone()) }
 }

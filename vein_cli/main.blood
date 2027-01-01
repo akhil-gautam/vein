@@ -4,17 +4,23 @@ namespace vein_cli
 priv const USAGE: str = """
 usage: vein <command>
 
-  new APP                                 create a project in the folder APP
+  new APP [--postgres]                    create a project in the folder APP, on SQLite or PostgreSQL
 
 Inside a project:
-  g scaffold NAME [FIELD:TYPE ...]        model, migration, REST controller, routes and test
-  g model NAME [FIELD:TYPE ...]           model and migration
+  g scaffold NAME [FIELD ...] [--uuid]    model, migration, REST controller, routes and test
+  g model NAME [FIELD ...] [--uuid]       model and migration
   g controller NAME [ACTION ...]          controller with GET actions
-  g migration NAME "SQL"                  one more migration
+  g migration add_X_to_TABLE FIELD ...    one more migration; also remove_X_from_TABLE
+  g migration NAME "SQL" ["UNDO SQL"]     one more migration, in SQL
 
   version                                 print this program's version
 
-types: str, int, float, bool, references. Add ? for an optional field: subtitle:str?
+A FIELD is name:type, such as title:str.
+types:   str, int, float, decimal, bool, date, time, datetime, uuid, json, binary,
+         enum(draft,live), references
+after:   ? for an optional field and [] for an array: 'subtitle:str?' 'tags:str[]'
+options: email:str:unique, sku:str:index
+--uuid gives the model a random UUID as its id.
 """
 
 pub fn main() -> u8 {
@@ -51,23 +57,29 @@ pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed
     if words.is_empty() || words[0] == "help" || words[0] == "--help" { return USAGE }
     if words[0] == "version" || words[0] == "--version" { return "vein $VERSION\n" }
     if words[0] == "new" {
-        if words.len() != 2 { fail Failed { message: "usage: vein new APP" } }
-        let created = plan_app(words[1])?.write()?
+        let postgres = words.len() == 3 && words[2] == "--postgres"
+        if words.len() != 2 && !postgres { fail Failed { message: "usage: vein new APP [--postgres]" } }
+        let created = plan_app(words[1], postgres)?.write()?
         let app = words[1].clone()
-        return "$created\nNext:\n  cd $app\n  blood pkg lock\n  vein g scaffold post title:str body:str\n  blood run $app.main -- db:migrate\n  blood run $app.main\n"
+        let url: str = if postgres { "  export DATABASE_URL='postgres://user:password@localhost/$app?sslmode=disable'\n" } else { "" }
+        return "$created\nNext:\n  cd $app\n$url  blood pkg lock\n  vein g scaffold post title:str body:str\n  blood run $app.main -- db:migrate\n  blood run $app.main\n"
     }
     if words[0] != "g" && words[0] != "generate" { fail Failed { message: "there is no command \"${words[0]}\": see vein help" } }
     if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|migration NAME ..." } }
     let target = current_app()?
-    let rest: Vec<str> = words.slice(3, words.len())
+    let key: KeyKind = if words.contains("--uuid") { .Uuid } else { .Int }
+    let rest: Vec<str> = [w.clone() for w in words.slice(3, words.len()) if w != "--uuid"]
     let p = Plan.new()
     match words[1] {
-        "scaffold" => plan_scaffold(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, now)?,
-        "model" => plan_model(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, now)?,
+        "scaffold" => plan_scaffold(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
+        "model" => plan_model(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
         "controller" => plan_controller(mut p, target, words[2], rest)?,
         "migration" => {
-            if rest.len() != 1 { fail Failed { message: "usage: vein g migration NAME \"SQL\"" } }
-            plan_migration(mut p, words[2], rest[0], now)?
+            // SQL has spaces; a field doesn't.
+            if rest.len() > 0 && rest.len() < 3 && rest[0].contains(" ") {
+                let undo: str = if rest.len() == 2 { rest[1].clone() } else { "" }
+                plan_migration(mut p, words[2], rest[0], undo, now)?
+            } else { plan_named_migration(mut p, words[2], parse_fields(rest)?, now)? }
         },
         _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller or migration" },
     }

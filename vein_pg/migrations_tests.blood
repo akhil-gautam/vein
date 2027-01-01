@@ -1,0 +1,239 @@
+/// Migrations forwards, backwards and side by side on a real PostgreSQL.
+namespace vein_pg.tests
+
+fn history() -> Vec<vein.Migration> {
+    let authors = vein.create_table("authors", [vein.id(), vein.column("email", .Text).unique(), vein.column("handle", .Text).generated("lower(email)"), vein.timestamps()])
+    let create_books = vein.migration(2, "create_books", [
+        vein.create_enum("state", ["draft", "sold"]),
+        vein.create_table("books", [
+            vein.uuid_id(),
+            vein.references("author_id", "authors").on_delete(.Cascade),
+            vein.column("title", .Varchar(80)).comment("As printed"),
+            vein.column("price", .Decimal { precision: 10, scale: 2 }).default("0").check("price >= 0"),
+            vein.column("tags", vein.array_of(.Text)).default("'{}'"),
+            vein.column("meta", .Json).default("'{}'"),
+            vein.column("state", .Named("state")).default("'draft'"),
+            vein.column("on_sale", .Named("daterange")).optional(),
+            vein.timestamps(),
+        ]),
+        vein.add_index(vein.index("books", ["tags"]).using("gin")),
+        vein.add_index(vein.index("books", ["author_id", "-created_at"]).where("price > 0").include(["title"])),
+        vein.add_index(vein.index("books", ["lower(title)"]).unique().named("one_title")),
+    ])
+    [
+        vein.migration(1, "create_authors", [authors]),
+        create_books.clone(),
+        vein.migration(3, "rules", [
+            vein.enable_extension("btree_gist"),
+            vein.add_check("books", "has_title", "title <> ''"),
+            vein.add_unique("books", "one_price", ["author_id", "price"], deferrable: true),
+            vein.add_exclusion("books", "one_sale", clash: "author_id WITH =, on_sale WITH &&"),
+            vein.change_type("books", "title", .Varchar(80), .Text),
+            vein.change_default("books", "price", from: "0", to: "1"),
+            vein.release_column("books", "meta"),
+            vein.rename_column("books", "on_sale", "sale"),
+            vein.create_view("drafts", "SELECT id, title FROM books WHERE state = 'draft'"),
+            vein.create_materialized_view("prices", "SELECT author_id, sum(price) AS total FROM books GROUP BY author_id"),
+        ]),
+        vein.migration(4, "editors", [
+            vein.add_column("books", vein.column("editor_id", .Int).optional()),
+            vein.add_foreign_key(vein.foreign_key("books", "editor_id", "authors").on_delete(.SetNull).deferrable().not_valid()),
+            vein.validate_constraint("books", "fk_books_editor_id"),
+            vein.create_table_keyed("seats", ["hall", "number"], [vein.column("hall", .Int), vein.column("number", .Int)]),
+            vein.rename_table("seats", "places"),
+            vein.create_table("topics", [vein.id()]),
+            vein.create_join_table("labels", vein.references("book_id", "books", .Uuid), vein.references("topic_id", "topics")),
+        ]),
+        vein.migration(5, "quick_index", [vein.add_index(vein.index("books", ["price"]).concurrently())]).without_transaction(),
+        vein.migration(6, "function", [vein.execute("CREATE FUNCTION two() RETURNS int AS $$$$ SELECT 1; SELECT 2; $$$$ LANGUAGE sql; SELECT two()", "DROP FUNCTION two()")]),
+    ]
+}
+
+fn names(list: [vein.Definition]) -> Vec<str> { [d.name.clone() for d in list] }
+
+fn migrations_go_both_ways() needs { sql.Db, std.sys.Clock } fails { vein.MigrationError, sql.Error } {
+    vein_pg.alone()?
+    vein_pg.empty_schema("migrations_test")?
+    // As Rails leaves it. Vein must not touch it.
+    let _ = sql"CREATE TABLE schema_migrations (version varchar PRIMARY KEY)".exec()?
+    let all = history()
+    assert vein.migrate(all, .Some(2))? == 2
+    assert vein.migrate(all)? == 4
+    assert vein.migrate(all)? == 0
+    assert vein.schema_version()? == 6
+
+    assert vein.tables()? == ["authors", "books", "labels", "places", "schema_migrations", "topics", "vein_migrations"]
+    let titles = vein.columns("books")?
+    assert titles[2].kind == "text"
+    assert titles[3].kind == "numeric(10,2)"
+    assert titles[4].kind == "text[]"
+    assert titles[3].default == .Some("1")
+    assert names(vein.indexes("books")?).contains("index_books_on_price")
+    assert names(vein.constraints("books")?).contains("one_sale")
+
+    // The constraints hold.
+    let _ = sql"INSERT INTO authors (email, created_at, updated_at) VALUES ('Ann@X', now(), now())".exec()?
+    assert sql"SELECT handle FROM authors".scalar<str>()? == "ann@x"
+    let add = sql"INSERT INTO books (author_id, title, sale, created_at, updated_at, price) VALUES (1, 'x', '[2026-01-01,2026-02-01)', now(), now(), 5)"
+    assert add.exec()? == 1
+    let again = sql"INSERT INTO books (author_id, title, sale, created_at, updated_at, price) VALUES (1, 'y', '[2026-01-15,2026-03-01)', now(), now(), 6)"
+    assert (try again.exec()) is .Err(_)
+    assert sql"SELECT count(*) FROM drafts".scalar<i64>()? == 1
+
+    let before = vein.columns("books")?
+    assert vein.rollback(all, 1)? == 1
+    assert vein.rollback(all, 5)? == 5
+    assert vein.tables()? == ["schema_migrations", "vein_migrations"]
+    assert vein.migrate(all)? == 6
+    assert vein.columns("books")? == before
+}
+
+fn a_failure_keeps_nothing() needs { sql.Db } fails { sql.Error } {
+    vein_pg.empty_schema("failing_test")?
+    let bad = [vein.sql_migration(1, "bad", "CREATE TABLE a (id int); CREATE TABLE b (id nonsense)")]
+    assert (try vein.migrate(bad)) is .Err(.Refused { statement, .. }) && statement.contains("nonsense")
+    assert vein.tables()? == ["vein_migrations"]
+}
+
+fn adopts_vein_0_1() needs { sql.Db } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema("adopt_test")?
+    let old = "CREATE TABLE notes (id INTEGER PRIMARY KEY)"
+    let _ = sql.migrate([sql.Migration { version: 7, name: "create_notes", up: old.clone() }])?
+    assert vein.migrate([vein.sql_migration(7, "create_notes", old), vein.migration(8, "more", [])])? == 1
+}
+
+@tag("postgres")
+test "migrations go both ways" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { migrations_go_both_ways()? }
+    }
+}
+
+@tag("postgres")
+test "a migration that fails keeps nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { a_failure_keeps_nothing()? }
+    }
+}
+
+@tag("postgres")
+test "what Vein 0.1 recorded still counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { adopts_vein_0_1()? }
+    }
+}
+
+fn one_by_one() needs { sql.Db } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema("one_by_one_test")?
+    let add = vein.migration(2, "add_size", [vein.add_column("things", vein.column("size", .Int).optional())])
+    let list = [
+        vein.migration(1, "create_things", [vein.create_table("things", [vein.id(), vein.column("name", .Text)])]),
+        add.clone(),
+        vein.reverting(3, "remove_size", add),
+    ]
+    assert vein.migrate(list, .Some(2))? == 2
+    assert vein.columns("things")?.len() == 3
+    assert vein.migrate(list)? == 1
+    assert vein.columns("things")?.len() == 2
+    assert vein.migrate_one(list, 3, false)? && !vein.migrate_one(list, 3, false)?
+    assert vein.columns("things")?.len() == 3
+    assert vein.migrate_one(list, 3, true)? && vein.schema_version()? == 3
+    assert (try vein.migrate_one(list, 9, true)) is .Err(.Unknown { version: 9 })
+}
+
+@tag("postgres")
+test "one migration at a time, and back again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { one_by_one()? }
+    }
+}
+
+/// Migrates as one of several programs would, and returns how many migrations it ran.
+fn race(list: [vein.Migration]) -> u64 needs { sql.Db } {
+    let n: Option<u64> = try vein.migrate(list)
+    n ?? 1000
+}
+
+@tag("postgres")
+test "programs that migrate at the same moment take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } {
+            let _ = sql"DROP SCHEMA IF EXISTS race_test CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA race_test".exec()?
+        }
+        let config = vein_pg.pool(4)?
+        config.pg.options = "-c search_path=race_test"
+        provide { sql.pg.Open(config) } {
+            let list = [
+                vein.migration(1, "create_things", [vein.create_table("things", [vein.id()]), vein.execute("SELECT pg_sleep(0.2)", "SELECT 1")]),
+                vein.migration(2, "create_others", [vein.create_table("others", [vein.id()])]),
+            ]
+            let total = scope {
+                let a = fork { race(list) }
+                let b = fork { race(list) }
+                let c = fork { race(list) }
+                a.join_ok() + b.join_ok() + c.join_ok()
+            }
+            assert total == 2
+        }
+    }
+}
+
+/// The names of the rows' tables, as PostgreSQL stores them.
+fn kept_in(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT DISTINCT tableoid::regclass::text FROM ${sql.ident(table)} ORDER BY 1")?
+}
+
+fn parts_and_children() needs { sql.Db } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema("parts_test")?
+    let fields = [vein.column("id", .Uuid).default("gen_random_uuid()"), vein.column("at", .DateTime), vein.column("note", .Text).optional()]
+    let list = [
+        vein.migration(1, "create_events", [
+            vein.create_table_keyed("events", ["id", "at"], fields).with_options("PARTITION BY RANGE (at)"),
+            vein.create_partition("events_2026", "events", "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"),
+            vein.create_partition("events_rest", "events", "DEFAULT"),
+            vein.create_table("places", [vein.id(), vein.column("name", .Text)]),
+            vein.create_table("cities", [vein.column("mayor", .Text)]).with_options("INHERITS (places)"),
+        ]),
+        vein.migration(2, "change_places", [
+            vein.change_together([
+                vein.add_column("places", vein.column("people", .Int).default("1")),
+                vein.add_column("places", vein.column("river", .Text).optional()),
+                vein.change_default("places", "name", to: "'Ulm'"),
+                vein.add_check("places", "lived_in", "people > 0"),
+            ]),
+        ]),
+        vein.migration(3, "drop_events", [
+            vein.drop_partition("events_2026", "events", "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"),
+            vein.drop_partition("events_rest", "events", "DEFAULT"),
+            vein.drop_table("events", fields).with_options("PARTITION BY RANGE (at)"),
+        ]),
+    ]
+    assert vein.migrate(list, .Some(1))? == 1
+    assert sql"INSERT INTO events (at) VALUES ('2026-05-01'), ('2030-05-01')".exec()? == 2
+    assert kept_in("events")? == ["events_2026", "events_rest"]
+    let _ = sql"INSERT INTO cities (id, name, mayor) VALUES (1, 'Bonn', 'Ann')".exec()?
+    assert kept_in("places")? == ["cities"]
+
+    let before = vein.columns("places")?
+    assert vein.migrate(list, .Some(2))? == 1
+    assert sql"INSERT INTO places DEFAULT VALUES".exec()? == 1
+    assert sql"SELECT name || people FROM ONLY places".scalar<str>()? == "Ulm1"
+    let refused: Option<i64> = try sql"INSERT INTO places (people) VALUES (0)".exec()
+    assert refused is .None
+    assert vein.rollback(list, 1)? == 1 && vein.columns("places")? == before
+    assert vein.migrate(list)? == 2 && !vein.table_exists("events")?
+
+    // Undone, it's a partitioned table again, with its parts.
+    assert vein.rollback(list, 1)? == 1
+    assert sql"SELECT relkind::text FROM pg_class WHERE oid = 'events'::regclass".scalar<str>()? == "p"
+    assert sql"INSERT INTO events (at) VALUES ('2026-05-01')".exec()? == 1 && kept_in("events")? == ["events_2026"]
+    assert vein.rollback(list, 2)? == 2 && vein.tables()? == ["vein_migrations"]
+}
+
+@tag("postgres")
+test "partitions, inheritance and several changes at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { parts_and_children()? }
+    }
+}

@@ -55,10 +55,12 @@ fail vein.Error.Invalid { errors }
 
 | Cause | Status |
 |---|---|
-| A `UNIQUE` value already exists | 409 |
+| A value that a [`unique()` rule](validations.md#uniqueness) covers is taken | 422, with the field |
+| A `UNIQUE` value already exists, without such a rule | 409 |
 | A foreign key points at nothing, or the row is still in use | 409 |
 | Another constraint failed, such as `CHECK` | 422 |
-| The database is busy or timed out | 503, with `Retry-After: 1` |
+| Someone else saved the record first, with [`lock_version`](models.md#locking) | 409 |
+| The database is busy, timed out or can't be reached | 503, with `Retry-After: 1` |
 | Anything else, such as invalid SQL | 500 |
 
 The response never says what went wrong inside the database. For 500 and 503, the log does, with the action's name.
@@ -68,8 +70,8 @@ The response never says what went wrong inside the database. For 500 and 503, th
 | Cause | Status |
 |---|---|
 | The body isn't JSON, or isn't an object | 400 |
-| A bad `page`, `per_page` or `sort` | 400 |
-| No route matches the path, or the id isn't a positive integer | 404 |
+| A bad `page`, `per_page`, `sort` or `after`, or a page [too far on](controllers.md#lists) | 400 |
+| No route matches the path, or the id can't be one of that model | 404 |
 | The path exists, but not for this method | 405, with `Allow` |
 | The body is larger than 1 MiB | 413 |
 | A route names a controller or action that nothing handles | 500, and the name is logged |

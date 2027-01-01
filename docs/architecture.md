@@ -1,6 +1,6 @@
 # How Vein works
 
-Vein is about 1,000 lines on top of two of Blood's own packages: `http`, for the server and router, and `sql`, for the database. This page is for people who want to know what happens underneath, or to change Vein.
+Vein sits on top of two of Blood's own packages: `http`, for the server and router, and `sql`, for the database. This page is for people who want to know what happens underneath, or to change Vein.
 
 ## Services and layers
 
@@ -8,11 +8,11 @@ Blood code says which services it uses (`needs { sql.Db }`), and `provide { ... 
 
 ```blood
 provide {
-    std.Log.Null, log.Stderr(format: .Auto),   // std.Log
-    sql.sqlite.Open(path, .{}),                // sql.Db
-    App,                                       // vein.Application: your routes and dispatch
-    vein.Rack,                                 // http.App: turns requests into actions
-    vein.RequestLog,                           // http.App: wraps the one above
+    vein.Log(.{}),                                    // std.Log
+    sql.sqlite.Open(path, readers: vein.workers()),   // sql.Db
+    App,                                              // vein.Application: your routes and dispatch
+    vein.Rack,                                        // http.App: turns requests into actions
+    vein.RequestLog,                                  // http.App: wraps the one above
 } {
     vein.run(migrations())
 }
@@ -30,13 +30,19 @@ Each layer can use the ones listed before it. That's why tests are cheap: they s
 6. The action returns an `http.Response` or fails with a `vein.Error` or `sql.Error`, which `Rack` turns into problem+json.
 7. The response passes back through the middleware.
 
-All of this happens on one thread, one request at a time.
+All of this happens on one thread, a worker, which handles one request at a time. Every process has several, and they share the listener, the database connections and the log. The compiler checks that the layers they share are safe to share.
+
+## Processes
+
+The program you start is a supervisor (`vein/supervisor.blood`). It runs itself again as `server --supervised-by <its pid>`, once per process, and restarts the ones that end. Eight failures to start in a row stop it with an error, so a broken release doesn't restart forever. A server process whose supervisor is gone stops by itself.
 
 ## Records without metaprogramming
 
-`@derive(sql.Table, sql.Params)` makes the compiler write functions that list a struct's columns and values. `vein.create<T>` and `vein.save<T>` are ordinary generic functions that build one `INSERT` or `UPDATE` from those lists, and use `RETURNING` to hand back the stored row. Values are always bound, and column names are always quoted.
+`@derive(sql.Table, sql.Params)` makes the compiler write functions that list a struct's columns and values. `vein.create<T>` and `vein.update<T>` are ordinary generic functions that build one `INSERT` or `UPDATE` from those lists, and use `RETURNING` to hand back the stored row.
 
-`vein.Model` adds the three things a derive can't know: default values, which attributes a request may set, and what is valid.
+Only a model with callbacks, dependents or counters needs more than one statement, and so a transaction. Vein knows from what the model returns, and for the others it skips the transaction's two extra trips to the database. Values are always bound, and column names are always quoted.
+
+`vein.Model` adds what a derive can't know: default values, which attributes a request may set, what is valid, and what happens around a write.
 
 ## The source
 
@@ -48,11 +54,29 @@ All of this happens on one thread, one request at a time.
 | `vein/params.blood` | Reading JSON bodies into typed fields |
 | `vein/model.blood` | `Model`, `create`, `save`, `destroy`, `find` |
 | `vein/relation.blood` | Chainable queries |
+| `vein/association.blood` | `belongs_to`, and finding parents and children |
+| `vein/key.blood` | `Key`: an id of any type |
+| `vein/types/` | The column types: dates, decimals, UUIDs, JSON, arrays, ranges, enums |
+| `vein/schema.blood`, `vein/migration.blood` | Changes to the schema, and running and undoing them |
+| `vein/introspection.blood` | The tables and columns as they are |
+| `vein/encryption.blood`, `vein/password.blood` | Encrypted columns, and hashed passwords |
+| `vein/dump.blood` | The schema as SQL, and back |
+| `vein/json.blood` | Writes a response's JSON in one go instead of two |
+| `vein/fixtures.blood` | Records for tests, from JSON |
+| `vein/translations.blood` | Messages in the client's language |
+| `vein/replica.blood` | Whether a request may read from a replica |
+| `vein/postgres.blood` | Advisory locks, `NOTIFY`, materialized views |
 | `vein/validations.blood` | `presence`, `length` and the rest |
 | `vein/errors.blood` | `Error`, and how each failure is answered |
 | `vein/middleware.blood` | `RequestLog` and `Cors` |
-| `vein/commands.blood` | `run`: `server`, `routes`, `db:migrate`, `db:status` |
+| `vein/commands.blood` | `run`: `server`, `routes`, the `db:` commands, and the workers |
+| `vein/balance.blood` | Spreading connections evenly over the workers |
+| `vein/turns.blood` | The order in which a worker answers: whoever has waited longest goes first |
+| `vein/socket.blood` | `PatientNet`: four system calls less per question to PostgreSQL |
+| `vein/supervisor.blood` | Starting, replacing and stopping server processes |
+| `vein/log.blood` | `Log`, which writes in batches |
 | `vein/testing.blood` | `request` and `body_text` |
+| `vein_pg/` | Tests of everything above on a real PostgreSQL |
 | `vein_cli/` | The `vein` command: names, templates, and a plan of file changes that is written only if all of it can be |
 
 ## Decisions
@@ -63,6 +87,12 @@ All of this happens on one thread, one request at a time.
 
 **The server won't run on an old schema.** Failing at startup is easier to notice than failing on some requests.
 
+**Nothing loads by itself.** In Rails, `book.author` may run a query. Here, each query is a call you can see, and it can fail, so the compiler makes you say what happens then.
+
+**Callbacks return SQL.** One that runs with a write can't do anything else, such as calling another service while the transaction holds its locks.
+
 **Database causes stay in the log.** An error message can reveal table names or data.
+
+**A list has an end.** `paginate` could count and skip through any table, and one visitor asking for page 40,000 could then slow down everyone. It stops at 10,000 rows, says so, and leaves the rest to `paginate_by_id`.
 
 **Apps depend on a Git tag.** Blood has no central package registry. `package.lock` records the exact commit and a hash of its contents.

@@ -1,0 +1,259 @@
+/// Encrypting a column in the application, so that whoever gets hold of the database or a backup can't
+/// read it: Rails' `encrypts`.
+///
+///     let cipher = vein.Cipher.new(vein.env("ENCRYPTION_KEY", ""))?
+///     user.tax_id = cipher.encrypt("users.tax_id", "123-45-6789")?
+///     let text = cipher.decrypt("users.tax_id", user.tax_id)?
+namespace vein
+
+/// An encrypted text, as stored in a `text` column. It never shows its content: in JSON and in logs it's
+/// `"[ENCRYPTED]"`, and a request can't set it.
+@derive(vein.Column, Eq)
+pub struct Encrypted { priv text: str }
+
+impl Scalar for Encrypted {
+    fn write(x: Encrypted) -> str { x.text.clone() }
+    fn read(text: str) -> Option<Encrypted> { .Some(Encrypted { text: text.clone() }) }
+    fn expected() -> str { "nothing: it can't be set" }
+    fn json(_x: Encrypted) -> str { "[ENCRYPTED]" }
+    fn shown(_x: Encrypted) -> str { "[ENCRYPTED]" }
+    fn from_request(_text: str) -> Option<Encrypted> { .None }
+}
+
+/// Nothing encrypted yet, for `Model.blank`.
+pub fn Encrypted.empty() -> Encrypted { Encrypted { text: "" } }
+
+/// Encrypts with AES-256-GCM, which also notices any change to the stored text.
+pub struct Cipher { priv keys: Vec<Vec<u8>>, priv plain: bool, priv wraps: bool, priv squeezes: bool }
+
+@derive(Copy, Eq, Show)
+pub enum CipherError {
+    /// A key must be 32 random bytes as 64 hexadecimal digits: `openssl rand -hex 32`.
+    BadKey,
+    /// No key opens it, or it belongs to another column, or someone changed it.
+    Unreadable,
+}
+
+/// A cipher with this key. Keep the key apart from the database: in the environment, not in the code.
+pub fn Cipher.new(key: str) -> Cipher fails { CipherError } { cipher_of(parse_key(key)?) }
+
+priv fn cipher_of(move key: Vec<u8>) -> Cipher { Cipher { keys: [key], plain: false, wraps: false, squeezes: false } }
+
+/// A cipher whose key comes from a password and a salt, like Rails' `primary_key` and
+/// `key_derivation_salt`. Both stay the same for as long as there's data. It takes about a tenth of a
+/// second, so make it once, in `main`. A random key for `Cipher.new` is stronger than most passwords.
+pub fn Cipher.from_password(password: str, salt: str) -> Cipher fails { CipherError } {
+    if password.len() < 12 || salt.len() < 8 { fail CipherError.BadKey }
+    cipher_of(derived(password, std.bytes.of_str(salt), ROUNDS))
+}
+
+/// Gives every value a key of its own, and stores that key with it, encrypted with this cipher's: Rails'
+/// envelope encryption. To change the cipher's key, `rewrap` the values, which doesn't touch the data.
+/// It adds about 65 characters to each. `encrypt_searchable` isn't affected.
+pub fn Cipher.with_own_keys(move c: Cipher) -> Cipher {
+    c.wraps = true
+    c
+}
+
+/// Compresses texts of 140 bytes and more before encrypting them, as Rails does. Leave it out when a
+/// stranger can choose part of a text and see how long the result is: the length then says something
+/// about the rest.
+pub fn Cipher.compressing(move c: Cipher) -> Cipher {
+    c.squeezes = true
+    c
+}
+
+/// Can still read what `old` encrypted. To change keys, make a cipher with the new one, add the old one
+/// here, and encrypt the rows again.
+pub fn Cipher.also_reads(move c: Cipher, old: str) -> Cipher fails { CipherError } {
+    c.keys.push(parse_key(old)?)
+    c
+}
+
+/// Also takes text that isn't encrypted yet, as it is: Rails' `support_unencrypted_data`. Use it while you
+/// encrypt a column that has rows, and drop it afterwards: until then, whoever can write to the database
+/// can put in text of their own.
+pub fn Cipher.also_reads_plain(move c: Cipher) -> Cipher {
+    c.plain = true
+    c
+}
+
+/// Whether the text went through a cipher, for finding the rows that still have to.
+pub fn Encrypted.is_sealed(x: Encrypted) -> bool { is_kind_of_ours(x.text.split(".")[0]) }
+
+/// What a stored text starts with: `r` for a random nonce, `s` for a searchable one, `e` for a value with a
+/// key of its own, and then `z` if it's compressed.
+priv const KINDS: [str; 6] = ["v1r", "v1s", "v1e", "v1rz", "v1sz", "v1ez"]
+
+priv fn is_kind_of_ours(kind: str) -> bool {
+    for k in KINDS { if k == kind { return true } }
+    false
+}
+
+priv fn parse_key(text: str) -> Vec<u8> fails { CipherError } {
+    let bytes: Option<Vec<u8>> = try std.enc.hex_decode_vec(text)
+    let .Some(key) = bytes else { fail CipherError.BadKey }
+    if key.len() != 32 { fail CipherError.BadKey }
+    key
+}
+
+/// `text`, encrypted. `column`, such as `"users.tax_id"`, is part of the seal, so a value copied to
+/// another column doesn't open there. The same text gives something else each time.
+pub fn Cipher.encrypt(c: Cipher, column: str, text: str) -> Encrypted needs { std.sys.Random } fails { std.os.Errno } {
+    let nonce = std.sys.Random.bytes(12)?
+    if !c.wraps { return seal(c, c.keys[0], nonce, column, text, "v1r") }
+    let own = std.sys.Random.bytes(32)?
+    let inner = seal(c, own, nonce, column, text, "v1e")
+    let wrapped = sealed_bytes(c.keys[0], std.sys.Random.bytes(12)?, "$column\0key", own)
+    Encrypted { text: "${inner.text}.$wrapped" }
+}
+
+/// The same value with its own key encrypted by this cipher's newest key. The data stays as it is, so it's
+/// quick for long texts. For a value without a key of its own, decrypt and encrypt it.
+pub fn Cipher.rewrap(c: Cipher, column: str, value: Encrypted) -> Encrypted needs { std.sys.Random } fails { CipherError, std.os.Errno } {
+    let parts = value.text.split(".")
+    if parts.len() != 5 { fail CipherError.Unreadable }
+    let own = own_key(c, column, parts[3], parts[4])?
+    let wrapped = sealed_bytes(c.keys[0], std.sys.Random.bytes(12)?, "$column\0key", own)
+    Encrypted { text: "${std.text.join([p.clone() for p in parts.slice(0, 3)], ".")}.$wrapped" }
+}
+
+/// Like `encrypt`, but the same text always gives the same result, so you can look it up with `where_eq`
+/// and have a unique index. Whoever reads the database can then tell which rows are equal: use it only
+/// for what has to be searched.
+pub fn Cipher.encrypt_searchable(c: Cipher, column: str, text: str) -> Encrypted {
+    searchable(c, c.keys[0], column, text)
+}
+
+/// Every form `text` may be stored in, one per key, for a search while keys change:
+/// `users.where_in("email", cipher.searchable_forms("users.email", given))`. With `also_reads_plain`, the
+/// text itself is one of them.
+pub fn Cipher.searchable_forms(c: Cipher, column: str, text: str) -> Vec<Encrypted> {
+    let forms = [searchable(c, k, column, text) for k in c.keys]
+    if c.plain { forms.push(Encrypted { text: text.clone() }) }
+    forms
+}
+
+priv fn searchable(c: Cipher, key: [u8], column: str, text: str) -> Encrypted {
+    // The nonce depends on the text, so it repeats only for the same text.
+    let mac = std.crypto.hmac_sha256(key, "vein nonce\0$column\0$text")
+    seal(c, key, [mac[i] for i in 0u64..12], column, text, "v1s")
+}
+
+/// The shortest text worth compressing.
+priv const WORTH_IT: u64 = 140
+
+priv fn seal(c: Cipher, key: [u8], nonce: [u8], column: str, text: str, kind: str) -> Encrypted {
+    if c.squeezes && text.len() >= WORTH_IT {
+        let small = std.compress.deflate.deflate(std.bytes.of_str(text))
+        // What it starts with is part of the seal, so nobody can pass off one as the other.
+        if small.len() < text.len() { return Encrypted { text: "${kind}z.${sealed_bytes(key, nonce, "$column\0z", small)}" } }
+    }
+    Encrypted { text: "$kind.${sealed_bytes(key, nonce, column, std.bytes.of_str(text))}" }
+}
+
+/// The nonce and the encrypted bytes, as base64 with a dot between them.
+priv fn sealed_bytes(key: [u8], nonce: [u8], about: str, bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let made: Option<()> = try std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(about), bytes, mut out)
+    // The key and the nonce have the right length, and no column holds 64 GB.
+    assert made is .Some
+    "${std.enc.base64_str(nonce, .Standard)}.${std.enc.base64_str(out.view_of(), .Standard)}"
+}
+
+priv fn opened_bytes(keys: [Vec<u8>], about: str, nonce: str, sealed: str) -> Vec<u8> fails { CipherError } {
+    let n: Option<Vec<u8>> = try std.enc.base64_decode_vec(nonce, .Standard)
+    let s: Option<Vec<u8>> = try std.enc.base64_decode_vec(sealed, .Standard)
+    let .Some(n) = n else { fail CipherError.Unreadable }
+    let .Some(s) = s else { fail CipherError.Unreadable }
+    for key in keys {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let opened: Option<()> = try std.crypto.aes_gcm_open(key, n, std.bytes.of_str(about), s, mut out)
+        if opened is .Some { return [b for b in out.view_of()] }
+    }
+    fail CipherError.Unreadable
+}
+
+priv fn own_key(c: Cipher, column: str, nonce: str, sealed: str) -> Vec<u8> fails { CipherError } {
+    opened_bytes(c.keys, "$column\0key", nonce, sealed)?
+}
+
+/// The text that `encrypt` or `encrypt_searchable` got. An empty value is an empty text.
+pub fn Cipher.decrypt(c: Cipher, column: str, value: Encrypted) -> str fails { CipherError } {
+    if value.text.is_empty() { return "" }
+    if c.plain && !value.is_sealed() { return value.text.clone() }
+    let parts = value.text.split(".")
+    let kind: str = parts[0].clone()
+    let has_own = kind.starts_with("v1e")
+    if !is_kind_of_ours(kind) || parts.len() != (if has_own { 5u64 } else { 3u64 }) { fail CipherError.Unreadable }
+    let squeezed = kind.ends_with("z")
+    let about: str = if squeezed { "$column\0z" } else { column.clone() }
+    let bytes = if has_own {
+        opened_bytes([own_key(c, column, parts[3], parts[4])?], about, parts[1], parts[2])?
+    } else { opened_bytes(c.keys, about, parts[1], parts[2])? }
+    if squeezed {
+        let whole: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(bytes, 1_073_741_824)
+        let .Some(w) = whole else { fail CipherError.Unreadable }
+        bytes = w
+    }
+    let text: Option<str> = try std.bytes.to_str(bytes)
+    let .Some(t) = text else { fail CipherError.Unreadable }
+    t.clone()
+}
+
+test "only the right key and column open an encrypted value" {
+    provide { std.sys.Random.Fixed } {
+        let old = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let new = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let cipher = Cipher.new(old)?
+        let a = cipher.encrypt("users.tax_id", "123-45-6789")?
+        assert cipher.decrypt("users.tax_id", a)? == "123-45-6789"
+        assert !a.text.contains("123")
+        assert "$a" == "[ENCRYPTED]" && std.json.encode(a) == "\"[ENCRYPTED]\""
+        assert (try cipher.decrypt("users.name", a)) is .Err(.Unreadable)
+        assert (try Cipher.new(new)?.decrypt("users.tax_id", a)) is .Err(.Unreadable)
+        assert Cipher.new(new)?.also_reads(old)?.decrypt("users.tax_id", a)? == "123-45-6789"
+        let same = cipher.encrypt_searchable("users.email", "a@b.c")
+        assert same == cipher.encrypt_searchable("users.email", "a@b.c")
+        assert cipher.decrypt("users.email", same)? == "a@b.c"
+        assert (try Cipher.new("short")) is .Err(.BadKey)
+
+        // A row from before the column was encrypted.
+        let before = Encrypted { text: "a@b.c" }
+        assert !before.is_sealed() && same.is_sealed()
+        assert (try cipher.decrypt("users.email", before)) is .Err(.Unreadable)
+        let moving = Cipher.new(old)?.also_reads_plain()
+        assert moving.decrypt("users.email", before)? == "a@b.c" && moving.decrypt("users.email", same)? == "a@b.c"
+        assert moving.searchable_forms("users.email", "a@b.c") == [same.clone(), before.clone()]
+    }
+}
+
+test "a value with a key of its own survives a change of the cipher's key" {
+    provide { std.sys.Random.Fixed } {
+        let old = Cipher.from_password("correct horse battery", "a salt of ours")?
+        let cipher = old.clone().with_own_keys().compressing()
+        let long: str = "the same words again and again, ".repeat(40)
+        let value = cipher.encrypt("users.notes", long)?
+        assert value.is_sealed() && value.text.len() < long.len() / 2
+        assert cipher.decrypt("users.notes", value)? == long
+        // Settings only matter for writing.
+        assert old.decrypt("users.notes", value)? == long
+        assert (try cipher.decrypt("users.name", value)) is .Err(.Unreadable)
+
+        let key = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let fresh = Cipher.new(key)?
+        assert (try fresh.decrypt("users.notes", value)) is .Err(.Unreadable)
+        let moved = fresh.clone().also_reads("${"00".repeat(32)}")?
+        moved.keys.push(old.keys[0].clone())
+        let wrapped = moved.rewrap("users.notes", value)?
+        assert fresh.decrypt("users.notes", wrapped)? == long
+        assert wrapped.text.split(".")[2] == value.text.split(".")[2]
+
+        // Saying that it isn't compressed doesn't open it.
+        let forged = Encrypted { text: value.text.replace("v1ez.", "v1e.") }
+        assert (try cipher.decrypt("users.notes", forged)) is .Err(.Unreadable)
+        let short = cipher.encrypt_searchable("users.email", "a@b.c")
+        assert short.text.starts_with("v1s.") && cipher.decrypt("users.email", short)? == "a@b.c"
+        assert (try Cipher.from_password("short", "a salt of ours")) is .Err(.BadKey)
+    }
+}

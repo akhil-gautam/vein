@@ -9,9 +9,11 @@ pub struct Comment {
     pub author: str,
     pub body: str,
     pub rating: i64,
-    pub created_at: str,
-    pub updated_at: str,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
 }
+
+pub fn Comment.post() -> vein.BelongsTo<Comment, Post> { vein.belongs_to("post_id") }
 
 impl vein.Model for Comment {
     fn blank() -> Comment {
@@ -21,8 +23,8 @@ impl vein.Model for Comment {
             author: "",
             body: "",
             rating: 0,
-            created_at: "",
-            updated_at: "",
+            created_at: vein.DateTime { micros: 0 },
+            updated_at: vein.DateTime { micros: 0 },
         }
     }
 

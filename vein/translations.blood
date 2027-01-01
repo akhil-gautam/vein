@@ -1,0 +1,111 @@
+/// Messages in the client's language: what Rails' `config/locales` does for validations.
+namespace vein
+
+priv struct Entry { locale: str, key: str, text: str }
+
+/// Translations of messages, by language.
+///
+///     let catalog = vein.Catalog.new()
+///         .add("de", [("blank", "muss ausgefüllt werden"), ("too_short", "ist zu kurz (mindestens %{count} Zeichen)")])
+///
+/// A key is the kind of the error, such as `blank`, or that of one field: `title.blank`. In the text,
+/// `%{count}` is the value that the message mentions.
+pub struct Catalog { priv entries: Vec<Entry> }
+
+pub fn Catalog.new() -> Catalog { Catalog { entries: [] } }
+
+/// Adds translations for `locale`, such as `de` or `pt-br`.
+pub fn Catalog.add(move c: Catalog, locale: str, texts: [(str, str)]) -> Catalog {
+    for t in texts { c.entries.push(Entry { locale: locale.lower(), key: t.0.clone(), text: t.1.clone() }) }
+    c
+}
+
+priv fn Catalog.find(c: Catalog, locale: str, key: str) -> Option<str> {
+    for e in c.entries { if e.locale == locale && e.key == key { return .Some(e.text.clone()) } }
+    .None
+}
+
+priv fn Catalog.has(c: Catalog, locale: str) -> bool {
+    for e in c.entries { if e.locale == locale { return true } }
+    false
+}
+
+/// The language to answer in: the first one in `accepted`, an `Accept-Language` header, that has
+/// translations. `de-AT` also finds `de`. Empty for none.
+pub fn Catalog.choose(c: Catalog, accepted: str) -> str {
+    let best: str = ""
+    let weight: f64 = 0.0
+    for part in accepted.split(",") {
+        let pieces = part.split(";")
+        let name: str = pieces[0].trim().lower()
+        let q: f64 = 1.0
+        for p in pieces.slice(1, pieces.len()) {
+            let p = p.trim()
+            if p.starts_with("q=") {
+                let given: Option<f64> = try std.num.parse_f64(p[2..p.len()])
+                q = given ?? 0.0
+            }
+        }
+        let found: str = if c.has(name) { name.clone() } else { name.split("-")[0].clone() }
+        if q > weight && c.has(found) {
+            best = found
+            weight = q
+        }
+    }
+    best
+}
+
+/// `errors` with every message that `locale` has a translation for. The others stay as they are.
+pub fn Catalog.translate(c: Catalog, errors: Errors, locale: str) -> Errors {
+    let out = Errors.new()
+    for item in errors.items {
+        // Of `items[1].title`, the field is `title`.
+        let parts = item.field.split(".")
+        let text = c.find(locale, "${parts[parts.len() - 1]}.${item.kind}") ?? (c.find(locale, item.kind) ?? item.message.clone())
+        // What a value should have been is words, such as `an integer`.
+        let value = c.find(locale, item.value) ?? item.value.clone()
+        out.add_kind(item.field, text.replace("%{count}", value), kind: item.kind.clone(), value: item.value.clone())
+    }
+    out
+}
+
+/// Answers a request that isn't valid in the language its `Accept-Language` asks for. Provide it right
+/// after your `App`:
+///
+/// ```blood
+/// provide { App, vein.Translated(move catalog), vein.Rack } { vein.run([]) }
+/// ```
+pub layer Translated(move catalog: Catalog): Application needs { Application } {
+    fn routes(mut r: Routes) { Application.routes(mut r) }
+    fn seed() fails { Error, sql.Error } { Application.seed()? }
+    fn migrating(version: i64, statement: str) -> Vec<str> { Application.migrating(version, statement) }
+    fn call(c: Ctx) -> http.Response fails { Error, sql.Error } {
+        try { Application.call(c)? } catch {
+            Error.Invalid { errors } => {
+                let locale = catalog.choose(c.request.header("Accept-Language") ?? "")
+                fail Error.Invalid { errors: if locale.is_empty() { errors.clone() } else { catalog.translate(errors, locale) } }
+            },
+            _ => ?,
+        }
+    }
+}
+
+test "the client's best language wins, and what has no translation stays" {
+    let c = Catalog.new()
+        .add("de", [("blank", "muss ausgefüllt werden"), ("too_short", "ist zu kurz (mindestens %{count} Zeichen)"), ("an integer", "eine ganze Zahl"), ("type", "muss %{count} sein")])
+        .add("pt-BR", [("blank", "não pode ficar em branco"), ("title.blank", "precisa de um título")])
+    assert c.choose("de-AT,de;q=0.9,en;q=0.8") == "de"
+    assert c.choose("fr, de;q=0.5, pt-BR;q=0.7") == "pt-br"
+    assert c.choose("") == "" && c.choose("fr") == "" && c.choose("de;q=0") == ""
+    let errors = Errors.new()
+    errors.presence("title", "")
+    errors.length("name", "x", min: 2)
+    errors.add_kind("price", "must be an integer", kind: "type", value: "an integer")
+    errors.add("code", "has expired")
+    let german = c.translate(errors, "de")
+    assert german.on("title") == ["muss ausgefüllt werden"] && german.on("name") == ["ist zu kurz (mindestens 2 Zeichen)"]
+    assert german.on("price") == ["muss eine ganze Zahl sein"] && german.on("code") == ["has expired"]
+    assert c.translate(errors, "pt-br").on("title") == ["precisa de um título"]
+    assert errors.is_kind("name", "too_short") && !errors.is_kind("name", "blank")
+    assert errors.full_messages()[0] == "Title can't be blank"
+}

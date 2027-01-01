@@ -4,17 +4,19 @@ There are two sets of commands. `vein` writes code. Your app's own program serve
 
 ## `vein`
 
-### `vein new APP`
+### `vein new APP [--postgres]`
 
-Creates a project in the folder `APP`. The name must be `snake_case`. Run it outside any other Blood project: it refuses to nest one inside another.
+Creates a project in the folder `APP`, on SQLite or, with `--postgres`, on [PostgreSQL](deployment.md#postgresql). The name must be `snake_case`. Run it outside any other Blood project: it refuses to nest one inside another.
 
-### `vein g scaffold NAME [FIELD:TYPE ...]`
+### `vein g scaffold NAME [FIELD ...] [--uuid]`
 
 Writes a full REST resource. Run it, like every generator, in the project's top folder.
 
 ```sh
 vein g scaffold post title:str 'subtitle:str?' author:references
 ```
+
+A field is `name:type`. See [Field types](#field-types). With `--uuid`, records get a random UUID as their id in place of a number.
 
 | File | Change |
 |---|---|
@@ -25,7 +27,7 @@ vein g scaffold post title:str 'subtitle:str?' author:references
 | `routes.blood` | `r.resources("posts")` added |
 | `main.blood` | the controller added to the dispatch |
 
-### `vein g model NAME [FIELD:TYPE ...]`
+### `vein g model NAME [FIELD ...] [--uuid]`
 
 Only the model and its migration.
 
@@ -33,26 +35,41 @@ Only the model and its migration.
 
 A controller with one `GET` route per action. `vein g controller pages about contact` draws `GET /pages/about` and `GET /pages/contact`. The name is used as you write it, with no plural.
 
-### `vein g migration NAME "SQL"`
+### `vein g migration NAME ...`
 
-Adds a migration holding `SQL`. See [Migrations](migrations.md).
+```sh
+vein g migration add_slug_to_posts 'slug:str?:unique'
+vein g migration remove_slug_from_posts 'slug:str?'
+vein g migration fill_in_slugs "UPDATE posts SET slug = lower(title)" "SELECT 1"
+```
+
+The name says which table to add the fields to, or remove them from. Otherwise, give the SQL, and then the SQL that undoes it. See [Migrations](migrations.md).
 
 ### `vein version`, `vein help`
 
 ### Field types
 
-| Type | Also written | Blood | SQLite |
+| Type | Also written | Blood | SQL |
 |---|---|---|---|
 | `str` | `string`, `text` | `str` | `TEXT` |
-| `int` | `integer`, `i64` | `i64` | `INTEGER` |
-| `float` | `f64` | `f64` | `REAL` |
+| `int` | `integer`, `i64` | `i64` | `BIGINT` |
+| `float` | `f64` | `f64` | `DOUBLE PRECISION` |
 | `bool` | `boolean` | `bool` | `BOOLEAN` |
-| `references` | `belongs_to` | `i64` | `INTEGER`, with a foreign key and an index |
+| `decimal` | `numeric` | `vein.Decimal` | `NUMERIC(20, 4)` |
+| `date`, `time` | | `vein.Date`, `vein.Time` | `DATE`, `TIME` |
+| `datetime` | `timestamp` | `vein.DateTime` | `TIMESTAMPTZ` |
+| `uuid` | | `vein.Uuid` | `UUID` |
+| `json` | `jsonb` | `vein.Json` | `JSONB` |
+| `binary` | | `vein.Binary` | `BYTEA` |
+| `enum(draft,live)` | | an enum named after the model and field | a PostgreSQL enum |
+| `references` | `belongs_to` | `i64`, or `vein.Uuid` if the parent has one | the same, with a foreign key and an index |
 
+- **An array:** `'tags:str[]'` is a `vein.Array<str>`, and `TEXT[]`.
+- **Unique or indexed:** `email:str:unique` adds a unique index and the model's `unique()` rule, and `sku:str:index` an index.
 - End a type with `?` to make it optional: `Option<str>` in Blood, and a column that allows `NULL`. Quote it for your shell: `'subtitle:str?'`.
 - `author:references` creates `author_id`, pointing at the `authors` table. Create that table first.
 - Required `str` fields get a presence check.
-- Every table gets `id`, `created_at` and `updated_at`.
+- Every table gets `id`, `created_at` and `updated_at`, with an index on `created_at`.
 
 ### Names
 
@@ -81,7 +98,14 @@ After `blood build shop.main -o bin/shop`, use `bin/shop COMMAND`.
 | `server` | Serves the API. This is the default. It refuses to start while migrations are pending |
 | `routes` | Prints the route table |
 | `db:migrate` | Runs pending migrations |
+| `db:rollback [STEPS]`, `db:redo [STEPS]` | Undoes the last migrations. `redo` then runs them again |
+| `db:up VERSION`, `db:down VERSION` | Runs or undoes one migration |
+| `db:prepare` | Migrates, and seeds a database that was empty |
+| `db:seed` | Runs [your seed function](migrations.md#first-data) |
 | `db:status` | Lists every migration as `up` or `down` |
+| `db:version` | Prints the last migration's version |
+| `db:schema` | Prints the tables, columns, indexes and constraints |
+| `db:dump [FILE]`, `db:load FILE` | [Writes the schema as SQL](migrations.md#the-schema-as-it-is), and creates it from such a file |
 
 They exit with 0 on success, 1 on failure and 2 for an unknown command. Settings come from [environment variables](deployment.md#settings).
 

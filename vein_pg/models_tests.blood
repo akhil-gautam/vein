@@ -1,0 +1,278 @@
+/// ActiveRecord's behaviour on a real PostgreSQL. Each test has a schema of its own.
+namespace vein_pg.tests
+
+fn models() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("models_test")?
+    let ann = vein.create(vein_pg.author("  Ann "))?
+    assert ann.id == 1
+    assert ann.name == "Ann"
+    assert ann.created_at.micros > 0
+    assert vein.find<vein_pg.Author>(vein.key(ann.id))? == ann
+
+    // A key of the wrong kind is a record that isn't there.
+    assert try { let _ = vein.find<vein_pg.Author>(vein.key("abc"))?
+        false } catch { vein.Error.NotFound { .. } => true, e => fail e }
+    assert try { let _ = vein.find<vein_pg.Author>(vein.key("99999999999999999999"))?
+        false } catch { vein.Error.NotFound { .. } => true, e => fail e }
+    assert try { let _ = vein.find<vein_pg.Book>(vein.key(7i64))?
+        false } catch { vein.Error.NotFound { .. } => true, e => fail e }
+
+    // Only what changed is written.
+    let edited = ann.clone()
+    edited.name = "Anna"
+    assert vein.changed(ann, edited)? == ["name"]
+    let saved = vein.update(ann, edited)?
+    assert saved.name == "Anna"
+    assert saved.lock_version == 1
+
+    // `ann` is out of date now.
+    assert try { let _ = vein.save(ann)?
+        false } catch { vein.Error.Conflict { .. } => true, e => fail e }
+
+    // Unique, whatever the case.
+    edited = vein_pg.author("Other")
+    edited.email = ann.email.upper()
+    assert try { let _ = vein.create(edited)?
+        false } catch { vein.Error.Invalid { .. } => true, e => fail e }
+
+    vein.destroy<vein_pg.Author>(vein.key(ann.id))?
+    assert try { let _ = vein.destroy<vein_pg.Author>(vein.key(ann.id))?
+        false } catch { vein.Error.NotFound { .. } => true, e => fail e }
+}
+
+@tag("postgres")
+test "records are created, found, changed and destroyed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { models()? }
+    }
+}
+
+fn callbacks() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("callbacks_test")?
+    let ann = vein.create(vein_pg.author("Ann"))?
+    let ben = vein.create(vein_pg.author("Ben"))?
+    let b = vein.create(vein_pg.book(ann.id, "Ink", "9.50"))?
+    let _ = vein.create(vein_pg.book(ann.id, "Pen", "3.00"))?
+    assert vein.find<vein_pg.Author>(vein.key(ann.id))?.books_count == 2
+
+    // Moving a book moves the count.
+    let moved = b.clone()
+    moved.author_id = .Some(ben.id)
+    let _ = vein.update(b, moved)?
+    assert vein.find<vein_pg.Author>(vein.key(ann.id))?.books_count == 1
+    assert vein.find<vein_pg.Author>(vein.key(ben.id))?.books_count == 1
+
+    vein.destroy<vein_pg.Book>(vein.key(b.id))?
+    assert vein.find<vein_pg.Author>(vein.key(ben.id))?.books_count == 0
+    let notes: Vec<str> = sql.column<str>(sql"SELECT note FROM audits ORDER BY id")?
+    assert notes == ["created Ink", "created Pen", "destroyed Ink"]
+
+    // The callback's table is gone, so the book isn't stored either.
+    let _ = sql"DROP TABLE audits".exec()?
+    let lost: Option<vein_pg.Book> = try vein.create(vein_pg.book(ann.id, "Lost", "1"))
+    assert lost is .None
+    assert vein.from<vein_pg.Book>().count()? == 1
+    assert vein.find<vein_pg.Author>(vein.key(ann.id))?.books_count == 1
+
+    // An author takes their books along.
+    vein.destroy<vein_pg.Author>(vein.key(ann.id))?
+    assert vein.from<vein_pg.Book>().count()? == 0
+}
+
+@tag("postgres")
+test "callbacks, counters and dependents are all or nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { callbacks()? }
+    }
+}
+
+fn types() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("types_test")?
+    let ann = vein.create(vein_pg.author("Ann"))?
+    let b = vein_pg.book(ann.id, "Ink", "1234567.89")
+    b.status = .InPrint
+    b.tags = vein.Array.of(["a", "with \"quotes\"", "comma, brace}"])
+    let shelf = vein.Json.parse("{\"shelf\": {\"row\": 4}}") ?? vein.Json.empty()
+    b.meta = shelf.clone()
+    b.released_on = vein.Date.parse("2026-02-28")
+    let stored = vein.create(b)?
+    assert stored.price == b.price
+    assert stored.status == .InPrint
+    assert stored.tags == b.tags
+    assert stored.released_on == b.released_on
+    assert vein.find<vein_pg.Book>(vein.key(stored.id))? == stored
+    assert vein.from<vein_pg.Book>().where_contains("tags", vein.Array.of(["a"])).count()? == 1
+    assert vein.from<vein_pg.Book>().where_overlaps("tags", vein.Array.of(["a", "z"])).count()? == 1
+    assert vein.from<vein_pg.Book>().where_contains("meta", shelf).exists()?
+    assert !vein.from<vein_pg.Book>().where_eq("status", vein_pg.Status.Draft).exists()?
+}
+
+@tag("postgres")
+test "every column type survives the trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { types()? }
+    }
+}
+
+fn associations() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("associations_test")?
+    let ann = vein.create(vein_pg.author("Ann"))?
+    let ben = vein.create(vein_pg.author("Ben"))?
+    let ink = vein.create(vein_pg.book(ann.id, "Ink", "9.50"))?
+    let pen = vein.create(vein_pg.book(ann.id, "Pen", "3.00"))?
+    let art = vein.create(vein_pg.Topic { id: 0, name: "art" })?
+    let law = vein.create(vein_pg.Topic { id: 0, name: "law" })?
+    for (b, t) in [(ink.id, art.id), (ink.id, law.id), (pen.id, art.id)] { let _ = vein.create(vein_pg.Label { id: 0, book_id: b, topic_id: t })? }
+
+    assert vein.parent(ink, vein_pg.Book.author())? is .Some(a) && a.name == "Ann"
+    let titles: Vec<str> = vein.children(ann, vein_pg.Book.author())?.order("title").pluck("title")?
+    assert titles == ["Ink", "Pen"]
+    assert vein.children(ben, vein_pg.Book.author())?.count()? == 0
+
+    // has_many :through, both ways.
+    let labels = vein.children_of(vein.children(ann, vein_pg.Book.author())?, vein_pg.Label.book())
+    assert labels.count()? == 3
+    let topics = vein.parents_of(vein.children(ink, vein_pg.Label.book())?, vein_pg.Label.topic())
+    let names: Vec<str> = topics.order("name").pluck("name")?
+    assert names == ["art", "law"]
+
+    // One query for all parents, and one for all children.
+    let all = vein.from<vein_pg.Book>().order("title").all()?
+    let authors = vein.load_parents(all, vein_pg.Book.author())?
+    assert authors.of(all[1]) is .Some(a) && a.id == ann.id
+    let people = vein.from<vein_pg.Author>().order("name").all()?
+    let theirs = vein.load_children(people, vein_pg.Book.author(), vein.from<vein_pg.Book>().order("-title"))?
+    assert [b.title.clone() for b in theirs.of(people[0])] == ["Pen", "Ink"]
+    assert theirs.of(people[1]).is_empty()
+    // The same, but only so many for each. A filter on another table still counts.
+    let newest = vein.load_children(people, vein_pg.Book.author(), vein.from<vein_pg.Book>().order("-title"), 1)?
+    assert [b.title.clone() for b in newest.of(people[0])] == ["Pen"] && newest.of(people[1]).is_empty()
+    let named = vein.from<vein_pg.Book>().joins(vein_pg.Book.author()).where_eq("authors.name", "Ann").order("authors.name").order("title")
+    assert [b.title.clone() for b in vein.load_children(people, vein_pg.Book.author(), move named, 1)?.of(people[0])] == ["Ink"]
+    let words = vein.load_children(all, vein_pg.Label.book(), vein.from<vein_pg.Label>(), 1)?
+    assert words.of(all[0]).len() == 1 && words.of(all[1]).len() == 1
+    assert vein.load_children(people, vein_pg.Book.author(), vein.from<vein_pg.Book>(), 0)?.of(people[0]).is_empty()
+    let unclear: Option<vein.Children<vein_pg.Book, vein_pg.Author>> = try vein.load_children(people, vein_pg.Book.author(), vein.from<vein_pg.Book>().distinct(), 1)
+    assert unclear is .None
+
+    // Joins.
+    let cheap = vein.from<vein_pg.Author>().joins_children(vein_pg.Book.author()).where_lt("books.price", 5i64)
+    assert cheap.distinct().count()? == 1
+    let lonely: Vec<str> = vein.from<vein_pg.Author>().without_children(vein_pg.Book.author()).pluck("name")?
+    assert lonely == ["Ben"]
+    assert vein.from<vein_pg.Author>().with_children(vein_pg.Book.author()).count()? == 1
+    assert vein.from<vein_pg.Book>().joins(vein_pg.Book.author()).where_eq("authors.name", "Ann").count()? == 2
+
+    // Polymorphic: the same functions.
+    let review = vein.create(vein_pg.Review { id: 0, subject_type: "Book", subject_id: "${ink.id}", stars: 5 })?
+    assert vein.children(ink, vein_pg.Review.book())?.count()? == 1
+    assert vein.parent(review, vein_pg.Review.book())? is .Some(b) && b.title == "Ink"
+    assert vein.parent(review, vein_pg.Review.author())? is .None
+    assert vein.from<vein_pg.Book>().joins_children(vein_pg.Review.book()).count()? == 1
+    assert vein.children_of(vein.from<vein_pg.Book>(), vein_pg.Review.book()).count()? == 1
+}
+
+@tag("postgres")
+test "associations load, join and go through each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { associations()? }
+    }
+}
+
+fn queries() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("queries_test")?
+    let ann = vein.create(vein_pg.author("Ann"))?
+    let drafts = [vein_pg.book(ann.id, "Ant", "1"), vein_pg.book(ann.id, "Bee", "2"), vein_pg.book(ann.id, "Cat", "3"), vein_pg.book(ann.id, "100%", "4")]
+    drafts[2].status = .SoldOut
+    let stored = vein.insert_all(drafts)?
+    assert stored.len() == 4
+    let books = vein.from<vein_pg.Book>()
+
+    let two: Vec<str> = books.clone().where_in("title", ["Ant", "Bee", "Nobody"]).order("-title").pluck("title")?
+    assert two == ["Bee", "Ant"]
+    let none: Vec<str> = []
+    assert books.clone().where_in("title", none).count()? == 0
+    assert books.clone().where_not_in("title", ["Ant"]).count()? == 3
+    assert books.clone().where_between("price", 2i64, 3i64).count()? == 2
+    assert books.clone().where_null("released_on").count()? == 4
+    assert books.clone().where_contains_text("title", "0%").count()? == 1
+    assert books.clone().where_starts_with("title", "A").count()? == 1
+    assert books.clone().where_matches("title", "bees or cats", "english").count()? == 2
+    assert books.clone().where_eq("title", "Ant").or(vein.from<vein_pg.Book>().where_eq("title", "Cat")).count()? == 2
+    assert books.clone().where_eq("title", "Ant").invert().count()? == 3
+    assert books.clone().none().count()? == 0
+    assert books.clone().order("title").last()? is .Some(b) && b.title == "Cat"
+    assert books.clone().order("title").offset(1).limit(2).pluck<vein_pg.Book, str>("title")? == ["Ant", "Bee"]
+    assert books.clone().in_order_of("title", ["Cat", "Ant"]).limit(2).pluck<vein_pg.Book, str>("title")? == ["Cat", "Ant"]
+    assert try { let _ = books.clone().sole()?
+        false } catch { vein.Error.Conflict { .. } => true, e => fail e }
+    assert books.clone().where_eq("title", "Bee").sole()?.title == "Bee"
+
+    let total: Option<vein.Decimal> = books.sum("price")?
+    assert total == vein.Decimal.parse("10")
+    let most: Option<vein.Decimal> = books.maximum("price")?
+    assert most == vein.Decimal.parse("4")
+    assert books.count_distinct("status")? == 2
+    let tally: Vec<(vein_pg.Status, i64)> = books.tally("status")?
+    assert tally == [(vein_pg.Status.Draft, 3i64), (vein_pg.Status.SoldOut, 1i64)]
+    let busy: Vec<i64> = vein.from<vein_pg.Book>().group("author_id").having(sql"count(*) > 3").pluck("author_id")?
+    assert busy == [ann.id]
+    let newest = vein.from<vein_pg.Book>().distinct_on("author_id").order("author_id").order("-title").all()?
+    assert newest.len() == 1 && newest[0].title == "Cat"
+
+    let a = vein.from<vein_pg.Book>().where_in("title", ["Ant", "Bee"])
+    let b = vein.from<vein_pg.Book>().where_in("title", ["Bee", "Cat"])
+    assert a.intersect(b).pluck<vein_pg.Book, str>("title")? == ["Bee"]
+    assert a.except(b).pluck<vein_pg.Book, str>("title")? == ["Ant"]
+    let recent = vein.from<vein_pg.Book>().with("cheap", sql"SELECT id FROM books WHERE price < 2").where(sql"books.id IN (SELECT id FROM cheap)")
+    assert recent.count()? == 1
+
+    let seen: u64 = 0
+    let batches = vein.from<vein_pg.Book>().batches(3)
+    while batches.next()? is .Some(rows) { seen += rows.len() }
+    assert seen == 4
+
+    assert books.clone().where_eq("title", "Ant").explain()?.contains("Scan")
+    assert books.to_sql()?.starts_with("SELECT")
+}
+
+@tag("postgres")
+test "the query interface" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { queries()? }
+    }
+}
+
+fn bulk() needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein_pg.prepare("bulk_test")?
+    let topics = [vein_pg.Topic { id: 0, name: "t$n" } for n in 0i64..20_000]
+    assert vein.insert_all(topics)?.len() == 20_000
+    assert vein.from<vein_pg.Topic>().count()? == 20_000
+
+    let again = [vein_pg.Topic { id: 0, name: "t1" }, vein_pg.Topic { id: 0, name: "new" }]
+    assert vein.upsert_all(again, vein.Conflicts {})?.len() == 1
+    assert (try vein.insert_all(again)) is .Err(sql.Error.UniqueViolation)
+    assert vein.upsert_all(again, vein.Conflicts { unique_by: ["name"], update: ["name"] })?.len() == 2
+
+    let first = vein.from<vein_pg.Topic>().where_lte("id", 10i64)
+    assert first.update_all(sql"name = name || '!'")? == 10
+    assert vein.from<vein_pg.Topic>().order("id").limit(5).delete_all()? == 5
+    assert vein.destroy_all(vein.from<vein_pg.Topic>().where_lte("id", 10i64))? == 5
+    let wanted = vein.from<vein_pg.Topic>().where_eq("name", "one")
+    let one = vein.find_or_create(wanted, vein_pg.Topic { id: 0, name: "one" })?
+    assert vein.find_or_create(wanted, vein_pg.Topic { id: 0, name: "one" })? == one
+
+    let ann = vein.create(vein_pg.author("Ann"))?
+    assert vein.increment<vein_pg.Author>(vein.key(ann.id), "books_count", 5)?.books_count == 5
+    vein.reset_count(vein.key(ann.id), vein_pg.Book.author(), "books_count")?
+    let touched = vein.touch<vein_pg.Author>(vein.key(ann.id))?
+    assert touched.books_count == 0
+    assert touched.updated_at > ann.updated_at
+}
+
+@tag("postgres")
+test "many rows change at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { vein.PatientNet, sql.pg.Open(vein_pg.pool()?) } { bulk()? }
+    }
+}

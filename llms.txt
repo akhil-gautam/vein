@@ -1,6 +1,6 @@
 # Vein
 
-> A Rails-like framework for JSON REST APIs in Blood, a pre-alpha compiled language. Resourceful routes, models with validations, migrations, generators and request tests, on SQLite.
+> A Rails-like framework for JSON REST APIs in Blood, a pre-alpha compiled language. Resourceful routes, models with validations, migrations, generators and request tests, on SQLite or PostgreSQL.
 
 To build an app with Vein, read the API reference below: it is complete and written for agents. To change Vein itself, read AGENTS.md.
 
@@ -14,16 +14,23 @@ To build an app with Vein, read the API reference below: it is complete and writ
 - [Command line](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/cli.md): `vein` and an app's own commands
 - [Routing](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/routing.md): resources, namespaces, nesting
 - [Controllers](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/controllers.md): parameters, responses, pagination, access tokens
-- [Models](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/models.md): fields, permitted attributes, validations, transactions
-- [Queries](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/queries.md): filters, scopes, raw SQL
+- [Models](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/models.md): writing records, callbacks, transactions, locking
+- [Validations](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/validations.md): checks and uniqueness
+- [Associations](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/associations.md): parents, children, through, polymorphic, avoiding N+1
+- [Queries](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/queries.md): filters, grouping, batches, scopes, raw SQL
 - [Migrations](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/migrations.md): changing the schema
+- [Column types](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/types.md): dates, decimals, UUIDs, JSON, arrays, ranges, enums
+- [Encryption and passwords](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/encryption.md): encrypted columns, hashed passwords
+- [Several databases](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/databases.md): replicas, a second database, shards
 - [Errors](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/errors.md): statuses and response bodies
 - [Middleware](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/middleware.md): request log, CORS, custom layers
 - [Testing](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/testing.md): request tests
+- [Performance](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/performance.md): what to check before heavy traffic
 - [Deployment](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/deployment.md): settings, building, running
 
 ## Optional
 
 - [Vein for Rails developers](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/rails.md)
+- [ActiveRecord, section by section](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/activerecord.md): where each feature is, or that it is missing
 - [How Vein works](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/architecture.md)
 - [Working on Vein](https://raw.githubusercontent.com/akhil-gautam/vein/main/AGENTS.md)

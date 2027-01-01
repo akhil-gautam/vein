@@ -4,7 +4,7 @@ Bug reports, fixes and ideas are welcome. For anything large, open an issue firs
 
 ## Set up
 
-You need Blood 0.0.28, git and curl. On macOS, you also need the Xcode Command Line Tools.
+You need Blood 0.0.30, git and curl. On macOS, you also need the Xcode Command Line Tools, and on Linux Clang 18 or newer.
 
 ```sh
 git clone https://github.com/akhil-gautam/vein.git

@@ -2,7 +2,7 @@
 namespace blog.comments
 
 test "comments are listed, and one without its parent is refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         assert vein.request(.Get, "/comments").header("X-Total-Count") == .Some("0")
         let orphan = vein.request(.Post, "/comments", body: r#"{"comment":{"post_id":1,"author":"example","body":"example","rating":1}}"#)
         assert orphan.status == 409

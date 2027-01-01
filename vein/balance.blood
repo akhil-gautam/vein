@@ -1,0 +1,100 @@
+/// Spreads connections evenly over the workers of a process.
+///
+/// The workers accept from one listener, and whoever wakes first may take a whole burst. Each connection
+/// then stays with its worker, so without this some clients wait behind many others while another worker
+/// idles.
+namespace vein
+
+/// How long a worker with more than its share leaves a new connection to the others. They may all be
+/// busy, so then it takes one after all.
+priv const YIELD_NS: u64 = 1_000_000
+
+/// How many connections all workers of the process have together.
+priv shareable service Connections {
+    fn open() -> i64
+    fn change(by: i64)
+}
+
+priv layer CountedConnections: Connections {
+    let count: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn open() -> i64 { count.load(.Relaxed) }
+    fn change(by: i64) { let _ = count.fetch_add(by, .Relaxed) }
+}
+
+/// The network of one of `workers`: it accepts only while it has no more connections than the average.
+priv layer FairNet(workers: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock, Connections } {
+    let mine: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    let since: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if mine.load(.Relaxed) > Connections.open() / workers.to_i64() {
+            let now = std.sys.Clock.now()
+            // A pause means that somebody took the last one.
+            if now.saturating_sub(last.load(.Relaxed)) > YIELD_NS { since.store(now, .Relaxed) }
+            last.store(now, .Relaxed)
+            if now.saturating_sub(since.load(.Relaxed)) < YIELD_NS { fail std.sys.io_of(std.os.EAGAIN, "") }
+            // One, and then the others get another chance.
+            since.store(now, .Relaxed)
+        }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let _ = mine.fetch_add(1, .Relaxed)
+        Connections.change(1)
+        fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = mine.fetch_sub(1, .Relaxed)
+        Connections.change(-1)
+        std.sys.Net.close(move fd)?
+    }
+
+    ..
+}
+
+/// A descriptor that no system knows, for tests.
+priv fn pretend(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.io_of(std.os.EBADF, "") }
+    fd
+}
+
+/// Connections waiting to be accepted, as descriptors that were never opened.
+priv layer Waiting: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { pretend(1)? }
+    fn close(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+    ..
+}
+
+/// Whether this worker takes a connection that waits.
+priv fn takes() -> bool needs { std.sys.Net } {
+    let .Some(listener) = std.os.Fd.virtual(2) else { return false }
+    defer { let _ = std.os.into_raw(move listener) }
+    try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let _ = std.os.into_raw(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "a worker with more than its share lets the others go first, but not for ever" {
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, Waiting, CountedConnections } {
+        provide { FairNet(2) } {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert takes()
+            // Nobody else has any.
+            assert !takes() && !takes()
+            // The other worker takes one, and it's even again.
+            Connections.change(1)
+            assert takes() && Connections.open() == 3
+            assert !takes()
+            std.sys.Clock.Test.advance(std.time.nanos(1_500_000))
+            assert !takes()
+            std.sys.Clock.Test.advance(std.time.nanos(750_000))
+            assert !takes()
+            std.sys.Clock.Test.advance(std.time.nanos(750_000))
+            assert takes() && !takes()
+        }
+    }
+}

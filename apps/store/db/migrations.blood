@@ -1,31 +1,28 @@
 /// Schema changes, oldest first. Never edit one that has run: add another.
 namespace store
 
-pub fn migrations() -> Vec<sql.Migration> {
+pub fn migrations() -> Vec<vein.Migration> {
     [
-        sql.Migration { version: 20270101000000, name: "create_products", up: r##"
-CREATE TABLE "products" (
-    id INTEGER PRIMARY KEY,
-    "sku" TEXT NOT NULL UNIQUE,
-    "name" TEXT NOT NULL,
-    "price_cents" INTEGER NOT NULL,
-    "stock" INTEGER NOT NULL,
-    "archived" BOOLEAN NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-"## },
-        sql.Migration { version: 20270101000001, name: "create_orders", up: r##"
-CREATE TABLE "orders" (
-    id INTEGER PRIMARY KEY,
-    "product_id" INTEGER NOT NULL REFERENCES "products"(id),
-    "email" TEXT NOT NULL,
-    "quantity" INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX "index_orders_on_product_id" ON "orders"("product_id");
-"## },
+        vein.migration(20270101000000, "create_products", [
+            vein.create_table("products", [
+                vein.id(),
+                vein.column("sku", .Text).unique(),
+                vein.column("name", .Text),
+                vein.column("price_cents", .Int).check("price_cents >= 0"),
+                vein.column("stock", .Int).check("stock >= 0"),
+                vein.column("archived", .Bool).default("false"),
+                vein.timestamps(),
+            ]),
+        ]),
+        vein.migration(20270101000001, "create_orders", [
+            vein.create_table("orders", [
+                vein.id(),
+                vein.references("product_id", "products"),
+                vein.column("email", .Text),
+                vein.column("quantity", .Int),
+                vein.timestamps(),
+            ]),
+        ]),
         // vein:migrations
     ]
 }

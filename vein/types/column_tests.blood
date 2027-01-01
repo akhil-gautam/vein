@@ -1,0 +1,17 @@
+/// The derives behind column types.
+namespace vein.tests
+
+@derive(Copy, Eq, vein.Enum)
+pub enum Status { Draft, InReview, Published }
+
+test "an enum is its names in snake case" {
+    assert vein.Enum.names<Status>() == ["draft", "in_review", "published"]
+    assert std.json.encode(Status.InReview) == "\"in_review\""
+    assert std.json.decode<Status>("\"published\"")? == .Published
+    let bad: Option<Status> = try std.json.decode<Status>("\"gone\"")
+    assert bad is .None
+    assert vein.Attr.expected<Status>() == "one of draft, in_review, published"
+    let back: Status = sql.FromVal.from_val(sql.text("draft"))?
+    assert back == .Draft
+    assert "$back" == "draft"
+}

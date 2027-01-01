@@ -17,7 +17,7 @@ pub layer App(admin_token: str): vein.Application needs { sql.Db, std.sys.Clock 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let path = vein.env("DATABASE_PATH", "store.db")
         let admin_token = vein.env("ADMIN_TOKEN", "")
         let cors = http.CorsConfig {
@@ -26,8 +26,8 @@ pub fn main() -> u8 {
         }
         try {
             provide {
-                std.Log.Null, log.Stderr(format: .Auto),
-                sql.sqlite.Open(path, .{}),
+                vein.Log(.{}),
+                sql.sqlite.Open(path, readers: vein.workers()),
                 App(admin_token), vein.Rack, NoStore, vein.Cors(move cors), vein.RequestLog,
             } {
                 vein.run(migrations(), vein.Config { port: 4000 })

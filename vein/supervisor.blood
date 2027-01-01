@@ -1,0 +1,163 @@
+/// Runs the server as several processes and restarts the ones that crash. In Blood a trap, such as an
+/// integer overflow or an index past the end, ends the whole process: with a supervisor it costs the
+/// requests of one process, not the site.
+namespace vein
+
+/// How long a process has to live before its end counts as a crash, not as a failure to start.
+priv const STARTED_NS: u64 = 1_000_000_000
+
+/// Failures to start in a row after which the supervisor gives up.
+priv const MAX_FAILED_STARTS: u64 = 8
+
+/// How long a replacement has to run before the process it replaces is stopped.
+priv const PROVING_NS: u64 = 500_000_000
+
+/// How often a slot looks at its process and at what the supervisor wants.
+priv const LOOK_NS: u64 = 50_000_000
+
+/// What the slots, each on a thread of its own, share.
+priv struct Slots {
+    program: str,
+    args: Vec<str>,
+    drain_ns: u64,
+    /// Set once: stop every process.
+    stop: std.sync.Atomic<bool>,
+    /// Set when a process kept failing to start.
+    gave_up: std.sync.Atomic<bool>,
+    /// The slot whose turn it is to replace its process, or the number of slots when none is.
+    turn: std.sync.Atomic<u64>,
+}
+
+/// Keeps `n` copies of `server` running until SIGINT or SIGTERM. SIGHUP replaces them one at a time
+/// with the program now at the same path. Returns whether it ended because it was asked to.
+priv fn supervise(n: u64, drain_ms: u64) -> bool
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let slots = Slots {
+        program: std.sys.Process.self_path()?,
+        args: ["server", SUPERVISED, "${std.sys.Process.pid()}"],
+        // A little longer than the process itself allows.
+        drain_ns: (drain_ms + 2000) * 1_000_000,
+        stop: std.sync.Atomic.new<bool>(false),
+        gave_up: std.sync.Atomic.new<bool>(false),
+        turn: std.sync.Atomic.new<u64>(n),
+    }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..n {
+            let slot: std.tasks.Task<(), std.tasks.NoError> = fork { keep_running(slots, i) }
+            tasks.push_linear(move slot)
+        }
+        while !slots.stop.load(.Acquire) {
+            let got: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(LOOK_NS)) ?? .None
+            match got {
+                .Some(.Hup) => {
+                    std.sys.Stdio.eprintln("Replacing $n process(es)")
+                    slots.turn.store(0, .Release)
+                },
+                .Some(_) => slots.stop.store(true, .Release),
+                .None => (),
+            }
+        }
+        for slot in move tasks { slot.join_ok() }
+    }
+    !slots.gave_up.load(.Acquire)
+}
+
+/// Keeps one process running in slot `i`.
+priv fn keep_running(slots: Slots, i: u64) needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let failed_starts: u64 = 0
+    while !slots.stop.load(.Acquire) {
+        let began = std.sys.Clock.now()
+        let end: str = match move (try start(slots)) {
+            .Ok(child) => watch(slots, i, move child),
+            .Err(e) => std.text.show(e.kind),
+        }
+        if slots.stop.load(.Acquire) { return }
+        std.sys.Stdio.eprintln("error: server process ${i + 1} ended ($end), restarting it")
+        failed_starts = if std.sys.Clock.now() - began < STARTED_NS { failed_starts + 1 } else { 0 }
+        if failed_starts >= MAX_FAILED_STARTS {
+            std.sys.Stdio.eprintln("error: server process ${i + 1} failed to start $failed_starts times in a row, stopping")
+            slots.gave_up.store(true, .Release)
+            slots.stop.store(true, .Release)
+            return
+        }
+        // At once after a crash; 100 ms, 200 ms, 400 ms and so on while it can't even start.
+        if failed_starts > 0 { pause(slots, 50_000_000 << failed_starts) }
+    }
+}
+
+/// Waits `ns`, or until the supervisor stops.
+priv fn pause(slots: Slots, ns: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until && !slots.stop.load(.Acquire) {
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+}
+
+priv fn start(slots: Slots) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(slots.program)
+    command.args = slots.args.clone()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(command, options)?
+}
+
+/// Follows `child` until it ends or the supervisor stops, and says how it ended.
+priv fn watch(slots: Slots, i: u64, move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let current = move child
+    loop {
+        let ended: Option<std.sys.Exit> = current.wait_within(LOOK_NS) ?? .Some(.Unknown)
+        if ended is .Some(exit) {
+            current.abort()
+            return exit_text(exit)
+        }
+        if slots.stop.load(.Acquire) {
+            stop_child(slots, move current)
+            return "stopped"
+        }
+        if slots.turn.load(.Acquire) == i {
+            current = replace(slots, i, move current)
+            slots.turn.store(i + 1, .Release)
+        }
+    }
+}
+
+/// Starts a new process next to `old`, and stops `old` once the new one has proved it can run. If it
+/// can't, `old` stays.
+priv fn replace(slots: Slots, i: u64, move old: std.sys.IoChild) -> std.sys.IoChild needs { std.sys.Process, std.sys.Stdio } {
+    match move (try start(slots)) {
+        .Ok(new) => {
+            let ended: Option<std.sys.Exit> = new.wait_within(PROVING_NS) ?? .Some(.Unknown)
+            if ended is .Some(exit) {
+                std.sys.Stdio.eprintln("error: the replacement for server process ${i + 1} ended (${exit_text(exit)}), keeping the old one")
+                new.abort()
+                return move old
+            }
+            stop_child(slots, move old)
+            move new
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: can't replace server process ${i + 1}: ${std.text.show(e.kind)}")
+            move old
+        },
+    }
+}
+
+/// Asks `child` to finish its requests, and ends it if it takes too long.
+priv fn stop_child(slots: Slots, move child: std.sys.IoChild) needs { std.sys.Process } {
+    // It may have ended by itself, which is just as good.
+    std.sys.Process.kill(child.pid().to_u64(), 15) ?? ()
+    let _ended: Option<std.sys.Exit> = child.wait_within(slots.drain_ns) ?? .None
+    child.abort()
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown reason",
+    }
+}

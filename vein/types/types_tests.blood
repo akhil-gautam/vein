@@ -1,0 +1,129 @@
+/// Column types: what each reads, writes and refuses.
+namespace vein.tests
+
+/// What a column holding `text` decodes to, and back.
+fn through<T: vein.Scalar>(text: str) -> str {
+    match vein.Scalar.read<T>(text) { .Some(x) => vein.Scalar.write(x), .None => "refused" }
+}
+
+fn rounded(text: str, places: u64) -> str { "${(vein.Decimal.parse(text) ?? vein.Decimal.zero()).round(places)}" }
+
+test "decimals stay exact" {
+    assert through<vein.Decimal>("12.50") == "12.50"
+    assert through<vein.Decimal>("1.5e3") == "1500"
+    assert through<vein.Decimal>("-0.001") == "-0.001"
+    for bad in ["", ".", "1.", "1,5", "NaN", "Infinity", "1e9999", "--1", "0x10"] { assert through<vein.Decimal>(bad) == "refused" }
+    let .Some(price) = vein.Decimal.parse("0.1") else { assert false; return }
+    let .Some(other) = vein.Decimal.parse("0.2") else { assert false; return }
+    assert "${price.add(other)}" == "0.3"
+    assert "${price.sub(other)}" == "-0.1"
+    assert "${price.mul(other)}" == "0.02"
+    assert vein.Decimal.parse("1.5") == vein.Decimal.parse("1.50")
+    assert price < other
+    assert "${vein.Decimal.from_cents(-5)}" == "-0.05"
+    assert rounded("2.345", 2) == "2.35"
+    assert rounded("-2.345", 2) == "-2.35"
+    assert rounded("2.344", 2) == "2.34"
+    assert rounded("2", 2) == "2.00"
+}
+
+test "times read every offset and write UTC" {
+    assert through<vein.DateTime>("2026-12-31 17:20:54.4+05:30") == "2026-12-31T11:50:54.400000Z"
+    assert through<vein.DateTime>("2026-12-31T17:20:54Z") == "2026-12-31T17:20:54.000000Z"
+    assert through<vein.DateTime>("2026-12-31 17:20:54.123456") == "2026-12-31T17:20:54.123456Z"
+    assert through<vein.DateTime>("1969-12-31 23:59:59.999999+00") == "1969-12-31T23:59:59.999999Z"
+    assert through<vein.DateTime>("2026-01-01 01:00:00+02") == "2025-12-31T23:00:00.000000Z"
+    assert through<vein.DateTime>("infinity") == "infinity"
+    for bad in ["", "2026-02-30 00:00:00", "2026-13-01 00:00:00", "2026-12-31", "2026-12-31 25:00:00", "2026-12-31 10:00:00+5"] {
+        assert through<vein.DateTime>(bad) == "refused"
+    }
+    assert std.json.decode<vein.DateTime>("\"2026-12-31T17:20:54Z\"")?.date() == (vein.Date.of(2026, 12, 31) ?? vein.Date { days: 0 })
+}
+
+test "dates, times of day and intervals" {
+    assert through<vein.Date>("2024-02-29") == "2024-02-29"
+    assert through<vein.Date>("2023-02-29") == "refused"
+    assert through<vein.Time>("17:20") == "17:20:00"
+    assert through<vein.Time>("17:20:54.400") == "17:20:54.4"
+    assert through<vein.Time>("24:00:00") == "24:00:00"
+    assert through<vein.Time>("24:00:01") == "refused"
+    assert through<vein.Interval>("1 year 2 mons -3 days +04:05:06.789") == "P1Y2M-3DT4H5M6.789S"
+    assert through<vein.Interval>("-00:00:01.5") == "PT-1.5S"
+    assert through<vein.Interval>("00:00:00") == "PT0S"
+    assert through<vein.Interval>("P2W") == "P14D"
+    for bad in ["P", "PT", "P1", "P1H", "PT1D", "P1.5D", "1 fortnight"] { assert through<vein.Interval>(bad) == "refused" }
+}
+
+test "arrays keep quotes, commas, braces and NULL" {
+    let words = vein.Array.of(["a", "b c", "", "NULL", "x\"y\\z", "{1,2}"])
+    let text = "$words"
+    assert text == r#"{"a","b c","","NULL","x\"y\\z","{1,2}"}"#
+    assert sql.FromVal.from_val<vein.Array<str>>(sql.text(text))? == words
+    assert sql.FromVal.from_val<vein.Array<str>>(sql.text("{a,b}"))? == vein.Array.of(["a", "b"])
+    assert sql.FromVal.from_val<vein.Array<i64>>(sql.text("{}"))? == vein.Array.empty<i64>()
+    let holes = sql.FromVal.from_val<vein.Array<Option<i64>>>(sql.text("{1,NULL,3}"))?
+    assert std.json.encode(holes) == "[1,null,3]"
+    let grid = sql.FromVal.from_val<vein.Array<vein.Array<i64>>>(sql.text("{{1,2},{3,4}}"))?
+    assert std.json.encode(grid) == "[[1,2],[3,4]]"
+    assert "$grid" == r#"{{"1","2"},{"3","4"}}"#
+    for bad in ["", "{", "{a", "a}", "{1}}", "{\"a}"] {
+        let got: Option<vein.Array<str>> = try sql.FromVal.from_val<vein.Array<str>>(sql.text(bad))
+        assert got is .None
+    }
+}
+
+test "ranges keep their bounds" {
+    let days = sql.FromVal.from_val<vein.Range<vein.Date>>(sql.text("[2026-01-01,2026-02-01)"))?
+    assert days.includes_lower && !days.includes_upper
+    assert "$days" == r#"["2026-01-01","2026-02-01")"#
+    let open = sql.FromVal.from_val<vein.Range<i64>>(sql.text("(,5]"))?
+    assert open.lower is .None && open.includes_upper
+    let times = sql.FromVal.from_val<vein.Range<vein.DateTime>>(sql.text(r#"["2026-01-01 00:00:00","2026-01-02 00:00:00")"#))?
+    assert times.upper is .Some
+    assert sql.FromVal.from_val<vein.Range<i64>>(sql.text("empty"))?.empty
+    for bad in ["", "[1,2", "1,2)", "[a,b)", "[1;2)"] {
+        let got: Option<vein.Range<i64>> = try sql.FromVal.from_val<vein.Range<i64>>(sql.text(bad))
+        assert got is .None
+    }
+}
+
+test "json documents, binary data, hstore and uuids" {
+    let settings = vein.Json.parse(r#"{"theme":"dark","size":3}"#) ?? vein.Json.empty()
+    let theme: Option<str> = settings.get("theme")
+    assert theme == .Some("dark")
+    settings.set("size", 4i64)
+    let size: Option<i64> = settings.get("size")
+    assert size == .Some(4)
+    assert std.json.encode(settings) == r#"{"theme":"dark","size":4}"#
+    assert vein.Json.parse("{") is .None
+
+    let data = vein.Binary { bytes: [0, 255, 16] }
+    assert std.json.encode(data) == "\"AP8Q\""
+    assert sql.FromVal.from_val<vein.Binary>(sql.bytes([0u8, 255u8, 16u8]))? == data
+    assert std.json.decode<vein.Binary>("\"AP8Q\"")? == data
+
+    let tags = vein.Scalar.read<vein.Hstore>(r#""a"=>"1", "b c"=>NULL, "q"=>"\"x\"""#) ?? vein.Hstore { pairs: [] }
+    assert std.json.encode(tags) == r#"{"a":"1","b c":null,"q":"\"x\""}"#
+    assert vein.Scalar.read<vein.Hstore>(vein.Scalar.write(tags)) == .Some(tags)
+
+    let id = "0198c3f2-9a1b-7c3d-8e4f-112233445566"
+    assert through<vein.Uuid>(id) == id
+    assert through<vein.Uuid>("7") == "refused"
+}
+
+test "dates and times are the same in JSON as in text" {
+    let days: Vec<i64> = [-719_162, -719_163, -1, 0, 58, 59, 20_819, 2_932_896, 2_932_897, std.i64.MAX / 86_400_000_000]
+    for d in days {
+        let date = vein.Date { days: d }
+        assert std.json.encode(date) == "\"$date\""
+        for m in [0i64, 1, 86_399_999_999, 62_010_400_106] {
+            let t = vein.DateTime { micros: (d * 86_400_000_000).saturating_add(m) }
+            assert std.json.encode(t) == "\"$t\""
+            // Long enough to be written in two passes.
+            let many: Vec<vein.DateTime> = [t, t, t, t, t, t, t, t, t, t, t]
+            assert std.json.encode(many) == "[${std.text.join(["\"$x\"" for x in many], ",")}]"
+        }
+    }
+    assert std.json.encode(vein.DateTime { micros: std.i64.MAX }) == "\"infinity\""
+    assert std.json.encode(vein.Date { days: 0 }) == "\"1970-01-01\"" && std.json.encode(vein.Uuid.nil()) == "\"${vein.Uuid.nil()}\""
+}

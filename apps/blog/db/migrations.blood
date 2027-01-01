@@ -1,31 +1,30 @@
 /// Schema changes, oldest first. Never edit one that has run: add another.
 namespace blog
 
-pub fn migrations() -> Vec<sql.Migration> {
+pub fn migrations() -> Vec<vein.Migration> {
     [
-        sql.Migration { version: 20261231141707, name: "create_posts", up: r##"
-CREATE TABLE "posts" (
-    id INTEGER PRIMARY KEY,
-    "title" TEXT NOT NULL,
-    "body" TEXT NOT NULL,
-    "subtitle" TEXT,
-    "published" BOOLEAN NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-"## },
-        sql.Migration { version: 20261231141708, name: "create_comments", up: r##"
-CREATE TABLE "comments" (
-    id INTEGER PRIMARY KEY,
-    "post_id" INTEGER NOT NULL REFERENCES "posts"(id),
-    "author" TEXT NOT NULL,
-    "body" TEXT NOT NULL,
-    "rating" INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX "index_comments_on_post_id" ON "comments"("post_id");
-"## },
+        vein.migration(20261231141707, "create_posts", [
+            vein.create_table("posts", [
+                vein.id(),
+                vein.column("title", .Text),
+                vein.column("body", .Text),
+                vein.column("subtitle", .Text).optional(),
+                vein.column("published", .Bool),
+                vein.timestamps(),
+            ]),
+            vein.add_index(vein.index("posts", ["created_at"])),
+        ]),
+        vein.migration(20261231141708, "create_comments", [
+            vein.create_table("comments", [
+                vein.id(),
+                vein.references("post_id", "posts"),
+                vein.column("author", .Text),
+                vein.column("body", .Text),
+                vein.column("rating", .Int),
+                vein.timestamps(),
+            ]),
+            vein.add_index(vein.index("comments", ["created_at"])),
+        ]),
         // vein:migrations
     ]
 }

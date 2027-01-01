@@ -1,0 +1,29 @@
+/// What only PostgreSQL has: advisory locks, notifications and stored views.
+namespace vein
+
+/// Waits for the lock called `name` and holds it until the transaction ends, so that work no row stands
+/// for happens once at a time: Rails' `with_advisory_lock`. Call it in a transaction. SQLite has one
+/// writer at a time anyway, so there it does nothing.
+pub fn advisory_lock(name: str) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return }
+    let _ = sql"SELECT pg_advisory_xact_lock(hashtextextended($name, 0))::text".scalar<str>()?
+}
+
+/// Like `advisory_lock`, but returns false at once when someone else holds the lock.
+pub fn try_advisory_lock(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return true }
+    sql"SELECT pg_try_advisory_xact_lock(hashtextextended($name, 0))".scalar<bool>()?
+}
+
+/// A `NOTIFY`, which PostgreSQL sends when the transaction commits and not at all if it rolls back.
+/// Return it from a callback to tell a worker what was saved, where Rails uses `after_commit`:
+///
+///     fn after_create(order: Order) -> vein.Effects { vein.Effects.of([vein.notify("orders", "${order.id}")]) }
+pub fn notify(channel: str, payload: str) -> sql.Query { sql"SELECT pg_notify($channel, $payload)" }
+
+/// Fills a materialized view again. `concurrently` lets others read it meanwhile, and takes a unique
+/// index on the view.
+pub fn refresh_view(name: str, concurrently: bool = false) needs { sql.Db } fails { sql.Error } {
+    let how: sql.Query = if concurrently { sql"CONCURRENTLY " } else { sql"" }
+    let _ = sql"REFRESH MATERIALIZED VIEW $how${sql.ident(name)}".with_prepare(.Never).exec()?
+}

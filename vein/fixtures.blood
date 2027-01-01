@@ -1,0 +1,160 @@
+/// Records for tests, written as JSON and named by labels: Rails' fixtures.
+namespace vein
+
+/// Inserts records, by table and label, and returns how many:
+///
+///     vein.load_fixtures(r#"{
+///         "authors": {"ann": {"name": "Ann"}},
+///         "books": {"ink": {"author": "ann", "title": "Ink"}}
+///     }"#)?
+///
+/// The label decides the id, so it's always the same: see [[fixture_id]] and [[fixture_uuid]]. In a key of
+/// several columns, each that isn't given gets the id of `label/column`, such as `fixture_id("front/hall")`. A name such
+/// as `author` that isn't a column, while `author_id` is, takes the other record's label. So does one that
+/// begins the columns of a foreign key to such a key: `seat` for `seat_hall` and `seat_number`. `created_at` and
+/// `updated_at` are filled in. Like Rails', these records skip validations and callbacks. List the tables
+/// that others point to first.
+///
+/// Fails with `Error.BadRequest` when the text isn't such JSON or names a column that isn't there.
+pub fn load_fixtures(json: str) -> i64 needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(json)
+    let .Some(.Object { keys: names, values: tables }) = parsed else { fail no_fixture("the fixtures must be a JSON object") }
+    let n: i64 = 0
+    for t in 0..names.len() {
+        let table: str = names[t].clone()
+        let .Object { keys: labels, values: rows } = tables[t] else { fail no_fixture("$table must be an object of records by label") }
+        let there = columns(table)?
+        if there.is_empty() { fail no_fixture("there is no table $table") }
+        let key = key_of_table(table)?
+        let links = links_of_table(table)?
+        for i in 0..labels.len() {
+            let .Object { keys, values } = rows[i] else { fail no_fixture("$table.${labels[i]} must be an object") }
+            let given: Vec<(str, std.json.Value)> = []
+            // The columns first, because a reference leaves those alone.
+            for k in 0..keys.len() {
+                if column_named(there, keys[k]) is .Some(_) { given.push((keys[k].clone(), values[k].clone())) }
+            }
+            for k in 0..keys.len() {
+                if column_named(there, keys[k]) is .None { refer(there, table, links, keys[k], values[k], mut given)? }
+            }
+            insert_fixture(table, there, key, labels[i], given)?
+            n += 1
+        }
+    }
+    n
+}
+
+/// The id of a record that [[load_fixtures]] made, for a table with numbers.
+pub fn fixture_id(label: str) -> i64 {
+    let h = std.crypto.sha256(std.bytes.of_str(label))
+    let n: i64 = 0
+    // Far above the ids that the database counts up itself, and below what a 4-byte integer holds.
+    for i in 0u64..4 { n = n * 256 + h[i].to_i64() }
+    1_000_000_000 + n % 1_000_000_000
+}
+
+/// The id of a record that [[load_fixtures]] made, for a table with UUIDs.
+pub fn fixture_uuid(label: str) -> Uuid {
+    let h = std.crypto.sha256(std.bytes.of_str(label))
+    let hex: str = std.enc.hex_str([h[i] for i in 0u64..16])
+    // Version 8 is for ids made in a way of one's own.
+    Uuid.parse("${hex[0..8]}-${hex[8..12]}-8${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}") ?? Uuid.nil()
+}
+
+priv fn no_fixture(detail: str) -> Error { Error.BadRequest { detail: detail.clone() } }
+
+priv fn column_named(there: [ColumnInfo], name: str) -> Option<ColumnInfo> {
+    for c in there { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+/// The id for a label, as `column` stores it.
+priv fn label_value(column: ColumnInfo, label: str) -> std.json.Value {
+    if column.kind.lower().contains("int") { return .Number { value: std.json.Number { text: "${fixture_id(label)}" } } }
+    .Str { value: Scalar.write(fixture_uuid(label)) }
+}
+
+/// Adds the columns that make `name` point to the record with the label in `value`.
+priv fn refer(there: [ColumnInfo], table: str, links: [Link], name: str, value: std.json.Value, mut given: Vec<(str, std.json.Value)>) fails { Error } {
+    let own: str = "${name}_id"
+    let simple = column_named(there, own)
+    let several: Vec<str> = [l.name.clone() for l in links if l.column.starts_with("${name}_")]
+    if simple is .None && several.is_empty() { fail no_fixture("$table has no column $name") }
+    let .Str { value: label } = value else { fail no_fixture("$table.$name must be the label of a record") }
+    if simple is .Some(c) {
+        given.push((own, label_value(c, label)))
+        return
+    }
+    for l in links {
+        // A column that two references share, such as the shop of an order and its lines, may be there already.
+        if l.name != several[0] || has_value(given, l.column) { continue }
+        let .Some(c) = column_named(there, l.column) else { continue }
+        given.push((l.column.clone(), label_value(c, "$label/${l.target}")))
+    }
+}
+
+/// One column of a foreign key with several, and the column it points to.
+@derive(sql.Row)
+priv struct Link { name: str, column: str, target: str }
+
+priv fn links_of_table(table: str) -> Vec<Link> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres {
+        return sql"SELECT c.conname::text AS name, a.attname::text AS column, b.attname::text AS target FROM pg_constraint c CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS k(here, there) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.here JOIN pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = k.there WHERE c.conrelid = to_regclass($table) AND c.contype = 'f' AND cardinality(c.conkey) > 1 ORDER BY 1, a.attnum".query_as<Link>()?
+    }
+    let all: Vec<SqliteLink> = sql"PRAGMA foreign_key_list(${sql.ident(table)})".with_prepare(.Never).query_as<SqliteLink>()?
+    let out: Vec<Link> = []
+    for l in all {
+        let parts: Vec<i64> = [x.id for x in all if x.id == l.id]
+        if parts.len() > 1 { out.push(Link { name: "${l.id}", column: l.from.clone(), target: match l.to { .Some(t) => t.clone(), .None => l.from.clone() } }) }
+    }
+    out
+}
+
+/// What SQLite's `PRAGMA foreign_key_list` returns.
+@derive(sql.Row)
+priv struct SqliteLink { id: i64, from: str, to: Option<str> }
+
+priv fn has_value(given: [(str, std.json.Value)], name: str) -> bool {
+    for g in given { if g.0 == name { return true } }
+    false
+}
+
+priv fn insert_fixture(table: str, there: [ColumnInfo], key: Vec<str>, label: str, move given: Vec<(str, std.json.Value)>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = Scalar.write(DateTime.now())
+    for c in there {
+        if has_value(given, c.name) { continue }
+        if key.len() > 1 && key.contains(c.name) {
+            given.push((c.name.clone(), label_value(c, "$label/${c.name}")))
+            continue
+        }
+        match c.name {
+            "id" => given.push((c.name.clone(), label_value(c, label))),
+            "created_at" | "updated_at" => given.push((c.name.clone(), .Str { value: now.clone() })),
+            _ => (),
+        }
+    }
+    let names = sql.join_queries([sql.ident(g.0) for g in given], ", ")
+    if sql.Db.dialect() == .Postgres {
+        // PostgreSQL itself turns each value into what its column holds.
+        let fields: Vec<str> = ["${std.json.encode(g.0)}:${std.json.encode(g.1)}" for g in given]
+        let record: str = "{${std.text.join(fields, ",")}}"
+        let _ = sql"INSERT INTO ${sql.ident(table)} ($names) OVERRIDING SYSTEM VALUE SELECT $names FROM jsonb_populate_record(NULL::${sql.ident(table)}, $record::text::jsonb)".with_prepare(.Never).exec()?
+        return
+    }
+    let values = sql.join_queries([sql"${sql.bind(sqlite_value(g.1))}" for g in given], ", ")
+    let _ = sql"INSERT INTO ${sql.ident(table)} ($names) VALUES ($values)".with_prepare(.Never).exec()?
+}
+
+priv fn sqlite_value(given: std.json.Value) -> sql.Val {
+    match given {
+        .Null => .Null,
+        .Bool { value } => .Int(if value { 1 } else { 0 }),
+        .Str { value } => .Text(value.clone()),
+        .Number { value } => {
+            let whole: Option<i64> = try std.num.parse_i64(value.text)
+            let real: Option<f64> = try std.num.parse_f64(value.text)
+            if whole is .Some(n) { .Int(n) } else { .Real(real ?? 0.0) }
+        },
+        other => .Text(std.json.encode(other)),
+    }
+}

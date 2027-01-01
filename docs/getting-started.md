@@ -78,7 +78,7 @@ vein g scaffold comment post:references author:str body:str
 blood run blog.main -- db:migrate
 ```
 
-`post:references` adds a `post_id` column with a foreign key and an index. A comment for a post that doesn't exist answers 409, and so does deleting a post that still has comments.
+`post:references` adds a `post_id` column with a foreign key and an index, and the [association](associations.md) `Comment.post()`. A comment for a post that doesn't exist answers 409, and so does deleting a post that still has comments.
 
 To put comments below their post, at `/posts/{post_id}/comments`, change `routes.blood`:
 
@@ -99,7 +99,7 @@ namespace blog.comments
 pub fn call(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     let post = vein.find<blog.Post>(c.id("post_id")?)?
     match c.action {
-        "index" => c.paginate(vein.from<blog.Comment>().where_eq("post_id", post.id))?,
+        "index" => c.paginate(vein.children(post, blog.Comment.post())?)?,
         "create" => {
             let p = c.params("comment")?
             let draft = vein.build<blog.Comment>(mut p)?
@@ -121,7 +121,7 @@ The test that came with the comments scaffold calls `/comments`, which no longer
 namespace blog.comments
 
 test "comments belong to their post" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: blog.migrations()), blog.App, vein.Rack } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         assert vein.request(.Post, "/posts", body: r#"{"title":"Hello","body":"First"}"#).status == 201
         assert vein.request(.Post, "/posts/1/comments", body: r#"{"author":"Ann","body":"Nice"}"#).status == 201
         assert vein.request(.Get, "/posts/1/comments").header("X-Total-Count") == .Some("1")
@@ -142,7 +142,7 @@ Open `models/post.blood` and add to `validate`:
     }
 ```
 
-[Models](models.md#validations) lists every check.
+[Validations](validations.md) lists every check.
 
 ## 6. Test
 
@@ -157,14 +157,17 @@ blood lint
 Add a column with a migration, then teach the model about it:
 
 ```sh
-vein g migration add_views_to_posts 'ALTER TABLE posts ADD COLUMN views INTEGER NOT NULL DEFAULT 0'
+vein g migration add_views_to_posts 'views:int?'
 ```
 
-In `models/post.blood`, add `pub views: i64,` to the struct and `views: 0,` to `blank`. Leave it out of `assign`, and no request can change it. Then run `db:migrate` again.
+That writes `vein.add_column("posts", vein.column("views", .Int).optional())` in `db/migrations.blood`. Posts exist already, so the column needs a value for them: replace `.optional()` with `.default("0")`.
+
+In `models/post.blood`, add `pub views: i64,` to the struct and `views: 0,` to `blank`. Leave it out of `assign`, and no request can change it. Then run `db:migrate` again. `db:rollback` undoes it.
 
 ## Next
 
 - [Controllers](controllers.md): everything an action can read and answer
-- [Queries](queries.md): filters, scopes and raw SQL
+- [Associations](associations.md) and [Queries](queries.md): reading records that belong together, filters and scopes
+- [ActiveRecord, section by section](activerecord.md): what each Rails feature is called here
 - [Configuration and deployment](deployment.md): build one program and run it on a server
 - [`apps/store`](../apps/store): a larger example, with access tokens and a transaction

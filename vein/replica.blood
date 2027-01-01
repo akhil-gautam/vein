@@ -1,0 +1,28 @@
+/// Sending reads to a replica: Rails' automatic role switching.
+namespace vein
+
+/// Set for a moment after a client changed something.
+priv const WROTE: str = "vein_wrote"
+
+/// Whether this request may be answered from a replica, which is a moment behind: it's a `GET` or `HEAD`,
+/// and the same client hasn't just changed something. For the second part, add [[ReadYourWrites]].
+pub fn Ctx.may_read_replica(c: Ctx) -> bool {
+    if !(c.request.head.method is .Get) && !(c.request.head.method is .Head) { return false }
+    for part in (c.request.header("Cookie") ?? "").split(";") {
+        if part.trim().starts_with("$WROTE=") { return false }
+    }
+    true
+}
+
+/// Remembers in a cookie, for `seconds`, that a client changed something, so that it reads its own changes:
+/// `Ctx.may_read_replica` is false until then. Rails does this with a delay of 2 seconds. A client that
+/// drops cookies always reads from the replica. Provide it after `vein.Rack`.
+pub layer ReadYourWrites(seconds: u64): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let reads = req.head.method is .Get || req.head.method is .Head || req.head.method is .Options
+        let res = http.App.handle(mut req)
+        if reads || res.status >= 400 { return res }
+        res.with_header("Set-Cookie", "$WROTE=1; Max-Age=$seconds; Path=/; HttpOnly; SameSite=Lax")
+    }
+}

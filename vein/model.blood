@@ -1,18 +1,127 @@
 /// ActiveRecord-style persistence over `sql.Db`.
 ///
-/// A model is a struct with an `id: i64` key and `@derive(sql.Table, sql.Params, std.Json)`, plus
-/// an `impl vein.Model`. `created_at` and `updated_at` fields of type `str` are kept up to date
-/// without being asked, as in Rails.
+/// A model is a struct with a key and `@derive(sql.Table, sql.Params, std.Json)`, plus an
+/// `impl vein.Model`. The key is the field `id`, or the one marked `@sql.Table(pk: true)`.
+/// `created_at` and `updated_at` are kept up to date without being asked, and `lock_version` stops
+/// two people from overwriting each other, as in Rails.
 namespace vein
 
-/// What Vein needs to know about a model beyond its columns.
+/// What Vein needs to know about a model beyond its columns. Only the first three have no default.
+///
+/// Callbacks can't reach the database themselves. Those that run around a write return the SQL to run
+/// with it, in the same transaction: all of it happens, or none.
 pub trait Model {
-    /// A new record before any attribute is assigned. Its `id` is `0`: not saved yet.
+    /// A new record before any attribute is assigned. Its id is 0, nil or empty: not saved yet.
     fn blank() -> Self
     /// Copies the permitted attributes from a request: `p.set("title", mut post.title)`.
     fn assign(mut record: Self, mut p: Params)
     /// Adds a message for everything that keeps `record` from being saved.
     fn validate(record: Self, mut errors: Errors)
+    /// More checks for a new record.
+    fn validate_new(_record: Self, mut _errors: Errors) { }
+    /// More checks for a record that was saved before.
+    fn validate_saved(_record: Self, mut _errors: Errors) { }
+    /// Combinations of columns that no two rows may share.
+    fn unique() -> Vec<Unique> { [] }
+
+    /// Changes the record before it's validated, such as trimming a name.
+    fn before_validation(mut _record: Self) { }
+    /// Changes the record after it's validated and before it's written.
+    fn before_save(mut _record: Self) { }
+    fn before_create(mut _record: Self) { }
+    fn before_update(mut _record: Self) { }
+    /// Runs with the `INSERT`. `record` is the row as stored, with its id.
+    fn after_create(_record: Self) -> Effects { Effects.undeclared() }
+    fn after_update(_record: Self) -> Effects { Effects.undeclared() }
+    /// Runs after `after_create` or `after_update`.
+    fn after_save(_record: Self) -> Effects { Effects.undeclared() }
+    fn before_destroy(_record: Self) -> Effects { Effects.undeclared() }
+    fn after_destroy(_record: Self) -> Effects { Effects.undeclared() }
+
+    /// What happens to the records that belong to this one when it's destroyed.
+    fn dependents() -> Vec<Dependent> { [] }
+    /// What its parents keep up to date about it: a count, or when it last changed.
+    fn upkeep() -> Vec<Upkeep> { [] }
+    /// Which rows are records of this model: Rails' `default_scope`. Every function here keeps to it,
+    /// except `unscoped`. With it, models can share a table, as in single-table inheritance:
+    /// `.Some(sql"vehicles.type = 'Car'")`. Let `blank` fill in the same type.
+    fn scope() -> Option<sql.Query> { .None }
+    /// The columns of a key that is several columns, such as `["hall", "number"]`. Then use
+    /// `find_keyed` and `destroy_record` in place of `find` and `destroy`.
+    fn key() -> Vec<str> { [] }
+    /// Columns the database fills in, such as a generated one: never written, always read back.
+    fn generated() -> Vec<str> { [] }
+}
+
+/// SQL that a callback wants to run with a write.
+///
+///     fn after_create(order: Order) -> vein.Effects {
+///         vein.Effects.of([sql"INSERT INTO audits (order_id) VALUES (${order.id})"])
+///     }
+pub struct Effects { priv declared: bool, priv queries: Vec<sql.Query> }
+
+pub fn Effects.of(move queries: Vec<sql.Query>) -> Effects { Effects { declared: true, queries } }
+
+/// Nothing to run this time.
+pub fn Effects.none() -> Effects { Effects { declared: true, queries: [] } }
+
+/// What the defaults return: no callback at all, so a write needs no transaction for it.
+priv fn Effects.undeclared() -> Effects { Effects { declared: false, queries: [] } }
+
+/// Columns that together must be unique. The first is the one the message is about.
+///
+/// Vein looks before it writes, to answer 422 with a message. Two requests can both look first, so
+/// give the columns a unique index as well: then the second one answers 409.
+pub struct Unique {
+    pub columns: Vec<str>,
+    pub message: str = "has already been taken",
+    /// Only rows that match count, such as `sql"discarded_at IS NULL"`.
+    pub among: Option<sql.Query> = .None,
+    pub ignore_case: bool = false,
+}
+
+/// `vein.unique(["slug"])`, or `vein.unique(["slug", "blog_id"])` for one slug per blog.
+pub fn unique(columns: [str]) -> Unique { Unique { columns: [c.clone() for c in columns] } }
+
+/// What to do with the records that belong to a destroyed one.
+pub struct Dependent {
+    priv table: str,
+    priv foreign_keys: Vec<str>,
+    priv parent_columns: Vec<str>,
+    priv kind: Option<(str, str)>,
+    priv action: DependentAction,
+}
+
+@derive(Copy, Eq)
+priv enum DependentAction { Delete, Nullify, Restrict }
+
+/// Deletes them too, with one `DELETE`: `vein.Dependent.delete(Comment.post())`. Their own callbacks
+/// don't run: to run those, call `vein.destroy_all` on them first. `ON DELETE CASCADE` in the
+/// migration does the same for every client of the database.
+pub fn Dependent.delete<C: Model + sql.Table, P: Model + sql.Table>(a: BelongsTo<C, P>) -> Dependent { dependent(a, .Delete) }
+
+/// Keeps them, with an empty foreign key. Of a key of several columns, it empties the first.
+pub fn Dependent.nullify<C: Model + sql.Table, P: Model + sql.Table>(a: BelongsTo<C, P>) -> Dependent { dependent(a, .Nullify) }
+
+/// Refuses to destroy the record while there are any: it answers 409.
+pub fn Dependent.restrict<C: Model + sql.Table, P: Model + sql.Table>(a: BelongsTo<C, P>) -> Dependent { dependent(a, .Restrict) }
+
+priv fn dependent<C: Model + sql.Table, P: Model + sql.Table>(a: BelongsTo<C, P>, action: DependentAction) -> Dependent {
+    Dependent { table: sql.Table.table_name<C>(), foreign_keys: child_columns(a), parent_columns: parent_columns(a), kind: a.kind.clone(), action }
+}
+
+/// Something a child's parent keeps up to date, in the same transaction as the child.
+pub struct Upkeep { priv foreign_keys: Vec<str>, priv table: str, priv keys: Vec<str>, priv kind: Option<(str, str)>, priv column: str, priv counts: bool }
+
+/// Keeps how many children the parent has in its `column`: Rails' `counter_cache`.
+/// `vein.Upkeep.count(Comment.post(), "comments_count")`, in `impl vein.Model for Comment`.
+pub fn Upkeep.count<C, P: sql.Table>(a: BelongsTo<C, P>, column: str) -> Upkeep { upkeep(a, column, true) }
+
+/// Sets the parent's `updated_at` whenever a child changes: Rails' `touch: true`.
+pub fn Upkeep.touch<C, P: sql.Table>(a: BelongsTo<C, P>) -> Upkeep { upkeep(a, "updated_at", false) }
+
+priv fn upkeep<C, P: sql.Table>(a: BelongsTo<C, P>, column: str, counts: bool) -> Upkeep {
+    Upkeep { foreign_keys: child_columns(a), table: sql.Table.table_name<P>(), keys: parent_columns(a), kind: a.kind.clone(), column: column.clone(), counts }
 }
 
 /// The UTC time as RFC 3339 text with microseconds, the format of `created_at` and `updated_at`.
@@ -33,7 +142,8 @@ pub fn fixed_micros(text: str) -> str {
     out
 }
 
-/// Fails with `Error.Invalid` unless `record` passes `Model.validate`.
+/// Fails with `Error.Invalid` unless `record` passes `Model.validate`. It can't see the database, so
+/// `Model.unique` is checked by `create` and `save`.
 pub fn validate<T: Model>(record: T) fails { Error } {
     let errors = Errors.new()
     Model.validate(record, mut errors)
@@ -43,12 +153,13 @@ pub fn validate<T: Model>(record: T) fails { Error } {
 /// Assigns `p` to `record`, then validates it. Type errors and validation errors arrive together.
 pub fn assign<T: Model>(mut record: T, mut p: Params) fails { Error } {
     Model.assign(mut record, mut p)
+    Model.before_validation(mut record)
     let errors = p.errors()
     let invalid = Errors.new()
     Model.validate(record, mut invalid)
     // A field of the wrong type kept its old value, so what `validate` says about it is noise.
     for item in invalid.items {
-        if !p.errors.has(item.field) { errors.add(item.field, item.message) }
+        if !p.errors.has(item.field) { errors.add_kind(item.field, item.message, kind: item.kind.clone(), value: item.value.clone()) }
     }
     if !errors.is_empty() { fail Error.Invalid { errors } }
 }
@@ -60,85 +171,615 @@ pub fn build<T: Model + std.Storable>(mut p: Params) -> T fails { Error } {
     record
 }
 
-/// Validates and inserts `record`, and returns it as the database stored it.
-pub fn create<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T
-    needs { sql.Db, std.sys.Clock }
-    fails { Error, sql.Error }
-{
-    validate(record)?
-    let columns: Vec<str> = sql.Row.columns<T>()
-    let values: Vec<sql.Val> = sql.Params.encode_params(record)?
-    let key: str = sql.Table.pk_column<T>()
-    let now = timestamp()
-    let names: Vec<sql.Query> = []
-    let holes: Vec<sql.Query> = []
-    for i in 0..columns.len() {
-        if columns[i] == key && values[i] is .Int(0) { continue }
-        names.push(sql.ident(columns[i]))
-        let value: sql.Val = if is_timestamp(columns[i]) { sql.text(now) } else { values[i].clone() }
-        holes.push(sql.bind(value))
-    }
-    let into = sql.join_queries(names, ", ")
-    let row = sql.join_queries(holes, ", ")
-    let table: sql.Query = sql.Table.table<T>()
-    let all: sql.Query = sql.Table.cols<T>()
-    sql"INSERT INTO $table ($into) VALUES ($row) RETURNING $all".returning_one<T>()?
+// Writing
+
+/// Whether a write of a `T` takes more than one statement, and so a transaction.
+priv fn create_has_effects<T: Model>() -> bool {
+    let blank: T = Model.blank<T>()
+    Model.after_create(blank).declared || Model.after_save(blank).declared || !Model.upkeep<T>().is_empty()
 }
 
-/// Validates `record` and writes every column but `created_at` to its row. Fails with
-/// `Error.NotFound` when the row is gone.
-pub fn save<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T
+priv fn update_has_effects<T: Model>() -> bool {
+    let blank: T = Model.blank<T>()
+    Model.after_update(blank).declared || Model.after_save(blank).declared || !Model.upkeep<T>().is_empty()
+}
+
+priv fn destroy_has_effects<T: Model>() -> bool {
+    let blank: T = Model.blank<T>()
+    Model.before_destroy(blank).declared || Model.after_destroy(blank).declared || !Model.upkeep<T>().is_empty() || !Model.dependents<T>().is_empty()
+}
+
+priv fn run_effects(effects: Effects) needs { sql.Db } fails { sql.Error } {
+    for query in effects.queries { let _ = query.exec()? }
+}
+
+/// Validates and inserts `record`, and returns it as the database stored it.
+pub fn create<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T) -> T
     needs { sql.Db, std.sys.Clock }
     fails { Error, sql.Error }
 {
-    validate(record)?
+    let ready: T = record.clone()
+    Model.before_validation(mut ready)
+    check(ready, true)?
+    Model.before_save(mut ready)
+    Model.before_create(mut ready)
+    if !create_has_effects<T>() { return insert(ready)? }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { insert_with_effects(ready)? }
+    }?
+}
+
+/// Every check there is for `record`, uniqueness included.
+priv fn check<T: Model + sql.Table + sql.Row + sql.Params>(record: T, is_new: bool) needs { sql.Db } fails { Error, sql.Error } {
+    let errors = Errors.new()
+    Model.validate(record, mut errors)
+    if is_new { Model.validate_new(record, mut errors) } else { Model.validate_saved(record, mut errors) }
+    let rules: Vec<Unique> = Model.unique<T>()
+    if !rules.is_empty() { check_unique(record, rules, mut errors)? }
+    if !errors.is_empty() { fail Error.Invalid { errors } }
+}
+
+priv fn check_unique<T: sql.Table + sql.Row + sql.Params>(record: T, rules: [Unique], mut errors: Errors) needs { sql.Db } fails { sql.Error } {
+    let asked: Vec<Unique> = []
+    let queries: Vec<sql.Query> = []
+    let id = id_of(record)?
+    for rule in rules {
+        let first: str = rule.columns[0].clone()
+        let value = value_of(record, first)?
+        // NULL is never the same as NULL, for a unique index too.
+        if value is .Null || errors.has(first) { continue }
+        let r = unscoped<T>()
+        for column in rule.columns {
+            let wanted = value_of(record, column)?
+            if rule.ignore_case && wanted is .Text(_) {
+                let col = column_of<T>(column)
+                r = r.where(sql"lower($col) = lower(${sql.bind(wanted)})")
+            } else {
+                r = r.where_eq(column, wanted)
+            }
+        }
+        if id is .Some(k) { r = r.where_not(sql.Table.pk_column<T>(), k) }
+        if rule.among is .Some(q) { r = r.where(q.clone()) }
+        asked.push(rule.clone())
+        queries.push(subquery(r.unordered().limit(1), sql"1 AS total"))
+    }
+    if queries.is_empty() { return }
+    // One trip to the database for all of them.
+    let batch = sql.batch()
+    let slots = [batch.query_all<Total>(q.clone()) for q in queries]
+    let out = batch.run()?
+    for i in 0..asked.len() {
+        if out.rows(slots[i])?.len() > 0 { errors.add_kind(asked[i].columns[0], asked[i].message, kind: "taken") }
+    }
+}
+
+/// The columns to write, with the values to write to them.
+priv fn written<T: Model + sql.Table + sql.Row + sql.Params>(record: T, is_new: bool) -> Vec<(str, sql.Val)> needs { std.sys.Clock } fails { sql.Error } {
     let columns: Vec<str> = sql.Row.columns<T>()
     let values: Vec<sql.Val> = sql.Params.encode_params(record)?
     let key: str = sql.Table.pk_column<T>()
-    let update = sql.Update.new(sql.Table.table_name<T>())?
+    let generated: Vec<str> = Model.generated<T>()
+    let out: Vec<(str, sql.Val)> = []
     for i in 0..columns.len() {
-        if columns[i] == key {
-            update.where_eq(key, values[i].clone())?
-        } else if columns[i] == "updated_at" {
-            update.set("updated_at", sql.text(timestamp()))?
-        } else if columns[i] != "created_at" {
-            update.set(columns[i], values[i].clone())?
-        }
+        let name = columns[i]
+        if generated.contains(name) { continue }
+        if name == key && (!is_new || key_of_val(values[i]) is .None) { continue }
+        if name == "created_at" && !is_new { continue }
+        out.push((name.clone(), if is_timestamp(name) { sql.text(timestamp()) } else { values[i].clone() }))
     }
-    update.returning(columns)?
-    let saved: Option<T> = update.returning_opt<T>()?
-    let .Some(out) = saved else { fail not_found<T>() }
     out
 }
 
-/// Deletes the row `id`, or fails with `Error.NotFound`.
-pub fn destroy<T: sql.Table>(id: i64) needs { sql.Db } fails { Error, sql.Error } {
+priv fn insert<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let names: Vec<sql.Query> = []
+    let holes: Vec<sql.Query> = []
+    for pair in written(record, true)? {
+        names.push(sql.ident(pair.0))
+        holes.push(sql.bind(pair.1))
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let all: sql.Query = sql.Table.cols<T>()
+    if names.is_empty() { return sql"INSERT INTO $table DEFAULT VALUES RETURNING $all".with_prepare(.Always).returning_one<T>()? }
+    let into = sql.join_queries(names, ", ")
+    let row = sql.join_queries(holes, ", ")
+    sql"INSERT INTO $table ($into) VALUES ($row) RETURNING $all".with_prepare(.Always).returning_one<T>()?
+}
+
+priv fn insert_with_effects<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let stored = insert(record)?
+    keep_up(stored, 1)?
+    run_effects(Model.after_create(stored))?
+    run_effects(Model.after_save(stored))?
+    stored
+}
+
+/// Each of `columns` is the key at the same place.
+priv fn equal_to(columns: [str], keys: [Key]) -> sql.Query {
+    sql.join_queries([sql"${sql.ident(columns[i])} = ${keys[i]}" for i in 0..columns.len()], " AND ")
+}
+
+/// Brings the parents of `record` up to date after `by` children came or went, or after a change.
+priv fn keep_up<T: Model + sql.Row + sql.Params>(record: T, by: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for u in Model.upkeep<T>() {
+        if u.kind is .Some((column, name)) {
+            let kind = value_of(record, column)?
+            if !(kind is .Text(t) && t == name) { continue }
+        }
+        let .Some(parent) = keys_in(record, u.foreign_keys)? else { continue }
+        let table = sql.ident(u.table)
+        let column = sql.ident(u.column)
+        let it = equal_to(u.keys, parent)
+        let set: sql.Query = if u.counts { sql"$column = coalesce($column, 0) + $by" } else { sql"$column = ${timestamp()}" }
+        let _ = sql"UPDATE $table SET $set WHERE $it".with_prepare(.Always).exec()?
+    }
+}
+
+/// Validates `record` and writes every column but `created_at` to its row. Fails with
+/// `Error.NotFound` when the row is gone. To write only what changed, use `update`.
+///
+/// With a `lock_version` column, it fails with `Error.Conflict` when someone saved the row after
+/// `record` was loaded.
+pub fn save<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T) -> T
+    needs { sql.Db, std.sys.Clock }
+    fails { Error, sql.Error }
+{
+    let ready: T = prepare_update(record)?
+    if !update_has_effects<T>() { return write_row(ready, .None)? }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { write_with_effects(ready, .None)? }
+    }?
+}
+
+/// Writes only the columns that differ between `before` and `after`, two versions of the same record.
+/// Two people who change different fields then don't undo each other's work. Without a difference it
+/// writes nothing.
+///
+///     let post = vein.find<Post>(c.id()?)?
+///     let edited = post.clone()
+///     vein.assign(mut edited, mut p)?
+///     c.render(200, vein.update(post, edited)?)
+pub fn update<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(before: T, after: T) -> T
+    needs { sql.Db, std.sys.Clock }
+    fails { Error, sql.Error }
+{
+    let ready: T = prepare_update(after)?
+    let names = changed(before, ready)?
+    if names.is_empty() { return ready }
+    if !update_has_effects<T>() { return write_row(ready, .Some(names))? }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { write_with_effects(ready, .Some(names))? }
+    }?
+}
+
+priv fn prepare_update<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let ready: T = record.clone()
+    Model.before_validation(mut ready)
+    check(ready, false)?
+    Model.before_save(mut ready)
+    Model.before_update(mut ready)
+    ready
+}
+
+priv const LOCK_VERSION: str = "lock_version"
+
+/// Writes `record`, or only the columns in `names`.
+priv fn write_row<T: Model + sql.Table + sql.Row + sql.Params>(record: T, names: Option<Vec<str>>) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let it = identity(record)?
+    let sets: Vec<sql.Query> = []
+    let version: Option<sql.Val> = .None
+    for pair in written(record, false)? {
+        let (name, value) = pair
+        let column = sql.ident(name)
+        if name == LOCK_VERSION {
+            version = .Some(value.clone())
+            sets.push(sql"$column = $column + 1")
+            continue
+        }
+        let wanted: bool = match names { .Some(list) => name == "updated_at" || list.contains(name), .None => true }
+        if wanted { sets.push(sql"$column = ${sql.bind(value)}") }
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let all: sql.Query = sql.Table.cols<T>()
+    if sets.is_empty() {
+        let same: Option<T> = sql"SELECT $all FROM $table WHERE $it".with_prepare(.Always).query_opt<T>()?
+        let .Some(row) = same else { fail not_found<T>() }
+        return row
+    }
+    let set = sql.join_queries(sets, ", ")
+    let guard: sql.Query = match version { .Some(v) => sql" AND ${sql.ident(LOCK_VERSION)} = ${sql.bind(v)}", .None => sql"" }
+    let stored: Option<T> = sql"UPDATE $table SET $set WHERE $it$guard RETURNING $all".with_prepare(.Always).returning_opt<T>()?
+    if stored is .Some(row) { return row }
+    if version is .Some && sql"SELECT 1 FROM $table WHERE $it".with_prepare(.Always).scalar_opt<i64>()? is .Some {
+        fail Error.Conflict { detail: "Someone else changed this record. Load it again and retry" }
+    }
+    fail not_found<T>()
+}
+
+priv fn write_with_effects<T: Model + sql.Table + sql.Row + sql.Params>(record: T, names: Option<Vec<str>>) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    if !Model.upkeep<T>().is_empty() {
+        // The record may have moved to another parent, so count it out of the old one and into the new.
+        let old: T = lock_row(record)?
+        keep_up(old, -1)?
+    }
+    let stored = write_row(record, names)?
+    keep_up(stored, 1)?
+    run_effects(Model.after_update(stored))?
+    run_effects(Model.after_save(stored))?
+    stored
+}
+
+/// One column whose value differs between two versions of a record.
+@derive(Eq, Show)
+pub struct Changed { pub column: str, pub from: sql.Val, pub to: sql.Val }
+
+/// What differs between `before` and `after`: Rails' `changes`.
+pub fn changes<T: sql.Row + sql.Params>(before: T, after: T) -> Vec<Changed> fails { sql.Error } {
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let old: Vec<sql.Val> = sql.Params.encode_params(before)?
+    let new: Vec<sql.Val> = sql.Params.encode_params(after)?
+    [Changed { column: columns[i].clone(), from: old[i].clone(), to: new[i].clone() } for i in 0..columns.len() if old[i] != new[i]]
+}
+
+/// The names of the columns that differ: Rails' `changed`.
+pub fn changed<T: sql.Row + sql.Params>(before: T, after: T) -> Vec<str> fails { sql.Error } {
+    [c.column.clone() for c in changes(before, after)?]
+}
+
+// Destroying
+
+/// Deletes the row with this id, along with what `Model.dependents` and the callbacks say, all or
+/// nothing. Fails with `Error.NotFound` when there's no such row.
+pub fn destroy<T: Model + sql.Table + sql.Row + sql.Params + std.Storable>(id: Key) needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    if !destroy_has_effects<T>() { return delete<T>(id)? }
+    // The row may change before it's locked, but not its key.
+    destroy_record<T>(find<T>(id)?)?
+}
+
+/// Like `destroy`, for a record you have, whatever its key.
+pub fn destroy_record<T: Model + sql.Table + sql.Row + sql.Params + std.Storable>(record: T) needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { destroy_with_effects(record)? }
+    }?
+}
+
+/// The row of `record` as it is now, locked until the transaction ends.
+priv fn lock_row<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let it = identity(record)?
+    unscoped<T>().where(it).lock(.Update).first_or_fail()?
+}
+
+priv fn destroy_with_effects<T: Model + sql.Table + sql.Row + sql.Params>(given: T) needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let record: T = lock_row(given)?
+    run_effects(Model.before_destroy(record))?
+    for d in Model.dependents<T>() {
+        let .Some(owner) = keys_in(record, d.parent_columns)? else { continue }
+        let table = sql.ident(d.table)
+        let column = sql.ident(d.foreign_keys[0])
+        let tied = equal_to(d.foreign_keys, owner)
+        let theirs: sql.Query = match d.kind {
+            .Some((kind, name)) => sql"$tied AND ${sql.ident(kind)} = $name",
+            .None => tied,
+        }
+        match d.action {
+            .Delete => { let _ = sql"DELETE FROM $table WHERE $theirs".with_prepare(.Always).exec()? },
+            .Nullify => { let _ = sql"UPDATE $table SET $column = NULL WHERE $theirs".with_prepare(.Always).exec()? },
+            .Restrict => {
+                let found: Option<i64> = sql"SELECT 1 FROM $table WHERE $theirs LIMIT 1".with_prepare(.Always).scalar_opt<i64>()?
+                if found is .Some { fail Error.Conflict { detail: "Can't delete this record while it has ${d.table}" } }
+            },
+        }
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let gone = sql"DELETE FROM $table WHERE ${identity(record)?}".with_prepare(.Always).exec()?
+    if gone == 0 { fail not_found<T>() }
+    keep_up(record, -1)?
+    run_effects(Model.after_destroy(record))?
+}
+
+/// Deletes one row with a single `DELETE`: no callbacks and no dependents.
+pub fn delete<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) needs { sql.Db } fails { Error, sql.Error } {
     let table: sql.Query = sql.Table.table<T>()
     let key = sql.ident(sql.Table.pk_column<T>())
-    let gone = sql"DELETE FROM $table WHERE $key = $id".exec()?
+    let gone: i64 = sql"DELETE FROM $table WHERE $key = $id${and_scope<T>()}".with_prepare(.Always).exec() catch { e => id_error<T, i64>(id, e)? }
     if gone == 0 { fail not_found<T>() }
 }
 
-/// The record `id`, or `Error.NotFound`, which answers 404.
-pub fn find<T: sql.Table + sql.Row>(id: i64) -> T needs { sql.Db } fails { Error, sql.Error } {
-    from<T>().where_eq(sql.Table.pk_column<T>(), id).first_or_fail()?
+/// Destroys every matching record one by one, so each runs its callbacks. Says how many.
+pub fn destroy_all<T: Model + sql.Table + sql.Row + sql.Params + std.Storable>(r: Relation<T>) -> i64 needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let n: i64 = 0
+    for id in r.ids()? {
+        destroy<T>(id)?
+        n += 1
+    }
+    n
+}
+
+// Finding
+
+/// ` AND ` and the model's scope, if it has one.
+priv fn and_scope<T: Model>() -> sql.Query {
+    match Model.scope<T>() { .Some(q) => sql" AND ($q)", .None => sql"" }
+}
+
+/// The columns of `T`'s key.
+priv fn key_columns<T: Model + sql.Table>() -> Vec<str> {
+    let several: Vec<str> = Model.key<T>()
+    if several.is_empty() { [sql.Table.pk_column<T>()] } else { several }
+}
+
+/// The condition that only `record`'s row meets. Fails with `Error.NotFound` when it isn't saved.
+priv fn identity<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> sql.Query fails { Error, sql.Error } {
+    let names = key_columns<T>()
+    let parts: Vec<sql.Query> = []
+    for name in names {
+        let value = value_of(record, name)?
+        if names.len() == 1 && key_of_val(value) is .None { fail not_found<T>() }
+        parts.push(sql"${sql.ident(name)} = ${sql.bind(value)}")
+    }
+    sql"${sql.and_all(parts)}${and_scope<T>()}"
+}
+
+/// The record with a key of several columns, in the order of `Model.key`:
+/// `vein.find_keyed<Seat>([vein.key(3i64), vein.key(12i64)])?`.
+pub fn find_keyed<T: Model + sql.Table + sql.Row + sql.Params>(values: [Key]) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let names = key_columns<T>()
+    if names.len() != values.len() { fail sql.Error.Usage }
+    let r = from<T>()
+    for i in 0..names.len() {
+        if !fits_column<T>(values[i], names[i])? { fail not_found<T>() }
+        r = r.where_eq(names[i], values[i])
+    }
+    r.first_or_fail()?
+}
+
+/// The id of `record` for a URL, its values joined by `_` if the key is several columns: `3_12`. Use it in
+/// `c.created(seat, vein.url_key(seat)?)`, and read it again with [[Ctx.keys]]. Fails with
+/// `sql.Error.Usage` when one of several values has a `_` itself, or the record isn't saved.
+pub fn url_key<T: Model + sql.Table + sql.Row + sql.Params>(record: T) -> Key fails { sql.Error } {
+    let names = key_columns<T>()
+    let out: Vec<str> = []
+    for name in names {
+        let text: str = match value_of(record, name)? {
+            .Int(n) => "$n",
+            .Text(t) => t.clone(),
+            _ => fail sql.Error.Usage,
+        }
+        if text.is_empty() || (names.len() > 1 && text.contains("_")) { fail sql.Error.Usage }
+        out.push(text)
+    }
+    Key { text: std.text.join(out, "_") }
+}
+
+/// The record with this id, or `Error.NotFound`, which answers 404: `vein.find<Post>(c.id()?)?`, or
+/// `vein.find<Post>(vein.key(7))?`.
+pub fn find<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) -> T needs { sql.Db } fails { Error, sql.Error } { record_by_id<T>(id)? }
+
+priv fn record_by_id<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let columns: sql.Query = sql.Table.cols<T>()
+    let key = sql.ident(sql.Table.pk_column<T>())
+    let found: Option<T> = sql"SELECT $columns FROM $table WHERE $key = $id${and_scope<T>()}".with_prepare(.Always).query_opt<T>() catch { e => id_error<T, Option<T>>(id, e)? }
+    let .Some(record) = found else { fail not_found<T>() }
+    record
+}
+
+/// What a failed lookup of `id` means. PostgreSQL can't read `abc` as a `uuid` or a `bigint`, and no
+/// record has such an id, so that's a 404. A row that doesn't fit `T` fails the same way but is a fault.
+priv fn id_error<T: Model + sql.Table + sql.Row + sql.Params, V>(id: Key, e: sql.Error) -> V fails { Error, sql.Error } {
+    if e is .Decode && !can_be_key<T>(id)? { fail not_found<T>() }
+    fail e
+}
+
+/// Whether `id` is of the type of `T`'s key.
+priv fn can_be_key<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) -> bool fails { sql.Error } { fits_column<T>(id, sql.Table.pk_column<T>())? }
+
+/// Whether `id` is of the type of `column`, which a blank record shows.
+priv fn fits_column<T: Model + sql.Table + sql.Row + sql.Params>(id: Key, column: str) -> bool fails { sql.Error } {
+    match value_of(Model.blank<T>(), column)? {
+        .Int(_) => {
+            let n: Option<i64> = try std.num.parse_i64(id.text)
+            n is .Some
+        },
+        .Text(t) if t == NIL_UUID => Uuid.parse(id.text) is .Some,
+        _ => true,
+    }
+}
+
+/// Like `find`, and locks the row until the transaction ends, so that nobody changes it in between.
+pub fn find_locked<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) -> T needs { sql.Db } fails { Error, sql.Error } {
+    if !can_be_key<T>(id)? { fail not_found<T>() }
+    from<T>().where_eq(sql.Table.pk_column<T>(), id).lock(.Update).first_or_fail()?
+}
+
+/// The records with these ids, in any order. Fails with `Error.NotFound` when one is missing.
+pub fn find_many<T: Model + sql.Table + sql.Row + sql.Params>(ids: [Key]) -> Vec<T> needs { sql.Db } fails { Error, sql.Error } {
+    let wanted: Set<Key> = Set.new<Key>()
+    for id in ids {
+        if !can_be_key<T>(id)? { fail not_found<T>() }
+        let _ = wanted.insert(id.clone())
+    }
+    let found: Vec<T> = from<T>().where_in(sql.Table.pk_column<T>(), ids).all()?
+    if found.len() < wanted.len() { fail not_found<T>() }
+    found
 }
 
 /// The first record whose `column` is `value`.
-pub fn find_by<T: sql.Table + sql.Row, V: sql.ToVal>(column: str, value: V) -> Option<T>
+pub fn find_by<T: Model + sql.Table + sql.Row, V: sql.ToVal>(column: str, value: V) -> Option<T>
     needs { sql.Db }
     fails { sql.Error }
 {
     from<T>().where_eq(column, value).first()?
 }
 
+/// The first record that `query` finds, or `record`, created. Two requests that create the same one
+/// at once both get it, as long as a unique index covers it.
+pub fn find_or_create<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(query: Relation<T>, record: T) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let found: Option<T> = query.clone().first()?
+    if found is .Some(r) { return r }
+    create_apart(record) catch {
+        sql.Error.UniqueViolation => query.clone().first_or_fail()?,
+        // `Model.unique` may see the other request's row first.
+        Error.Invalid { errors } => {
+            let late: Option<T> = query.clone().first()?
+            let .Some(r) = late else { fail Error.Invalid { errors } }
+            r
+        },
+        e => fail e,
+    }
+}
+
+/// Creates `record`, or if a unique index refuses it, returns the record that `query` finds: Rails'
+/// `create_or_find_by`. Quicker than `find_or_create` when the record is usually new.
+pub fn create_or_find<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T, query: Relation<T>) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    create_apart(record) catch {
+        sql.Error.UniqueViolation => query.clone().first_or_fail()?,
+        e => fail e,
+    }
+}
+
+/// Creates in a transaction or savepoint of its own, so a failure leaves an outer transaction usable.
+priv fn create_apart<T: Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { create(record)? }
+    }?
+}
+
 /// Every record, by id.
-pub fn all<T: sql.Table + sql.Row>() -> Vec<T> needs { sql.Db } fails { sql.Error } {
+pub fn all<T: Model + sql.Table + sql.Row>() -> Vec<T> needs { sql.Db } fails { sql.Error } {
     from<T>().all()?
+}
+
+/// What `find` is to `first`: the record `query` finds, or `record`, not saved.
+pub fn find_or_build<T: sql.Table + sql.Row + std.Clone>(move query: Relation<T>, record: T) -> T needs { sql.Db } fails { sql.Error } {
+    let found: Option<T> = query.first()?
+    match found { .Some(r) => r, .None => record.clone() }
+}
+
+// Small changes, without loading the record
+
+/// Adds `by` to a number in one statement, so that no other request's change is lost. Returns the row.
+pub fn increment<T: Model + sql.Table + sql.Row + sql.Params>(id: Key, column: str, by: i64 = 1) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let col = sql.ident(column)
+    change_one<T>(id, sql"$col = coalesce($col, 0) + $by")?
+}
+
+/// Turns a boolean round. Returns the row.
+pub fn toggle<T: Model + sql.Table + sql.Row + sql.Params>(id: Key, column: str) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let col = sql.ident(column)
+    change_one<T>(id, sql"$col = NOT $col")?
+}
+
+/// Sets `updated_at` to now. Returns the row.
+pub fn touch<T: Model + sql.Table + sql.Row + sql.Params>(id: Key) -> T needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let now = timestamp()
+    change_one<T>(id, sql"updated_at = $now")?
+}
+
+/// Sets one column, without validations or callbacks: Rails' `update_column`. Returns the row.
+pub fn update_column<T: Model + sql.Table + sql.Row + sql.Params, V: sql.ToVal>(id: Key, column: str, value: V) -> T needs { sql.Db } fails { Error, sql.Error } {
+    change_one<T>(id, sql"${sql.ident(column)} = ${sql.bind(value)}")?
+}
+
+priv fn change_one<T: Model + sql.Table + sql.Row + sql.Params>(id: Key, set: sql.Query) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let table: sql.Query = sql.Table.table<T>()
+    let all: sql.Query = sql.Table.cols<T>()
+    let key = sql.ident(sql.Table.pk_column<T>())
+    let stored: Option<T> = sql"UPDATE $table SET $set WHERE $key = $id${and_scope<T>()} RETURNING $all".with_prepare(.Always).returning_opt<T>() catch { e => id_error<T, Option<T>>(id, e)? }
+    let .Some(record) = stored else { fail not_found<T>() }
+    record
+}
+
+/// Counts the children of one parent again and stores the number in `column`, as after importing rows
+/// with SQL: `vein.reset_count(vein.key(post.id), Comment.post(), "comments_count")?`.
+pub fn reset_count<C: Model + sql.Table, P: Model + sql.Table>(id: Key, a: BelongsTo<C, P>, column: str) needs { sql.Db } fails { sql.Error } {
+    let parents: sql.Query = sql.Table.table<P>()
+    let children: sql.Query = sql.Table.table<C>()
+    let key = column_of<P>(sql.Table.pk_column<P>())
+    let _ = sql"UPDATE $parents SET ${sql.ident(column)} = (SELECT count(*) FROM $children WHERE ${tie(a)}) WHERE $key = $id".exec()?
+}
+
+// Many records at once
+
+/// What `insert_all` does when a row with the same key is already there.
+pub struct Conflicts {
+    /// The columns that say which rows are the same. They need a unique index. Empty means any.
+    pub unique_by: Vec<str> = [],
+    /// The columns to overwrite in the row that's there. Empty keeps that row as it is.
+    pub update: Vec<str> = [],
+}
+
+/// Inserts many records with as few statements as possible, and returns the rows as stored. Like
+/// Rails' `insert_all!`, it skips validations and callbacks, and a duplicate fails the whole call.
+pub fn insert_all<T: Model + sql.Table + sql.Row + sql.Params + std.Storable + std.Clone>(records: [T]) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    insert_many(records, sql"")?
+}
+
+/// Inserts records, and skips or updates those that are there already, as `conflicts` says. Returns
+/// the rows it wrote, without the ones it skipped.
+///
+///     vein.upsert_all(products, vein.Conflicts { unique_by: ["sku"], update: ["price"] })?
+pub fn upsert_all<T: Model + sql.Table + sql.Row + sql.Params + std.Storable + std.Clone>(records: [T], conflicts: Conflicts) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let target: sql.Query = if conflicts.unique_by.is_empty() { sql"" } else {
+        sql" (${sql.join_queries([sql.ident(c) for c in conflicts.unique_by], ", ")})"
+    }
+    if conflicts.update.is_empty() { return insert_many(records, sql" ON CONFLICT$target DO NOTHING")? }
+    // PostgreSQL has to know which rows are the same before it can update one.
+    if conflicts.unique_by.is_empty() { fail sql.Error.Usage }
+    let sets: Vec<sql.Query> = [sql"${sql.ident(c)} = excluded.${sql.ident(c)}" for c in conflicts.update]
+    let columns: Vec<str> = sql.Row.columns<T>()
+    if columns.contains("updated_at") && !conflicts.update.contains("updated_at") { sets.push(sql"updated_at = excluded.updated_at") }
+    insert_many(records, sql" ON CONFLICT$target DO UPDATE SET ${sql.join_queries(sets, ", ")}")?
+}
+
+/// PostgreSQL takes at most this many values in one statement.
+priv const MAX_BINDS: u64 = 30_000
+
+priv fn insert_many<T: Model + sql.Table + sql.Row + sql.Params + std.Storable + std.Clone>(records: [T], conflict: sql.Query) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if records.is_empty() { return [] }
+    let columns: Vec<str> = sql.Row.columns<T>()
+    let per_statement: u64 = MAX_BINDS / (columns.len() + 1)
+    if records.len() <= per_statement { return insert_rows(records, conflict)? }
+    insert_together([r.clone() for r in records], conflict, per_statement)?
+}
+
+/// Several statements in one transaction, so that either all rows are stored or none.
+priv fn insert_together<T: Model + sql.Table + sql.Row + sql.Params + std.Storable>(records: Vec<T>, conflict: sql.Query, size: u64) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { insert_chunks(records, conflict, size)? }
+    }?
+}
+
+priv fn insert_chunks<T: Model + sql.Table + sql.Row + sql.Params + std.Storable>(records: Vec<T>, conflict: sql.Query, size: u64) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<T> = []
+    let at: u64 = 0
+    while at < records.len() {
+        let end = std.num.min(at + size, records.len())
+        for row in move insert_rows(records[at..end], conflict)? { out.push(row) }
+        at = end
+    }
+    out
+}
+
+priv fn insert_rows<T: Model + sql.Table + sql.Row + sql.Params>(records: [T], conflict: sql.Query) -> Vec<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Every row needs the same columns, so a key counts only when the first record has one.
+    let names: Vec<str> = [pair.0.clone() for pair in written(records[0], true)?]
+    let rows: Vec<sql.Query> = []
+    for record in records {
+        let holes: Vec<sql.Query> = []
+        for pair in written(record, true)? {
+            if names.contains(pair.0) { holes.push(sql.bind(pair.1)) }
+        }
+        if holes.len() != names.len() { fail sql.Error.Usage }
+        rows.push(sql"(${sql.join_queries(holes, ", ")})")
+    }
+    let table: sql.Query = sql.Table.table<T>()
+    let all: sql.Query = sql.Table.cols<T>()
+    let into = sql.join_queries([sql.ident(n) for n in names], ", ")
+    let values = sql.join_queries(rows, ", ")
+    // The number of rows varies, so this isn't worth keeping as a prepared statement.
+    sql"INSERT INTO $table ($into) VALUES $values$conflict RETURNING $all".with_prepare(.Never).returning_all<T>()?
 }
 
 priv fn is_timestamp(column: str) -> bool { column == "created_at" || column == "updated_at" }
 
-priv fn not_found<T: sql.Table>() -> Error {
-    Error.NotFound { detail: "No such record in ${sql.Table.table_name<T>()}" }
-}
+priv fn not_found<T: sql.Table>() -> Error { Error.NotFound { detail: "No record with this id in ${sql.Table.table_name<T>()}" } }

@@ -1,0 +1,152 @@
+/// A `std.Log` sink for busy servers. Workers format their own lines and share one buffer, so a request
+/// never waits for the terminal, pipe or file behind standard error.
+namespace vein
+
+/// Line format of `vein.Log`.
+@derive(Copy, Eq, Show)
+pub enum LogFormat {
+    /// Text on a terminal, JSON anywhere else.
+    Auto,
+    Text,
+    /// One JSON object per line, for log collectors.
+    Json,
+}
+
+@derive(Copy)
+pub struct LogConfig {
+    pub format: LogFormat = .Auto,
+    pub min_level: std.log.Level = .Info,
+}
+
+/// Writes out buffered log lines. `vein.run` calls it ten times a second.
+pub shareable service LogBuffer default LogBuffer.None {
+    fn flush()
+}
+
+/// For sinks that write every line at once, such as `log.Stderr`.
+pub layer LogBuffer.None: LogBuffer {
+    fn flush() {}
+}
+
+/// Buffered lines are written once they reach this many bytes, without waiting for the next flush.
+priv const LOG_BUFFER: u64 = 65_536
+
+/// Logs to standard error in batches: when 64 KiB have gathered, ten times a second, and at once for
+/// a warning or an error. A crash can lose the last tenth of a second of `Info` lines. Spans are
+/// not recorded.
+pub layer Log(config: LogConfig): std.Log, LogBuffer needs { std.sys.Stdio, std.sys.Clock } {
+    let json: bool = writes_json(config)
+    let pending: std.sync.Mutex<std.bytes.Bytes> = log_buffer()
+    // Held while writing, so batches from two workers can't interleave.
+    let writing: std.sync.Mutex<std.bytes.Bytes> = log_buffer()
+    defer log_close(move pending, move writing)
+
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= config.min_level }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level < config.min_level { return }
+        let line = std.bytes.Bytes.with_capacity(192)
+        if json { push_json_line(mut line, level, timestamp(), msg, fields) } else { push_text_line(mut line, level, timestamp(), msg, fields) }
+        let gathered: u64 = pending.with { mut buffer =>
+            buffer.push_bytes(line.view_of())
+            buffer.len()
+        }
+        if gathered >= LOG_BUFFER || level >= .Warn { write_pending(pending, writing) }
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        provide { std.Log.Null } { std.Log.end_span(move open, status, fields) }
+    }
+
+    fn flush() { write_pending(pending, writing) }
+}
+
+priv fn writes_json(config: LogConfig) -> bool needs { std.sys.Stdio } {
+    match config.format {
+        .Json => true,
+        .Text => false,
+        .Auto => !std.sys.Stdio.is_tty(2),
+    }
+}
+
+priv fn log_buffer() -> std.sync.Mutex<std.bytes.Bytes> { std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new()) }
+
+priv fn log_close(move pending: std.sync.Mutex<std.bytes.Bytes>, move writing: std.sync.Mutex<std.bytes.Bytes>) needs { std.sys.Stdio } {
+    write_pending(pending, writing)
+    let _ = std.sync.Mutex.into_inner<std.bytes.Bytes>(move pending)
+    let _ = std.sync.Mutex.into_inner<std.bytes.Bytes>(move writing)
+}
+
+priv fn write_pending(pending: std.sync.Mutex<std.bytes.Bytes>, writing: std.sync.Mutex<std.bytes.Bytes>) needs { std.sys.Stdio } {
+    writing.with { mut batch =>
+        pending.with { mut buffer => std.mem.swap(mut buffer, mut batch) }
+        if batch.len() > 0 {
+            // Nowhere is left to report a failure to write the log.
+            std.sys.Stdio.write_err_bytes_no_sigpipe(batch.view_of()) ?? ()
+            batch.clear()
+        }
+    }
+}
+
+priv fn level_name(level: std.log.Level) -> str {
+    match level {
+        .Trace => "trace",
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+priv fn push_json_line(mut out: std.bytes.Bytes, level: std.log.Level, time: str, msg: str, fields: [std.log.Field]) {
+    out.push_str("{\"time\":\"")
+    out.push_str(time)
+    out.push_str("\",\"level\":\"")
+    out.push_str(level_name(level))
+    out.push_str("\",\"msg\":")
+    std.json.push_str(mut out, msg)
+    for field in fields {
+        out.push_str(",")
+        match field {
+            .Str(name, value) => {
+                std.json.push_str(mut out, name)
+                out.push_str(":")
+                std.json.push_str(mut out, value)
+            },
+            .Int(name, value) => push_json_number(mut out, name, "$value"),
+            .Uint(name, value) => push_json_number(mut out, name, "$value"),
+            .Float(name, value) => push_json_number(mut out, name, "$value"),
+            .Bool(name, value) => push_json_number(mut out, name, "$value"),
+        }
+    }
+    out.push_str("}\n")
+}
+
+priv fn push_json_number(mut out: std.bytes.Bytes, name: str, value: str) {
+    std.json.push_str(mut out, name)
+    out.push_str(":")
+    out.push_str(value)
+}
+
+/// One line per record whatever it contains: text from a client can't forge a second one.
+priv fn push_text_line(mut out: std.bytes.Bytes, level: std.log.Level, time: str, msg: str, fields: [std.log.Field]) {
+    out.push_str(time)
+    out.push_str(" ")
+    out.push_str(level_name(level))
+    out.push_str(" ")
+    out.push_str(one_line(msg))
+    for field in fields {
+        match field {
+            .Str(name, value) => out.push_str(" $name=${one_line(value.to_owned())}"),
+            .Int(name, value) => out.push_str(" $name=$value"),
+            .Uint(name, value) => out.push_str(" $name=$value"),
+            .Float(name, value) => out.push_str(" $name=$value"),
+            .Bool(name, value) => out.push_str(" $name=$value"),
+        }
+    }
+    out.push_str("\n")
+}
+
+priv fn one_line(text: str) -> str { text.replace("\r", "\\r").replace("\n", "\\n") }
