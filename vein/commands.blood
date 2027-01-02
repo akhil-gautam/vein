@@ -1,4 +1,5 @@
-/// The commands every app's `main` answers to: `server`, `routes` and the `db:` ones.
+/// The commands every app's `main` answers to: `server`, `routes`, `jobs`, the `db:` ones, and those of
+/// its extensions.
 namespace vein
 
 /// How `vein.run` serves.
@@ -67,6 +68,26 @@ pub layer CaFile(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.
     }
 }
 
+/// Work a package adds to every app that uses it, such as jobs or file storage. Packages write layers of
+/// it that pass on what isn't theirs, so an app can have several:
+///
+///     pub layer Cleaner: vein.Extension needs { vein.Extension, sql.Db } { .. }
+pub service Extension default Extension.None {
+    /// Whether [[Extension.background]] has anything to do.
+    fn has_background() -> bool { false }
+    /// Runs on a thread of its own in every server process until `stop`. `alone` is true in a process that
+    /// serves no requests, which the `jobs` command starts. After `stop` it has `drain_ms` to finish
+    /// before the process is killed. With `.None`, nobody does that.
+    fn background(_stop: std.sync.Atomic<bool>, _alone: bool, _drain_ms: Option<u64>) { }
+    /// Runs the command `words[0]` and returns its exit code, or `.None` when it isn't one of its own.
+    fn command(_words: [str]) -> Option<u8> { .None }
+    /// Lines for the list of commands.
+    fn usage() -> str { "" }
+}
+
+/// Adds nothing.
+pub layer Extension.None: Extension {}
+
 priv const USAGE: str = "usage: blood run <app>.main -- [command]\n\n  server                 serve the API (default)\n  routes                 print the route table\n  db:migrate [VERSION]   run pending migrations, up to VERSION if given\n  db:rollback [STEPS]    undo the last migration, or the last STEPS\n  db:redo [STEPS]        undo and run them again\n  db:up VERSION          run only this migration\n  db:down VERSION        undo only this migration\n  db:prepare             migrate, and seed a database that was empty\n  db:seed                run the app's seed function\n  db:status              list migrations and whether each has run\n  db:version             the version the schema is at\n  db:schema              describe the tables as they are\n  db:dump [FILE]         write the schema as SQL, to FILE if given\n  db:load FILE           create the schema from such a file\n"
 
 /// The command the program was started with, such as `server` or one of your own. Check it in `main`
@@ -103,7 +124,7 @@ priv layer Progress: Migrating needs { Application, std.sys.Env, std.sys.Stdio, 
 /// Runs the command in the program's first argument and returns its exit code.
 pub fn run(migrations: [Migration], config: Config = Config {}) -> u8
     needs {
-        Application, http.App, sql.Db, LogBuffer, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs,
+        Application, http.App, sql.Db, LogBuffer, Extension, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process,
     }
 {
@@ -126,8 +147,18 @@ pub fn run(migrations: [Migration], config: Config = Config {}) -> u8
                         let probe = http.listen_on(address(config), port(config)?)?
                         std.sys.Net.close(move probe)?
                         say_listening(config, n)?
-                        if !supervise(n, config.drain_ms)? { return 1 }
+                        if !supervise("server", n, config.drain_ms)? { return 1 }
                     }
+                },
+                "jobs" => {
+                    if !Extension.has_background() { return complain("this app has no jobs: see vein g jobs") }
+                    check_migrated(migrations)?
+                    let n = processes()
+                    if args.len() == 3 && args[1] == SUPERVISED {
+                        work_alone(config, .Some(parent_id(args[2])))?
+                    } else if n == 0 {
+                        work_alone(config, .None)?
+                    } else if !supervise("jobs", n, config.drain_ms)? { return 1 }
                 },
                 "routes" => say(draw().to_text())?,
                 "db:migrate" => {
@@ -162,7 +193,12 @@ pub fn run(migrations: [Migration], config: Config = Config {}) -> u8
                     load_schema(std.sys.Fs.read_text(args[1])?)?
                 },
                 _ => {
-                    std.sys.Stdio.eprintln(USAGE)
+                    let done: Option<u8> = Extension.command(args)
+                    if done is .Some(code) {
+                        LogBuffer.flush()
+                        return code
+                    }
+                    std.sys.Stdio.eprintln("$USAGE${Extension.usage()}")
                     return 2
                 },
             }
@@ -176,7 +212,7 @@ pub fn run(migrations: [Migration], config: Config = Config {}) -> u8
             MigrationError.Unknown { version } => complain(migration_error_text(.Unknown { version })),
             MigrationError.Database(cause) => complain(migration_error_text(.Database(cause))),
             Error.Invalid { errors } => complain("$command: ${std.text.join(["${i.field} ${i.message}" for i in errors.items], ", ")}"),
-            Error.BadRequest { detail } | Error.Unauthorized { detail } | Error.Forbidden { detail } | Error.NotFound { detail } | Error.Conflict { detail } => complain("$command: $detail"),
+            Error.BadRequest { detail } | Error.Unauthorized { detail } | Error.Forbidden { detail } | Error.NotFound { detail } | Error.Conflict { detail } | Error.Unavailable { detail } => complain("$command: $detail"),
             Error.NoAction { name } => complain("no action $name"),
             DumpError { reason } => complain("$command: $reason"),
             std.Malformed => complain("$command: the file isn't text"),
@@ -275,7 +311,7 @@ priv fn is_gone(id: u64) -> bool needs { std.sys.Process } {
 /// worker fails, all of them stop and the process ends with an error.
 priv fn serve(config: Config, supervisor: Option<u64>)
     needs {
-        http.App, LogBuffer, std.tasks.Tasks, std.sys.Env, std.sys.Process,
+        http.App, LogBuffer, Extension, std.tasks.Tasks, std.sys.Env, std.sys.Process,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { std.sys.IoError, BadPort }
@@ -295,11 +331,16 @@ priv fn serve(config: Config, supervisor: Option<u64>)
     defer std.sys.Net.close(move listener)?
     let stop = std.sync.Atomic.new<bool>(false)
     let failure = std.sync.Mutex.new<Option<std.sys.IoError>>(.None)
+    let drain: Option<u64> = if supervisor is .Some(_) { .Some(config.drain_ms) } else { .None }
     provide { CountedConnections } {
         scope {
             let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 1..n {
-                let worker: std.tasks.Task<(), std.tasks.NoError> = fork { stop_all(stop, failure, work(listener, options, n, stop)) }
+            // One fork for both kinds of work: with many layers, Blood 0.0.30 refuses to compile a second one here.
+            let beside = if Extension.has_background() { 1u64 } else { 0u64 }
+            for i in 1..n + beside {
+                let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if i < n { stop_all(stop, failure, work(listener, options, n, stop)) } else { Extension.background(stop, false, drain) }
+                }
                 others.push_linear(move worker)
             }
             stop_all(stop, failure, work_first(listener, signals, options, n, stop, supervisor))
@@ -307,6 +348,30 @@ priv fn serve(config: Config, supervisor: Option<u64>)
         }
     }
     if std.sync.Mutex.into_inner<Option<std.sys.IoError>>(move failure) is .Some(e) { fail e }
+}
+
+/// Only the background work of this app's extensions, until SIGINT or SIGTERM.
+priv fn work_alone(config: Config, supervisor: Option<u64>)
+    needs { LogBuffer, Extension, std.tasks.Tasks, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let stop = std.sync.Atomic.new<bool>(false)
+    let drain: Option<u64> = if supervisor is .Some(_) { .Some(config.drain_ms) } else { .None }
+    scope {
+        let work: std.tasks.Task<(), std.tasks.NoError> = fork {
+            Extension.background(stop, true, drain)
+            stop.store(true, .Release)
+        }
+        while !stop.load(.Acquire) {
+            let got: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(TICK_MS * 1_000_000)) ?? .None
+            LogBuffer.flush()
+            if got is .Some(_) || (supervisor is .Some(id) && is_gone(id)) { stop.store(true, .Release) }
+        }
+        work.join_ok()
+    }
+    LogBuffer.flush()
 }
 
 /// One worker, until `stop`. Returns what went wrong, if anything.

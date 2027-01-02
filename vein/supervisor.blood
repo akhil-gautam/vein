@@ -28,15 +28,15 @@ priv struct Slots {
     turn: std.sync.Atomic<u64>,
 }
 
-/// Keeps `n` copies of `server` running until SIGINT or SIGTERM. SIGHUP replaces them one at a time
+/// Keeps `n` copies of `command`, which is `server` or `jobs`, running until SIGINT or SIGTERM. SIGHUP replaces them one at a time
 /// with the program now at the same path. Returns whether it ended because it was asked to.
-priv fn supervise(n: u64, drain_ms: u64) -> bool
+priv fn supervise(command: str, n: u64, drain_ms: u64) -> bool
     needs { std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let slots = Slots {
         program: std.sys.Process.self_path()?,
-        args: ["server", SUPERVISED, "${std.sys.Process.pid()}"],
+        args: [command.clone(), SUPERVISED, "${std.sys.Process.pid()}"],
         // A little longer than the process itself allows.
         drain_ns: (drain_ms + 2000) * 1_000_000,
         stop: std.sync.Atomic.new<bool>(false),
@@ -77,10 +77,10 @@ priv fn keep_running(slots: Slots, i: u64) needs { std.tasks.Tasks, std.sys.Proc
             .Err(e) => std.text.show(e.kind),
         }
         if slots.stop.load(.Acquire) { return }
-        std.sys.Stdio.eprintln("error: server process ${i + 1} ended ($end), restarting it")
+        std.sys.Stdio.eprintln("error: process ${i + 1} ended ($end), restarting it")
         failed_starts = if std.sys.Clock.now() - began < STARTED_NS { failed_starts + 1 } else { 0 }
         if failed_starts >= MAX_FAILED_STARTS {
-            std.sys.Stdio.eprintln("error: server process ${i + 1} failed to start $failed_starts times in a row, stopping")
+            std.sys.Stdio.eprintln("error: process ${i + 1} failed to start $failed_starts times in a row, stopping")
             slots.gave_up.store(true, .Release)
             slots.stop.store(true, .Release)
             return
@@ -132,7 +132,7 @@ priv fn replace(slots: Slots, i: u64, move old: std.sys.IoChild) -> std.sys.IoCh
         .Ok(new) => {
             let ended: Option<std.sys.Exit> = new.wait_within(PROVING_NS) ?? .Some(.Unknown)
             if ended is .Some(exit) {
-                std.sys.Stdio.eprintln("error: the replacement for server process ${i + 1} ended (${exit_text(exit)}), keeping the old one")
+                std.sys.Stdio.eprintln("error: the replacement for process ${i + 1} ended (${exit_text(exit)}), keeping the old one")
                 new.abort()
                 return move old
             }
@@ -140,7 +140,7 @@ priv fn replace(slots: Slots, i: u64, move old: std.sys.IoChild) -> std.sys.IoCh
             move new
         },
         .Err(e) => {
-            std.sys.Stdio.eprintln("error: can't replace server process ${i + 1}: ${std.text.show(e.kind)}")
+            std.sys.Stdio.eprintln("error: can't replace process ${i + 1}: ${std.text.show(e.kind)}")
             move old
         },
     }

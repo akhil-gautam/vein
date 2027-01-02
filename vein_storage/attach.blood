@@ -1,0 +1,482 @@
+/// Tying files to records.
+namespace vein_storage
+
+/// What a model's files are. Next to its `impl vein.Model`:
+///
+///     impl vein_storage.HasFiles for User {
+///         fn files() -> Vec<vein_storage.Slot> { [
+///             vein_storage.one("avatar", types: ["image/*"], max_size: .Some(5_000_000)),
+///             vein_storage.many("images"),
+///         ] }
+///     }
+pub trait HasFiles { fn files() -> Vec<Slot> }
+
+/// One name that files are attached under.
+pub struct Slot { priv name: str, priv several: bool, priv options: SlotOptions }
+
+/// What an attachment allows, in place of what holds for the whole app.
+pub struct SlotOptions {
+    /// Where its files are kept. Empty for the app's.
+    pub service: str = "",
+    /// The largest file in bytes.
+    pub max_size: Option<u64> = .None,
+    /// The types it may have, such as `["image/*", "application/pdf"]`. Empty for the app's.
+    pub types: Vec<str> = [],
+    /// The most files of a [[many]].
+    pub max_files: Option<u64> = .None,
+    pub variants: Vec<Named> = [],
+}
+
+/// A transform with a name, such as `thumb`.
+pub struct Named {
+    pub name: str,
+    pub transform: Transform,
+    /// Makes it in the background as soon as a file is attached, and not when somebody first asks for it.
+    pub ahead: bool = false,
+}
+
+/// One file per record: Rails' `has_one_attached`.
+pub fn one(name: str, move options: SlotOptions = SlotOptions {}) -> Slot { Slot { name: name.clone(), several: false, options } }
+
+/// Any number of files per record: Rails' `has_many_attached`.
+pub fn many(name: str, move options: SlotOptions = SlotOptions {}) -> Slot { Slot { name: name.clone(), several: true, options } }
+
+/// What can be attached: a [[File]], or the signed id of one that is stored already. `Nothing` takes off and
+/// deletes what was there: in Rails, `user.avatar = nil`.
+pub enum Source { File(File), Signed(str), Nothing }
+
+pub trait ToSource { fn to_source(x: Self) -> Source }
+
+impl ToSource for File { fn to_source(x: File) -> Source { .File(x.clone()) } }
+impl ToSource for str { fn to_source(x: str) -> Source { .Signed(x.clone()) } }
+impl ToSource for Source { fn to_source(x: Source) -> Source { x.clone() } }
+
+/// What has to be known of a record to find its files.
+priv struct Owner { kind: str, id: str, stamped: bool, row: sql.Query }
+
+priv fn owner<T: vein.Model + sql.Table + sql.Row + sql.Params>(record: T) -> Owner fails { vein.Error, sql.Error } {
+    let key = vein.url_key(record)?
+    let id: str = key.to_text()
+    // A record that isn't saved has a blank id, and all of those would share their files.
+    if id == "0" || id == "00000000-0000-0000-0000-000000000000" { fail bad("base", "must be saved before files are attached", "unsaved") }
+    Owner { kind: sql.Table.table_name<T>().clone(), id, stamped: [c.name.clone() for c in sql.Table.column_defs<T>()].contains("updated_at"), row: if vein.Model.key<T>().is_empty() { sql"${sql.ident(sql.Table.pk_column<T>())} = $key" } else { sql"${id_text<T>()} = $id" } }
+}
+
+priv fn bad(field: str, message: str, kind: str) -> vein.Error {
+    let errors = vein.Errors.new()
+    errors.add_kind(field, message, kind: kind.clone(), value: "")
+    vein.Error.Invalid { errors }
+}
+
+priv fn slot<T: HasFiles>(name: str) -> Slot fails { vein.Error } {
+    for s in HasFiles.files<T>() { if s.name == name { return s.clone() } }
+    fail vein.Error.NotFound { detail: "No files are called `$name` here" }
+}
+
+/// Attaches `source` to a saved record as `name`, and returns its blob. For a [[one]] it takes the place
+/// of the file that was there, which is then deleted in the background. For a [[many]] it's added.
+///
+///     let _ = vein_storage.attach(user, "avatar", vein_storage.file("me.png", bytes))?
+///     let _ = vein_storage.attach(user, "avatar", signed_id)?
+///
+/// Fails with `Error.Invalid` when the file is too large or of a type that isn't allowed.
+pub fn attach<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params, S: ToSource>(record: T, name: str, source: S) -> Blob
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let given: Source = ToSource.to_source(source)
+    if given is .Nothing { fail bad(name, "can't be blank", "blank") }
+    let blobs = put_all(record, name, [given], false)?
+    blobs[0].clone()
+}
+
+/// Attaches several files to a [[many]], after those it has. All are attached, or none.
+pub fn attach_all<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params, S: ToSource>(record: T, name: str, sources: [S]) -> Vec<Blob>
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    put_all(record, name, [ToSource.to_source(s) for s in sources], false)?
+}
+
+/// Makes `sources` the only files called `name`: what assigning does in Rails. To keep one of the old
+/// files, pass its signed id. The others are deleted in the background.
+pub fn replace<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params, S: ToSource>(record: T, name: str, sources: [S]) -> Vec<Blob>
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    put_all(record, name, [ToSource.to_source(s) for s in sources], true)?
+}
+
+priv fn put_all<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, sources: [Source], replacing: bool) -> Vec<Blob>
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let of = owner(record)?
+    let given = [Given { slot: slot<T>(name)?, sources: [s.clone() for s in sources] }]
+    let ready = prepare(given, vein.Errors.new())?
+    try {
+        sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { tie(of, ready, replacing)? } }?
+    } catch { e => { abandon(ready); fail e } }
+    [b.blob.clone() for b in ready[0].files]
+}
+
+/// Saves a new record with files, and neither when the record or a file isn't valid:
+///
+///     let user = vein_storage.create(user, [("avatar", source)])?
+pub fn create<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(record: T, files: [(str, Source)]) -> T
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let ready = prepare(given<T>(files)?, mistakes(record))?
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let saved: T = vein.create(record)?
+                tie(owner(saved)?, ready, false)?
+                saved
+            }
+        }?
+    } catch { e => { abandon(ready); fail e } }
+}
+
+/// Like `vein.update`, with files: that of a [[one]] is replaced, and a [[many]] gets them added.
+pub fn update<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params + std.Clone + std.Storable>(before: T, after: T, files: [(str, Source)]) -> T
+    needs { Files, Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let ready = prepare(given<T>(files)?, mistakes(after))?
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                // Before the record's row, as [[attach]] does. In another order, the two could wait for each other.
+                let of = owner(before)?
+                for r in ready { of.lock(r.slot.name)? }
+                let saved: T = vein.update(before, after)?
+                tie(owner(saved)?, ready, false)?
+                saved
+            }
+        }?
+    } catch { e => { abandon(ready); fail e } }
+}
+
+/// What's wrong with the record itself, so that nothing is uploaded for one that can't be saved.
+priv fn mistakes<T: vein.Model + std.Clone + std.Storable>(record: T) -> vein.Errors {
+    let trial: T = record.clone()
+    vein.Model.before_validation(mut trial)
+    let errors = vein.Errors.new()
+    vein.Model.validate(trial, mut errors)
+    errors
+}
+
+/// The sources for one name.
+priv struct Given { slot: Slot, sources: Vec<Source> }
+
+/// The stored files for one name. `fresh` ones were stored just now.
+priv struct Ready { slot: Slot, files: Vec<Stored>, clear: bool = false }
+priv struct Stored { blob: Blob, fresh: bool }
+
+priv fn given<T: HasFiles>(files: [(str, Source)]) -> Vec<Given> fails { vein.Error } {
+    let out: Vec<Given> = []
+    for s in HasFiles.files<T>() {
+        let sources: Vec<Source> = [f.1.clone() for f in files if f.0 == s.name]
+        if !sources.is_empty() { out.push(Given { slot: s.clone(), sources }) }
+    }
+    for f in files { let _ = slot<T>(f.0)? }
+    out
+}
+
+/// Checks everything first, then stores what is new. Fails with all that is wrong at once.
+priv fn prepare(all: [Given], move errors: vein.Errors) -> Vec<Ready> needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let config = Settings.config()
+    let known: Vec<Vec<Option<Blob>>> = []
+    for g in all {
+        let blobs: Vec<Option<Blob>> = []
+        if !g.slot.several && g.sources.len() > 1 { errors.add_kind(g.slot.name, "takes only one file", kind: "too_many", value: "1") }
+        for source in g.sources {
+            match source {
+                .Nothing => blobs.push(.None),
+                .File(f) => {
+                    let found = if f.identify { identify(f.bytes.slice(0, std.num.min(f.bytes.len(), HEAD)), f.filename, f.content_type) } else { media_type(f.content_type) }
+                    g.slot.check(config, f.bytes.len(), found, mut errors)
+                    blobs.push(.None)
+                },
+                .Signed(id) => {
+                    let blob = find_signed(id)?
+                    match blob {
+                        .Some(b) => {
+                            let seen = identified(b)?
+                            match seen {
+                                .Some(real) => {
+                                    g.slot.check(config, std.num.max(real.byte_size, 0).to_u64(), real.content_type, mut errors)
+                                    blobs.push(.Some(real))
+                                },
+                                .None => errors.add_kind(g.slot.name, "hasn't been uploaded", kind: "missing", value: ""),
+                            }
+                        },
+                        .None => errors.add_kind(g.slot.name, "isn't a file we know", kind: "invalid", value: ""),
+                    }
+                },
+            }
+        }
+        known.push(blobs)
+    }
+    if !errors.is_empty() { fail vein.Error.Invalid { errors } }
+    let out: Vec<Ready> = []
+    for i in 0..all.len() {
+        let files: Vec<Stored> = []
+        for j in 0..all[i].sources.len() {
+            if known[i][j] is .Some(b) {
+                files.push(Stored { blob: b.clone(), fresh: false })
+                continue
+            }
+            let .File(f) = all[i].sources[j] else { continue }
+            let blob = store(f, all[i].slot.options.service) catch {
+                e => {
+                    abandon(out)
+                    abandon([Ready { slot: all[i].slot.clone(), files }])
+                    fail e
+                },
+            }
+            files.push(Stored { blob, fresh: true })
+        }
+        out.push(Ready { slot: all[i].slot.clone(), files, clear: all[i].sources.any { s => s is .Nothing } })
+    }
+    out
+}
+
+priv fn Slot.check(s: Slot, config: Config, size: u64, content_type: str, mut errors: vein.Errors) {
+    if s.options.max_size is .Some(most) && size > most { errors.add_kind(s.name, "is larger than ${show_size(most)}", kind: "too_large", value: "$most") }
+    let types: Vec<str> = if s.options.types.is_empty() { config.types.clone() } else { s.options.types.clone() }
+    if !allows(types, content_type) { errors.add_kind(s.name, "can't be a file of this type", kind: "type", value: content_type.clone()) }
+}
+
+/// Such as `10 MB`.
+priv fn show_size(n: u64) -> str {
+    for base in [1024u64, 1000u64] {
+        if n >= base * base && n % (base * base) == 0 { return "${n / (base * base)} MB" }
+        if n >= base && n % base == 0 { return "${n / base} KB" }
+    }
+    "$n bytes"
+}
+
+/// Looks at the first bytes of a file that came straight from a client, who could have said anything about
+/// it. `.None` when it isn't there.
+priv fn identified(b: Blob) -> Option<Blob> needs { Files, Settings, sql.Db } fails { vein.Error, sql.Error } {
+    let meta = b.meta()
+    if meta.identified { return .Some(b.clone()) }
+    let head = Files.get(b.service, b.key, .Some(Span { from: 0, to: HEAD })) catch {
+        Problem.NotFound => return .None,
+        p => fail p.to_error(),
+    }
+    let real = b.clone()
+    real.content_type = identify(head, b.filename, b.content_type)
+    meta.identified = true
+    real.metadata = std.json.encode(meta)
+    let _ = sql"UPDATE storage_blobs SET content_type = ${real.content_type}, metadata = ${real.metadata} WHERE id = ${real.id}".exec()?
+    .Some(real)
+}
+
+/// Deletes what was stored for a record that couldn't be saved. What can't be deleted now, [[sweep]] finds.
+priv fn abandon(all: [Ready]) needs { Files, Settings, sql.Db, std.sys.Clock } {
+    for r in all {
+        for f in r.files {
+            if f.fresh { f.blob.purge() catch { e => Settings.report("can't delete ${f.blob.key} yet: ${std.text.show(e)}") } }
+        }
+    }
+}
+
+/// Writes the attachments. Runs in a transaction.
+priv fn tie(of: Owner, all: [Ready], replacing: bool) needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let now = vein.DateTime.now()
+    for r in all {
+        of.lock(r.slot.name)?
+        let old = attachments(of, r.slot.name).all()?
+        let ids: Vec<i64> = [f.blob.id for f in r.files]
+        let gone: Vec<Attachment> = if r.slot.several && !replacing && !r.clear { [] } else { [a.clone() for a in old if !ids.contains(a.blob_id)] }
+        let have: Vec<i64> = [a.blob_id for a in old]
+        let added: u64 = 0
+        for a in gone { let _ = sql"DELETE FROM storage_attachments WHERE id = ${a.id}".exec()? }
+        for id in ids {
+            if have.contains(id) { continue }
+            have.push(id)
+            added += 1
+            let _ = sql"INSERT INTO storage_attachments (name, record_type, record_id, blob_id, created_at) VALUES (${r.slot.name}, ${of.kind}, ${of.id}, $id, $now)".exec()?
+        }
+        if r.slot.options.max_files is .Some(most) && old.len() - gone.len() + added > most {
+            fail bad(r.slot.name, "can't be more than $most files", "too_many")
+        }
+        purge_soon([a.blob_id for a in gone])?
+        for f in r.files { f.follow_up(r.slot)? }
+    }
+    of.touch()?
+}
+
+/// Two requests that replace the same file must not both add theirs.
+priv fn Owner.lock(o: Owner, name: str) needs { sql.Db } fails { sql.Error } { vein.advisory_lock("storage ${o.kind} ${o.id} $name")? }
+
+priv fn Owner.touch(o: Owner) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !o.stamped { return }
+    let now = vein.DateTime.now()
+    let _ = sql"UPDATE ${sql.ident(o.kind)} SET updated_at = $now WHERE ${o.row}".exec()?
+}
+
+/// What is still to be done with a file, as jobs.
+priv fn Stored.follow_up(s: Stored, slot: Slot) needs { Files, Settings, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if Settings.config().analyze && !s.blob.meta().analyzed { enqueue(Work { task: "analyze", blob_id: s.blob.id })? }
+    if !s.fresh && !Files.copies(s.blob.service).is_empty() { enqueue(Work { task: "mirror", blob_id: s.blob.id })? }
+    for v in slot.options.variants {
+        if v.ahead { enqueue(Work { task: "variant", blob_id: s.blob.id, transform: .Some(v.transform) })? }
+    }
+}
+
+priv fn attachments(of: Owner, name: str) -> vein.Relation<Attachment> {
+    vein.from<Attachment>().where_eq("record_type", of.kind).where_eq("record_id", of.id).where_eq("name", name).order("id")
+}
+
+priv fn blobs_of(of: Owner, name: str) -> vein.Relation<Blob> {
+    let on = sql"JOIN storage_attachments ON storage_attachments.blob_id = storage_blobs.id"
+    vein.from<Blob>().join(on)
+        .where(sql"storage_attachments.record_type = ${of.kind} AND storage_attachments.record_id = ${of.id} AND storage_attachments.name = $name")
+        .order_by(sql"storage_attachments.id", sql"storage_attachments.id DESC")
+}
+
+/// The file called `name`, if the record has one. Of a [[many]] it's the first.
+pub fn attached<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str) -> Option<Blob> needs { sql.Db } fails { vein.Error, sql.Error } {
+    let _ = slot<T>(name)?
+    blobs_of(owner(record)?, name).first()?
+}
+
+/// All files called `name`, in the order they were attached.
+pub fn all_attached<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str) -> Vec<Blob> needs { sql.Db } fails { vein.Error, sql.Error } {
+    let _ = slot<T>(name)?
+    blobs_of(owner(record)?, name).all()?
+}
+
+pub fn is_attached<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str) -> bool needs { sql.Db } fails { vein.Error, sql.Error } {
+    let _ = slot<T>(name)?
+    attachments(owner(record)?, name).exists()?
+}
+
+/// The files of many records, read with two queries.
+pub struct Loaded { priv attachments: Vec<Attachment>, priv blobs: std.Map<i64, Blob> }
+
+/// The files called `name` of all `records`, so that a list of them doesn't need a query for each: Rails'
+/// `with_attached_avatar`.
+///
+///     let avatars = vein_storage.load(users, "avatar")?
+///     for user in users { let avatar = avatars.one(user)? }
+pub fn load<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(records: [T], name: str) -> Loaded needs { sql.Db } fails { vein.Error, sql.Error } {
+    let _ = slot<T>(name)?
+    let blobs: std.Map<i64, Blob> = std.Map.new()
+    if records.len() == 0 { return Loaded { attachments: [], blobs } }
+    let ids: Vec<str> = []
+    for r in records { ids.push(owner(r)?.id.clone()) }
+    let found = vein.from<Attachment>().where_eq("record_type", sql.Table.table_name<T>()).where_eq("name", name).where_in("record_id", ids).order("id").all()?
+    for b in vein.from<Blob>().where_in("id", [a.blob_id for a in found]).all()? { let _ = blobs.insert(b.id, b.clone()) }
+    Loaded { attachments: found, blobs }
+}
+
+/// The record's files, in the order they were attached.
+pub fn Loaded.of<T: vein.Model + sql.Table + sql.Row + sql.Params>(l: Loaded, record: T) -> Vec<Blob> fails { vein.Error, sql.Error } {
+    let id = owner(record)?.id
+    let out: Vec<Blob> = []
+    for a in l.attachments {
+        if a.record_id != id { continue }
+        let found: Option<Blob> = try l.blobs.get(a.blob_id)
+        if found is .Some(b) { out.push(b) }
+    }
+    out
+}
+
+/// The record's file, if it has one.
+pub fn Loaded.one<T: vein.Model + sql.Table + sql.Row + sql.Params>(l: Loaded, record: T) -> Option<Blob> fails { vein.Error, sql.Error } {
+    let all = l.of(record)?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Only records that have a file called `name`.
+pub fn having<T: HasFiles + sql.Table + vein.Model>(move records: vein.Relation<T>, name: str) -> vein.Relation<T> {
+    records.where(sql"${id_text<T>()} IN (${files_of<T>(name)})")
+}
+
+/// Only records that have a file called `name` for which `condition` holds:
+///
+///     vein_storage.having_file(vein.from<User>(), "avatar", sql"storage_blobs.byte_size > 1000000")
+pub fn having_file<T: HasFiles + sql.Table + vein.Model>(move records: vein.Relation<T>, name: str, condition: sql.Query) -> vein.Relation<T> {
+    records.where(sql"${id_text<T>()} IN (${files_of<T>(name)} AND ($condition))")
+}
+
+/// Only records without a file called `name`.
+pub fn lacking<T: HasFiles + sql.Table + vein.Model>(move records: vein.Relation<T>, name: str) -> vein.Relation<T> {
+    records.where(sql"${id_text<T>()} NOT IN (${files_of<T>(name)})")
+}
+
+/// The ids of records that have such a file. Not a correlated EXISTS, which Blood's SQLite can't join in.
+priv fn files_of<T: sql.Table>(name: str) -> sql.Query {
+    let table = sql.Table.table_name<T>()
+    sql"SELECT storage_attachments.record_id FROM storage_attachments JOIN storage_blobs ON storage_blobs.id = storage_attachments.blob_id WHERE storage_attachments.record_type = $table AND storage_attachments.name = $name"
+}
+
+/// A record's id as the attachments have it.
+priv fn id_text<T: sql.Table + vein.Model>() -> sql.Query {
+    let keys: Vec<str> = vein.Model.key<T>()
+    if keys.is_empty() { keys.push(sql.Table.pk_column<T>().clone()) }
+    sql.join_queries([sql"CAST(${sql.Table.table<T>()}.${sql.ident(k)} AS text)" for k in keys], " || '_' || ")
+}
+
+/// Takes the files called `name` off the record and keeps them, until you call [[Blob.purge]]. With `only`, just
+/// that one. Returns the ids of their blobs.
+pub fn detach<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, only: Option<Blob> = .None) -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    take_off(record, name, only, true)?
+}
+
+priv fn take_off<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, only: Option<Blob>, keep: bool) -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let _ = slot<T>(name)?
+    let of = owner(record)?
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let ids: Vec<i64> = []
+            of.lock(name)?
+            for a in attachments(of, name).all()? {
+                if only is .Some(b) && b.id != a.blob_id { continue }
+                let _ = sql"DELETE FROM storage_attachments WHERE id = ${a.id}".exec()?
+                if keep { let _ = sql"UPDATE storage_blobs SET kept = true WHERE id = ${a.blob_id}".exec()? }
+                ids.push(a.blob_id)
+            }
+            if !ids.is_empty() { of.touch()? }
+            ids
+        }
+    }?
+}
+
+/// Takes the files called `name` off the record and deletes them now. With `only`, just that one. A file that
+/// another record has too is kept.
+pub fn purge<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, only: Option<Blob> = .None) needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    for id in take_off(record, name, only, false)? { purge_id(id)? }
+}
+
+/// Like [[purge]], but a job deletes the files, so the request doesn't wait for it.
+pub fn purge_later<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, only: Option<Blob> = .None) needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let ids = take_off(record, name, only, false)?
+    purge_soon(ids)?
+}
+
+/// Deletes the file, its variants and its row now, unless it's attached to a record.
+pub fn Blob.purge(b: Blob) needs { Files, Settings, sql.Db, std.sys.Clock } fails { sql.Error } { purge_id(b.id)? }
+
+/// The same in the background.
+pub fn Blob.purge_later(b: Blob) needs { sql.Db, std.sys.Clock } fails { sql.Error } { purge_soon([b.id])? }
+
+/// What deletes all files of a record with it. Rails does this by itself; here the model says so:
+///
+///     fn before_destroy(user: User) -> vein.Effects { vein.Effects.of(vein_storage.gone(user)) }
+///
+/// Without it, the files stay, since a model's callbacks are its own.
+pub fn gone<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T) -> Vec<sql.Query> {
+    let of: Option<Owner> = try owner(record)
+    let .Some(o) = of else { return [] }
+    // Under a name no record has, so that a new one with the same id can't get them.
+    let out: Vec<sql.Query> = [sql"UPDATE storage_attachments SET record_type = '', record_id = CAST(id AS text) WHERE record_type = ${o.kind} AND record_id = ${o.id}"]
+    for q in vein_pulse.queries(Work { task: "gone" }) { out.push(q.clone()) }
+    out
+}

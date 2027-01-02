@@ -9,24 +9,47 @@ pub struct Plan {
 
 pub fn Plan.new() -> Plan { Plan { files: [], notes: [] } }
 
+/// Whether `path` is there, or will be.
+pub fn Plan.has(p: Plan, path: str) -> bool needs { std.sys.Fs } fails { Failed } {
+    for file in p.files { if file.0 == path { return true } }
+    exists(path)?
+}
+
 /// Adds a new file, refusing to replace one that exists.
 priv fn Plan.create(mut p: Plan, path: str, move text: str) needs { std.sys.Fs } fails { Failed } {
-    if exists(path)? { fail Failed { message: "$path already exists" } }
+    if p.has(path)? { fail Failed { message: "$path already exists" } }
     p.notes.push("create  $path")
+    p.files.push((path.clone(), text))
+}
+
+/// What `path` holds, with the changes planned so far.
+priv fn Plan.text(p: Plan, path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    for file in p.files { if file.0 == path { return file.1.clone() } }
+    read(path)?
+}
+
+/// Replaces what `path` holds.
+priv fn Plan.replace(mut p: Plan, path: str, move text: str) {
+    for i in 0..p.files.len() {
+        if p.files[i].0 == path {
+            p.files[i].1 = text
+            return
+        }
+    }
+    p.notes.push("update  $path")
     p.files.push((path.clone(), text))
 }
 
 /// Inserts `text` above the line holding `// vein:<marker>` in `path`.
 priv fn Plan.insert(mut p: Plan, path: str, marker: str, text: str) needs { std.sys.Fs } fails { Failed } {
-    let source = read(path)?
+    let source = p.text(path)?
     let at: Option<u64> = try source.find("// vein:$marker")
     let .Some(found) = at else {
         fail Failed { message: "$path has no \"// vein:$marker\" line, so Vein can't tell where to add to it" }
     }
     let start: u64 = found
     while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
-    p.notes.push("update  $path")
-    p.files.push((path.clone(), "${source[0..start]}$text${source[start..source.len()]}"))
+    p.replace(path, "${source[0..start]}$text${source[start..source.len()]}")
 }
 
 /// Writes every file and returns one line of news per file.
@@ -50,7 +73,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Failed } {
 }
 
 /// The release of Vein this program belongs to, and that the projects it creates depend on.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// The Blood release Vein is built and tested with.
 priv const TOOLCHAIN: str = "0.0.30"
@@ -77,6 +100,7 @@ pub fn plan_app(raw: str, postgres: bool) -> Plan needs { std.sys.Fs } fails { F
     p.create("$raw/routes.blood", fill(ROUTES, v))?
     p.create("$raw/db/migrations.blood", fill(MIGRATIONS, v))?
     p.create("$raw/AGENTS.md", fill(AGENTS, v))?
+    p.create("$raw/tests/fakes.blood", fill(FAKES, v))?
     p.create("$raw/.gitignore", GITIGNORE.clone())?
     p
 }
@@ -122,7 +146,10 @@ priv fn parent_kinds(names: Names, fields: [Field], key: KeyKind) -> Vec<KeyKind
 }
 
 /// `vein g model`: the model and the migration that creates its table.
-pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
+pub fn plan_model(mut p: Plan, app: str, names: Names, all: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
+    let fields: Vec<Field> = [f.clone() for f in all if !f.is_file()]
+    let files: Vec<Field> = [f.clone() for f in all if f.is_file()]
+    if !files.is_empty() && !p.has("storage.blood")? { plan_storage(mut p, app, now)? }
     let lines: str = ""
     let blanks: str = ""
     let permits: str = ""
@@ -154,6 +181,12 @@ pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], key: Key
             extras.push("\npub fn ${names.model}.${f.parent}() -> vein.BelongsTo<${names.model}, $parent> { vein.belongs_to(\"${f.name}\") }\n")
         }
     }
+    let callbacks: str = ""
+    if !files.is_empty() {
+        let slots: Vec<str> = ["vein_storage.${if f.kind is .File { "one" } else { "many" }}(\"${f.name}\")" for f in files]
+        callbacks = "\n    /// Its files go with it.\n    fn before_destroy(${names.one}: ${names.model}) -> vein.Effects { vein.Effects.of(vein_storage.gone(${names.one})) }\n"
+        extras.push("\n/// What may be attached: `vein_storage.one(\"avatar\", types: [\"image/*\"], max_size: .Some(5_000_000))`.\nimpl vein_storage.HasFiles for ${names.model} {\n    fn files() -> Vec<vein_storage.Slot> { [${std.text.join(slots, ", ")}] }\n}\n")
+    }
     columns.push("vein.timestamps()")
     changes.push("vein.create_table(\"${names.many}\", [\n                ${std.text.join(columns, ",\n                ")},\n            ])")
     // A list can be sorted by it.
@@ -162,7 +195,7 @@ pub fn plan_model(mut p: Plan, app: str, names: Names, fields: [Field], key: Key
     let rules: str = if unique.is_empty() { "" } else { "\n    fn unique() -> Vec<vein.Unique> { [${std.text.join(unique, ", ")}] }\n" }
     p.create("models/${names.one}.blood", fill(MODEL, [
         ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),
-        ("fields", lines), ("blanks", blanks), ("permits", permits), ("validations", validations), ("rules", rules), ("extras", extras),
+        ("fields", lines), ("blanks", blanks), ("permits", permits), ("validations", validations), ("rules", "$rules$callbacks"), ("extras", extras),
         ("key", if key is .Uuid { "vein.Uuid" } else { "i64" }), ("no_key", if key is .Uuid { "vein.Uuid.nil()" } else { "0" }),
     ]))?
     plan_changes(mut p, "create_${names.many}", changes, now)?
@@ -180,6 +213,7 @@ pub fn plan_named_migration(mut p: Plan, name: str, fields: [Field], now: i64) n
     let table = parts[parts.len() - 1].clone()
     let changes: Vec<str> = []
     for f in fields {
+        if f.is_file() { fail Failed { message: "${f.name} needs no migration: add it to the model's files" } }
         let column = f.column(table, if f.parent.is_empty() { .Int } else { key_kind(f.parent)? ?? .Int })
         if adds && f.kind is .Enum {
             changes.push("vein.create_enum(\"${f.enum_type(table)}\", [${std.text.join(["\"$w\"" for w in f.words], ", ")}])")
@@ -207,7 +241,7 @@ pub fn plan_migration(mut p: Plan, name: str, statement: str, undo: str, now: i6
 priv fn plan_entry(mut p: Plan, template: str, name: str, content: str, now: i64) needs { std.sys.Fs } fails { Failed } {
     let path = "db/migrations.blood"
     // Two migrations in one second, or a clock set back, must still sort after the last one.
-    let version = std.num.max(now, last_version(read(path)?) + 1)
+    let version = std.num.max(now, last_version(p.text(path)?) + 1)
     p.insert(path, "migrations", fill(template, [("version", "$version"), ("name", name.clone()), ("content", content.clone())]))?
 }
 
@@ -218,23 +252,26 @@ priv fn last_version(source: str) -> i64 {
         // `version: N` is how Vein 0.1 wrote it.
         let after: Option<std.text.Pair> = try std.text.split_once(line, if line.contains("version: ") { "version: " } else { "migration(" })
         let .Some(pair) = after else { continue }
-        let digits = std.text.split_once(pair.after, ",") catch { NotFound {} => continue }
-        top = std.num.max(top, std.num.parse_i64(digits.before) ?? 0)
+        let end: u64 = 0
+        while end < pair.after.len() && is_digit(pair.after.byte(end)) { end += 1 }
+        top = std.num.max(top, std.num.parse_i64(pair.after[0..end]) ?? 0)
     }
     top
 }
 
 /// `vein g scaffold`: a model, its REST controller, routes and a test.
-pub fn plan_scaffold(mut p: Plan, app: str, names: Names, fields: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
-    plan_model(mut p, app, names, fields, key, now)?
+pub fn plan_scaffold(mut p: Plan, app: str, names: Names, all: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
+    plan_model(mut p, app, names, all, key, now)?
+    let fields: Vec<Field> = [f.clone() for f in all if !f.is_file()]
+    let files: Vec<str> = ["\"${f.name}\"" for f in all if f.is_file()]
     let parents = parent_kinds(names, fields, key)?
     let samples = ["\"${fields[i].name}\":${fields[i].sample(parents[i])}" for i in 0..fields.len()]
     let is_child = fields.any { f => f.kind is .References && !f.optional }
     let v = [
         ("app", app.clone()), ("model", names.model.clone()), ("one", names.one.clone()), ("many", names.many.clone()),
-        ("sample", std.text.join(samples, ",")),
+        ("sample", std.text.join(samples, ",")), ("files", std.text.join(files, ", ")),
     ]
-    p.create("controllers/${names.many}.blood", fill(SCAFFOLD_CONTROLLER, v))?
+    p.create("controllers/${names.many}.blood", fill(if files.is_empty() { SCAFFOLD_CONTROLLER } else { FILES_CONTROLLER }, v))?
     p.create("tests/${names.many}_tests.blood", fill(if is_child { TEST_CHILD } else { TEST }, v))?
     p.insert("routes.blood", "routes", "    r.resources(\"${names.many}\")\n")?
     plan_dispatch(mut p, app, names.many)?
@@ -261,4 +298,98 @@ pub fn plan_controller(mut p: Plan, app: str, name: str, actions: [str]) needs {
 
 priv fn plan_dispatch(mut p: Plan, app: str, controller: str) needs { std.sys.Fs } fails { Failed } {
     p.insert("main.blood", "controllers", "            \"$controller\" => $app.$controller.call(c)?,\n")?
+}
+
+/// Adds the package `name` of Vein's repository to `package.blood`, in the same way as Vein itself.
+priv fn plan_package(mut p: Plan, name: str) needs { std.sys.Fs } fails { Failed } {
+    let path = "package.blood"
+    let out: str = ""
+    let found = false
+    for line in p.text(path)?.lines() {
+        if line.contains("Dep { name: \"$name\"") { return }
+        out.push("$line\n")
+        if line.contains("Dep { name: \"vein\"") {
+            found = true
+            out.push("${line.replace("name: \"vein\"", "name: \"$name\"").replace("path: \"vein\"", "path: \"$name\"")}\n")
+        }
+    }
+    if !found { fail Failed { message: "package.blood has no Dep for vein" } }
+    p.replace(path, out)
+}
+
+/// `vein g jobs`: adds Pulse to an app, once.
+pub fn plan_jobs(mut p: Plan, app: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+    p.create("jobs.blood", fill(JOBS, [("app", app.clone())]))?
+    plan_package(mut p, "vein_pulse")?
+    let path = "db/migrations.blood"
+    let version = std.num.max(now, last_version(p.text(path)?) + 1)
+    p.insert(path, "migrations", "        vein_pulse.migration($version),\n")?
+    p.insert("main.blood", "layers", "                Work, vein_pulse.Workers(.{ threads: vein_pulse.threads() }),\n")?
+    if p.text("main.blood")?.contains("// vein:pool") { p.insert("main.blood", "pool", "            pool.max_size += vein_pulse.connections()\n")? }
+}
+
+/// `vein g storage`: adds file storage to an app, and the jobs it needs, once.
+pub fn plan_storage(mut p: Plan, app: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+    p.create("storage.blood", fill(STORAGE, [("app", app.clone())]))?
+    if !p.has("jobs.blood")? { plan_jobs(mut p, app, now)? }
+    plan_package(mut p, "vein_storage")?
+    let path = "db/migrations.blood"
+    let version = std.num.max(now, last_version(p.text(path)?) + 1)
+    p.insert(path, "migrations", "        vein_storage.migration($version),\n")?
+    // Above the jobs, because those work with files.
+    p.insert("main.blood", "services", STORAGE_LAYERS)?
+    p.insert("main.blood", "controllers", "            \"storage\" => vein_storage.respond(c)?,\n")?
+    p.insert("routes.blood", "routes", "    vein_storage.draw(mut r)\n")?
+    p.insert("jobs.blood", "jobs", "            \"storage\" => vein_storage.perform(mut run)?,\n")?
+    p.insert("tests/fakes.blood", "fakes", "    std.sys.MemFs, vein_storage.Fakes,\n")?
+    p.widen("main.blood", "pub layer App")?
+    p.widen("jobs.blood", "pub layer Work")?
+    p.swap("main.blood", "vein.run(migrations())", "vein.run(migrations(), max_body: vein_storage.body_limit(storage().max_upload))")?
+    p.swap("jobs.blood", "-> Vec<vein_pulse.Repeat> { [] }", "-> Vec<vein_pulse.Repeat> { [vein_pulse.every(86_400, vein_storage.sweeping())] }")?
+    let ignored = ".gitignore"
+    if p.has(ignored)? && !p.text(ignored)?.contains("/storage/") { p.replace(ignored, "${p.text(ignored)?}/storage/\n") }
+}
+
+/// Gives the layer that starts with `start` what files need.
+priv fn Plan.widen(mut p: Plan, path: str, start: str) needs { std.sys.Fs } fails { Failed } {
+    let out: str = ""
+    let found = false
+    for line in p.text(path)?.lines() {
+        if line.starts_with(start) && line.contains("needs { ") {
+            found = true
+            out.push("${line.replace("needs { ", "needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, ")}\n")
+        } else { out.push("$line\n") }
+    }
+    if !found { fail Failed { message: "$path has no \"$start\" with needs, so Vein can't tell where to add to it" } }
+    p.replace(path, out)
+}
+
+/// Puts `new` in place of `old`. When somebody changed that, it's left to them, with a note.
+priv fn Plan.swap(mut p: Plan, path: str, old: str, new: str) needs { std.sys.Fs } fails { Failed } {
+    let text = p.text(path)?
+    if text.contains(old) { p.replace(path, text.replace(old, new)) } else { p.notes.push("by hand $path: $new") }
+}
+
+/// `vein g job send_welcome user_id:int`: a job, with its place in `jobs.blood` and a test.
+pub fn plan_job(mut p: Plan, app: str, name: str, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
+    if !is_name(name) { fail bad_name(name) }
+    if !p.has("jobs.blood")? { plan_jobs(mut p, app, now)? }
+    let model = pascal(name)
+    let names = Names { one: name.clone(), many: name.clone(), model: model.clone() }
+    let lines: str = ""
+    let samples: Vec<str> = []
+    for f in fields {
+        if f.kind is .Enum { fail Failed { message: "a job can't have the enum ${f.name}: give it a str" } }
+        if f.is_file() { fail Failed { message: "a job can't have the file ${f.name}: give it the id of its record" } }
+        let kind = if f.parent.is_empty() { KeyKind.Int } else { key_kind(f.parent)? ?? .Int }
+        lines.push("    pub ${f.name}: ${f.blood_type(names, kind)},\n")
+        samples.push("\"${f.name}\":${f.sample(kind)}")
+    }
+    let v = [
+        ("app", app.clone()), ("name", name.clone()), ("model", model.clone()),
+        ("fields", if lines.is_empty() { " " } else { "\n$lines" }), ("sample", std.text.join(samples, ",")),
+    ]
+    p.create("jobs/$name.blood", fill(JOB, v))?
+    p.create("tests/${name}_job_tests.blood", fill(JOB_TEST, v))?
+    p.insert("jobs.blood", "jobs", "            \"$name\" => $name(run)?,\n")?
 }

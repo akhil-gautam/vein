@@ -252,7 +252,7 @@ impl vein.Model for Topic {
 
 - **Conditions** (`:if`, `:unless`) are an `if` in the function. Return `vein.Effects.none()` when there's nothing to do.
 - **Stopping a write** (`throw :abort`) is an error in `validate`, or `vein.Dependent.restrict` for a delete.
-- **After the commit** (`after_commit`): put the code after the call, because `create` has committed by then. To tell another program, return `vein.notify("orders", "${order.id}")` from a callback: PostgreSQL sends it only if the transaction commits.
+- **After the commit** (`after_commit`): put the code after the call, because `create` has committed by then. Or start a [job](jobs.md) from the callback with `vein_pulse.queries(..)`: it runs only if the transaction commits. To tell another program, return `vein.notify("orders", "${order.id}")` from a callback: PostgreSQL sends it only if the transaction commits.
 - **`after_find`, `after_initialize`, `around_*`:** there are none. Call a function.
 
 ## Transactions

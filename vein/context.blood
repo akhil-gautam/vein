@@ -135,6 +135,25 @@ pub fn Ctx.paginate<T: sql.Table + sql.Row + std.Json>(c: Ctx, move rows: Relati
     needs { sql.Db }
     fails { Error, sql.Error }
 {
+    let found: Listed<T> = c.page_of(rows, max_rows)?
+    found.render(found.items)
+}
+
+/// One page of a list, on its way to a response.
+pub struct Listed<T> {
+    pub items: Vec<T>,
+    priv total: Option<u64>,
+    priv link: str,
+}
+
+/// Like `paginate`, for a list whose rows are shown as something else:
+///
+///     let found = c.page_of(vein.from<Post>())?
+///     found.render([Summary { id: p.id, title: p.title.clone() } for p in found.items])
+pub fn Ctx.page_of<T: sql.Table + sql.Row>(c: Ctx, move rows: Relation<T>, max_rows: u64 = MAX_ROWS) -> Listed<T>
+    needs { sql.Db }
+    fails { Error, sql.Error }
+{
     let page = c.page()?
     let skipped: u64 = (page.number - 1) * page.size
     if skipped > 0 && skipped >= max_rows { fail Error.BadRequest { detail: "page: this list ends after $max_rows rows" } }
@@ -144,9 +163,14 @@ pub fn Ctx.paginate<T: sql.Table + sql.Row + std.Json>(c: Ctx, move rows: Relati
     let links: Vec<str> = []
     if page.number > 1 { links.push("<${c.page_url(page.number - 1)}>; rel=\"prev\"") }
     if page.number * page.size < total { links.push("<${c.page_url(page.number + 1)}>; rel=\"next\"") }
-    let res = json_response(200, items)
-    if total <= max_rows { res = res.with_header("X-Total-Count", "$total") }
-    if links.is_empty() { res } else { res.with_header("Link", std.text.join(links, ", ")) }
+    Listed { items, total: if total <= max_rows { .Some(total) } else { .None }, link: std.text.join(links, ", ") }
+}
+
+/// `values` as a JSON array, with the headers that `paginate` sends.
+pub fn Listed.render<T, V: std.Json>(l: Listed<T>, values: Vec<V>) -> http.Response {
+    let res = json_response(200, values)
+    if l.total is .Some(n) { res = res.with_header("X-Total-Count", "$n") }
+    if l.link.is_empty() { res } else { res.with_header("Link", l.link) }
 }
 
 /// One page of `rows` without counting them, so it takes one query: the quickest answer for a list whose

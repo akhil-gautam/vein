@@ -102,7 +102,7 @@ priv fn bad_name(raw: str) -> Failed {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Str, Int, Float, Decimal, Bool, Date, Time, DateTime, Uuid, Json, Binary, Enum, References }
+pub enum Kind { Str, Int, Float, Decimal, Bool, Date, Time, DateTime, Uuid, Json, Binary, Enum, References, File, Files }
 
 /// One column of a generated model.
 @derive(Eq, Show)
@@ -121,7 +121,7 @@ pub struct Field {
     pub words: Vec<str>,
 }
 
-priv const TYPES: str = "str, int, float, decimal, bool, date, time, datetime, uuid, json, binary, enum(a,b) or references"
+priv const TYPES: str = "str, int, float, decimal, bool, date, time, datetime, uuid, json, binary, enum(a,b), references, attachment or attachments"
 
 /// Reads `title:str`, `subtitle:str?`, `tags:str[]`, `email:str:unique`, `status:enum(draft,live)` or
 /// `post:references`.
@@ -158,9 +158,12 @@ pub fn Field.parse(raw: str) -> Field fails { Failed } {
         "binary" | "bytea" => .Binary,
         "enum" if !words.is_empty() => .Enum,
         "references" | "belongs_to" => .References,
+        "attachment" => .File,
+        "attachments" => .Files,
         _ => fail Failed { message: "\"$word\" isn't a type: use $TYPES" },
     }
     if array && (kind is .References || kind is .Enum || kind is .Json || kind is .Binary) { fail Failed { message: "$name can't be an array of $word" } }
+    if (kind is .File || kind is .Files) && (array || optional || parts.len() > 2) { fail Failed { message: "$name can't have options: say in the model what its files may be" } }
     let unique = false
     let indexed = false
     for option in parts.slice(2, parts.len()) {
@@ -187,6 +190,8 @@ priv fn Field.item_type(f: Field, names: Names, parent: KeyKind) -> str {
         .Time => "vein.Time", .DateTime => "vein.DateTime", .Uuid => "vein.Uuid", .Json => "vein.Json", .Binary => "vein.Binary",
         .Enum => f.enum_name(names),
         .References => if parent is .Uuid { "vein.Uuid" } else { "i64" },
+        // Not a column.
+        .File | .Files => "",
     }
 }
 
@@ -206,6 +211,7 @@ pub fn Field.blank(f: Field, names: Names, parent: KeyKind) -> str {
         .Date => "vein.Date { days: 0 }", .Time => "vein.Time { micros: 0 }", .DateTime => "vein.DateTime { micros: 0 }",
         .Uuid => "vein.Uuid.nil()", .Json => "vein.Json.empty()", .Binary => "vein.Binary { bytes: [] }", .Enum => ".${pascal(f.words[0])}",
         .References => if parent is .Uuid { "vein.Uuid.nil()" } else { "0" },
+        .File | .Files => "",
     }
 }
 
@@ -215,7 +221,7 @@ pub fn Field.column(f: Field, table: str, parent: KeyKind) -> str {
         .Str => ".Text", .Int => ".Int", .Float => ".Float", .Decimal => ".Decimal { precision: 20, scale: 4 }", .Bool => ".Bool",
         .Date => ".Date", .Time => ".Time", .DateTime => ".DateTime", .Uuid => ".Uuid", .Json => ".Json", .Binary => ".Binary",
         .Enum => ".Named(\"${f.enum_type(table)}\")",
-        .References => "",
+        .References | .File | .Files => "",
     }
     let out: str = if f.kind is .References {
         "vein.references(\"${f.name}\", \"${plural(f.parent)}\"${if parent is .Uuid { ", .Uuid" } else { "" }})"
@@ -235,6 +241,10 @@ pub fn Field.sample(f: Field, parent: KeyKind) -> str {
         .DateTime => "\"2027-01-31T09:30:00Z\"", .Uuid => "\"8f14e45f-ceea-467f-9575-0a1b2c3d4e5f\"", .Json => "{\"a\":1}", .Binary => "\"AAE=\"",
         .Enum => "\"${f.words[0]}\"",
         .References => if parent is .Uuid { "\"8f14e45f-ceea-467f-9575-0a1b2c3d4e5f\"" } else { "1" },
+        .File | .Files => "null",
     }
     if f.array { "[$item]" } else { item }
 }
+
+/// Whether it's a file, or several, and not a column.
+pub fn Field.is_file(f: Field) -> bool { f.kind is .File || f.kind is .Files }

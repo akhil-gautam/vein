@@ -1,0 +1,313 @@
+/// Variants, previews, and finding out what is in a file.
+namespace vein_storage
+
+/// Programs that read what Blood can't: video, audio, PDF, HEIC and AVIF. To add other kinds of files, such as
+/// Word documents, write a layer that answers for them and passes on the rest to the `Programs` it wraps:
+///
+///     pub layer Office: vein_storage.Programs needs { vein_storage.Programs } {
+///         fn run(program: str, args: [str]) -> Option<Vec<u8>> fails { vein_storage.Problem } { vein_storage.Programs.run(program, args)? }
+///         fn previews(content_type: str) -> bool { content_type == "application/msword" || vein_storage.Programs.previews(content_type) }
+///         fn preview(content_type: str, path: str) -> Option<Vec<u8>> fails { vein_storage.Problem } { .. }
+///     }
+pub service Programs default Programs.None {
+    /// Runs `program` and returns its standard output, or the file it wrote if one of `args` is `{output}`,
+    /// or `{output.png}` for a program that goes by the ending. `.None` if it isn't installed.
+    fn run(_program: str, _args: [str]) -> Option<Vec<u8>> fails { Problem } { .None }
+    /// Whether [[Programs.preview]] makes pictures of files with this type: Rails' `Previewer.accept?`. The type
+    /// may be only what the sender claimed.
+    fn previews(_content_type: str) -> bool { false }
+    /// A picture of the file at `path`, as a PNG or JPEG.
+    fn preview(_content_type: str, _path: str) -> Option<Vec<u8>> fails { Problem } { .None }
+    /// Whether [[Programs.analyze]] knows more about files with this type: Rails' `Analyzer.accept?`.
+    fn analyzes(_content_type: str) -> bool { false }
+    /// What to keep as `Meta.found` of the file at `path`, such as its number of pages.
+    fn analyze(_content_type: str, _path: str) -> Option<std.json.Value> fails { Problem } { .None }
+}
+
+/// No programs: videos and PDF files have no previews then, and aren't analyzed.
+pub layer Programs.None: Programs { }
+
+/// The programs installed on this machine: `ffmpeg` and `ffprobe` for video and audio, `pdfinfo`
+/// and `pdftoppm` (from Poppler) for PDF. One that isn't there is no error. One that runs for longer than `seconds` is stopped.
+pub layer Programs.Installed(seconds: u64): Programs needs { Settings, std.sys.Fs, std.sys.Process } {
+    fn run(program: str, args: [str]) -> Option<Vec<u8>> fails { Problem } {
+        let result = "/tmp/vein-${Settings.fresh_key()?}${if args.any({ a => a == "{output.png}" }) { ".png" } else { ".out" }}"
+        defer discard_all(result)
+        let writes = false
+        let real: Vec<str> = []
+        for a in args {
+            let is_result = a == "{output}" || a == "{output.png}"
+            if is_result { writes = true }
+            real.push(if is_result { result.clone() } else { a.clone() })
+        }
+        let command = std.sys.command(program)
+        command.args = real
+        command.timeout_ns = seconds * 1_000_000_000
+        let out = std.sys.run_bytes(command, 268_435_456) catch {
+            e => { if e.kind is .NotFound { return .None } else { fail Problem.Failed { why: "$program: ${std.text.show(e)}" } } },
+        }
+        if out.spawn is .Some(e) && e.kind is .NotFound { return .None }
+        if out.timed_out { fail Problem.Failed { why: "$program took longer than $seconds seconds" } }
+        if out.status is .Code { code } && code == 0 {
+            if !writes { return .Some(out.stdout.clone()) }
+            return .Some(std.sys.Fs.read(result) catch { e => fail disk_problem(e) })
+        }
+        fail Problem.Failed { why: "$program failed: ${std.text.from_utf8_lossy(out.stderr)}" }
+    }
+}
+
+/// `heif-convert` writes `a-1.png`, `a-2.png` and so on instead of `a.png` if a file holds several photos.
+priv fn discard_all(result: str) needs { Settings, std.sys.Fs } {
+    discard(result)
+    if !result.ends_with(".png") { return }
+    for n in 1u64..1000 {
+        let gone: Option<()> = try std.sys.Fs.remove("${result[0..result.len() - 4]}-$n.png")
+        if gone is .None { return }
+    }
+}
+
+/// Whether [[variant]] can show a file of this type as an image, not counting what a layer of yours adds to
+/// [[Programs]]. Videos and PDF files need [[Programs.Installed]].
+pub fn is_representable(content_type: str) -> bool { is_variable(content_type) || is_previewable(content_type) }
+
+priv fn is_previewable(content_type: str) -> bool { content_type == "application/pdf" || is_film(content_type) }
+
+/// Videos that were recognized by their content. `ffmpeg` also reads playlists, which name other files, so
+/// it never gets one that only claims to be a video.
+priv fn is_film(content_type: str) -> bool { content_type.starts_with("video/") && (SIGNED.split(" ").contains(content_type) || content_type == "video/ogg") }
+priv fn is_sound(content_type: str) -> bool { content_type.starts_with("audio/") && SIGNED.split(" ").contains(content_type) }
+
+/// `b` with the type that its content shows. Of a direct upload that isn't attached yet, we only know what the
+/// client said.
+priv fn trusted(b: Blob) -> Blob needs { Files, Settings, sql.Db } fails { vein.Error, sql.Error } {
+    let seen = identified(b)?
+    let .Some(real) = seen else { fail vein.Error.NotFound { detail: "The file is gone" } }
+    real
+}
+
+/// The image that `t` makes of `blob`: of an image, of the first picture of a video, or of the first page of a
+/// PDF file. It's made once and then kept with the original. Fails with `Error.Invalid` for other files and
+/// for broken images.
+pub fn variant(blob: Blob, t: Transform) -> Blob needs { Files, Programs, Settings, std.sys.Fs, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let b = trusted(blob)?
+    let name = digest(t)
+    let made = find_variant(b, name)?
+    if made is .Some(done) { return done }
+    let config = Settings.config()
+    let source = if is_previewable(b.content_type) || Programs.previews(b.content_type) { preview(b)? } else { b.clone() }
+    if !is_variable(source.content_type) { fail bad("base", "can't be shown as an image", "unrepresentable") }
+    if source.byte_size > config.max_download.to_i64() { fail bad("base", "is too large to be resized", "too_large") }
+    let bytes: Vec<u8> = if READABLE.split(" ").contains(source.content_type) { source.download()? } else { as_png(source, config.max_pixels)? }
+    let out = transform(bytes, source.content_type, t, config.max_pixels) catch {
+        Unusable.Broken => fail bad("base", "isn't an image that can be read", "broken"),
+        Unusable.TooLarge { .. } => fail bad("base", "has too many pixels", "too_large"),
+        Unusable.Impossible { why } => fail bad("base", why, "impossible"),
+    }
+    let content_type = result_type(t, source.content_type)
+    keep_variant(b, name, File { filename: renamed(b.filename, content_type), bytes: out, content_type, identify: false })?
+}
+
+/// A picture of a video or PDF file, in full size.
+pub fn preview(blob: Blob) -> Blob needs { Files, Programs, Settings, std.sys.Fs, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let b = trusted(blob)?
+    let made = find_variant(b, "preview")?
+    if made is .Some(done) { return done }
+    let custom = Programs.previews(b.content_type)
+    if !custom && !is_previewable(b.content_type) { fail bad("base", "has no preview", "unrepresentable") }
+    let path = to_temporary(b)?
+    defer discard(path)
+    if custom {
+        let drawn = Programs.preview(b.content_type, path) catch { p => { let _ = p.to_error(); fail bad("base", "has no preview", "broken") } }
+        let .Some(picture) = drawn else { fail bad("base", "has no preview", "broken") }
+        let kind: str = sniff(picture) ?? ""
+        if !READABLE.split(" ").contains(kind) { fail bad("base", "has no preview", "broken") }
+        return keep_variant(b, "preview", File { filename: renamed(b.filename, kind), bytes: picture, content_type: kind, identify: false })?
+    }
+    let (program, args, content_type): (str, Vec<str>, str) = if b.content_type == "application/pdf" {
+        let asked: Vec<str> = ["-singlefile", "-cropbox", "-png"]
+        for a in pdf_scale(path, Settings.config().max_pixels)? { asked.push(a.clone()) }
+        asked.push(path.clone())
+        ("pdftoppm", asked, "image/png")
+    } else {
+        // Not the very first picture if that's black: the first that differs from the one before.
+        ("ffmpeg", [
+            "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path.clone(),
+            "-vf", "select=eq(n\\,0)+eq(key\\,1)+gt(scene\\,0.015),loop=loop=-1:size=2,trim=start_frame=1",
+            "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2", "-y", "{output}",
+        ], "image/jpeg")
+    }
+    let out = Programs.run(program, args) catch { p => { let _ = p.to_error(); fail bad("base", "has no preview", "broken") } }
+    let .Some(picture) = out else { fail bad("base", "has no preview, because $program isn't installed", "unrepresentable") }
+    keep_variant(b, "preview", File { filename: renamed(b.filename, content_type), bytes: picture, content_type, identify: false })?
+}
+
+/// How large `pdftoppm` draws the first page: a pixel for each point, as in Rails, unless that's more than
+/// `max_pixels`. A file of a few bytes can claim a page that would fill the memory.
+priv fn pdf_scale(path: str, max_pixels: u64) -> Vec<str> needs { Programs, Settings } fails { vein.Error } {
+    let out = Programs.run("pdfinfo", [path.clone()]) catch { p => { let _ = p.to_error(); fail bad("base", "has no preview", "broken") } }
+    let .Some(text) = out else { fail bad("base", "has no preview, because pdfinfo isn't installed", "unrepresentable") }
+    for line in std.text.lines(std.text.from_utf8_lossy(text)) {
+        // Such as `Page size:       595 x 842 pts (A4)`.
+        if !line.starts_with("Page size:") { continue }
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if words.len() < 5 { break }
+        let wide: Option<f64> = try std.num.parse_f64(words[2])
+        let high: Option<f64> = try std.num.parse_f64(words[4])
+        if (wide ?? 0.0) <= 0.0 || (high ?? 0.0) <= 0.0 { break }
+        if (wide ?? 0.0) * (high ?? 0.0) <= max_pixels.to_f64() { return ["-r", "72"] }
+        return ["-scale-to", "${max_pixels.to_f64().sqrt().floor().to_i64()}"]
+    }
+    fail bad("base", "has no preview", "broken")
+}
+
+/// What Blood can't decode, decoded by `ffmpeg`, or by `heif-convert` if `ffmpeg` can't do it either: before
+/// version 7 it knows no HEIC, and before version 8 it returns one tile of a photo as if that were all of it.
+priv fn as_png(b: Blob, max_pixels: u64) -> Vec<u8> needs { Files, Programs, Settings, std.sys.Fs } fails { vein.Error } {
+    let size = heif_size_of(b)?
+    if size is .Some(s) && s.w * s.h > max_pixels { fail bad("base", "has too many pixels", "too_large") }
+    let path = to_temporary(b)?
+    defer discard(path)
+    let installed = false
+    for program in ["ffmpeg", "heif-convert"] {
+        let args: Vec<str> = if program == "ffmpeg" {
+            ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-max_pixels", "$max_pixels", "-i", path.clone(), "-frames:v", "1", "-c:v", "png", "-f", "image2", "-y", "{output}"]
+        } else {
+            if !is_heif(b.content_type) { continue }
+            [path.clone(), "{output.png}"]
+        }
+        let out: Option<Vec<u8>> = Programs.run(program, args) catch { p => { let _ = p.to_error(); installed = true; continue } }
+        let .Some(picture) = out else { continue }
+        installed = true
+        if size is .Some(s) && !is_whole(picture, s) {
+            let _ = Problem.Failed { why: "$program read only one tile of a photo (${b.content_type}). Install ffmpeg 8 or newer, or heif-convert, which is part of libheif" }.to_error()
+            continue
+        }
+        return picture
+    }
+    if installed { fail bad("base", "isn't an image that can be read", "broken") }
+    fail bad("base", "can't be read, because ffmpeg isn't installed", "unrepresentable")
+}
+
+priv fn is_heif(content_type: str) -> bool { "image/heic image/heif image/avif".split(" ").contains(content_type) }
+
+priv fn heif_size_of(b: Blob) -> Option<HeifSize> needs { Files, Settings } fails { vein.Error } {
+    if !is_heif(b.content_type) { return .None }
+    let size = heif_size(b.download_part(0, 262_144)?)
+    if size is .None && b.byte_size > 262_144 { size = heif_size(b.download_part(0, Settings.config().max_download)?) }
+    size
+}
+
+priv fn is_whole(picture: [u8], size: HeifSize) -> bool {
+    let .Some(made) = dimensions(picture) else { return false }
+    let (w, h) = (made.0.to_u64(), made.1.to_u64())
+    if size.cut { w * h * 2 >= size.w * size.h } else { w == size.w && h == size.h }
+}
+
+/// `holiday.heic` as `holiday.png`.
+priv fn renamed(filename: str, content_type: str) -> str {
+    let parts: Vec<str> = filename.split(".")
+    // Not by the length of the ending in lower case, which can have more or fewer bytes.
+    let stem: str = if parts.len() < 2 { filename.clone() } else { std.text.join([parts[i].clone() for i in 0..parts.len() - 1], ".") }
+    "$stem.${extension_of_type(content_type)}"
+}
+
+priv fn find_variant(b: Blob, name: str) -> Option<Blob> needs { sql.Db } fails { sql.Error } {
+    vein.from<Blob>().join(sql"JOIN storage_variants ON storage_variants.image_id = storage_blobs.id")
+        .where(sql"storage_variants.blob_id = ${b.id} AND storage_variants.digest = $name").first()?
+}
+
+priv fn keep_variant(b: Blob, name: str, f: File) -> Blob needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let image = store(f, b.service)?
+    let _ = sql"INSERT INTO storage_variants (blob_id, digest, image_id) VALUES (${b.id}, $name, ${image.id}) ON CONFLICT DO NOTHING".exec() catch {
+        // The original was deleted while we worked.
+        e => { image.purge()?; fail e },
+    }
+    let .Some(kept) = find_variant(b, name)? else { fail vein.Error.NotFound { detail: "The file is gone" } }
+    // Somebody else made the same one meanwhile.
+    if kept.id != image.id { image.purge()? }
+    kept
+}
+
+/// What the variant called `variant` of the files called `name` is.
+pub fn named<T: HasFiles>(name: str, variant: str) -> Transform fails { vein.Error } {
+    for v in slot<T>(name)?.options.variants { if v.name == variant { return v.transform } }
+    fail vein.Error.NotFound { detail: "The files called `$name` have no variant `$variant`" }
+}
+
+@derive(std.Json)
+priv struct Probe { streams: Vec<ProbeStream> = [], format: ProbeFormat = ProbeFormat {} }
+@derive(std.Json)
+priv struct ProbeFormat { duration: str = "", bit_rate: str = "" }
+@derive(std.Json)
+priv struct ProbeStream {
+    codec_type: str = "", width: Option<i64> = .None, height: Option<i64> = .None, duration: str = "", bit_rate: str = "",
+    display_aspect_ratio: str = "", side_data_list: Vec<ProbeSide> = [], disposition: ProbeDisposition = ProbeDisposition {},
+}
+@derive(std.Json, Copy)
+priv struct ProbeSide { rotation: Option<f64> = .None }
+@derive(std.Json, Copy)
+priv struct ProbeDisposition { attached_pic: i64 = 0 }
+
+/// Finds out the size of an image or a video and the length of a video or audio, and stores it: see
+/// [[Blob.meta]]. It happens in the background after a file is attached. A file that can't be read counts as
+/// analyzed, without a result.
+pub fn analyze(blob: Blob) -> Blob needs { Files, Programs, Settings, std.sys.Fs, sql.Db } fails { vein.Error, sql.Error } {
+    let b = trusted(blob)?
+    let meta = b.meta()
+    if READABLE.split(" ").contains(b.content_type) {
+        // The size is near the start, except after long metadata.
+        let start = b.download_part(0, 262_144)?
+        let size = dimensions(start)
+        if size is .None && b.byte_size > 262_144 { size = dimensions(b.download_part(0, Settings.config().max_download)?) }
+        if size is .Some(s) { meta.width = .Some(s.0.to_i64()); meta.height = .Some(s.1.to_i64()) }
+    } else if heif_size_of(b)? is .Some(s) {
+        meta.width = .Some(s.w.to_i64())
+        meta.height = .Some(s.h.to_i64())
+    } else if is_film(b.content_type) || is_sound(b.content_type) || is_variable(b.content_type) {
+        probe(b, mut meta)?
+    }
+    if Programs.analyzes(b.content_type) {
+        let path = to_temporary(b)?
+        defer discard(path)
+        meta.found = Programs.analyze(b.content_type, path) catch { p => { let _ = p.to_error(); .None } }
+    }
+    meta.analyzed = true
+    let _ = sql"UPDATE storage_blobs SET metadata = ${std.json.encode(meta)} WHERE id = ${b.id}".exec()?
+    Blob { metadata: std.json.encode(meta), ..b.clone() }
+}
+
+priv fn probe(b: Blob, mut meta: Meta) needs { Files, Programs, Settings, std.sys.Fs } fails { vein.Error } {
+    let path = to_temporary(b)?
+    defer discard(path)
+    let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_streams", "-show_format", path.clone()]
+    let out = Programs.run("ffprobe", args) catch { p => { let _ = p.to_error(); return } }
+    let .Some(text) = out else { return }
+    let read: Option<Probe> = try std.json.decode_bytes<Probe>(text)
+    let .Some(found) = read else { return }
+    let (pictures, sound) = (false, false)
+    for s in found.streams {
+        if s.codec_type == "audio" && !sound {
+            sound = true
+            if is_sound(b.content_type) { meta.bit_rate = whole(if s.bit_rate.is_empty() { found.format.bit_rate } else { s.bit_rate }) }
+        }
+        // The cover of an album is a stream of pictures too.
+        if s.codec_type != "video" || s.disposition.attached_pic == 1 || pictures { continue }
+        pictures = true
+        let turned: i64 = 0
+        for side in s.side_data_list { if side.rotation is .Some(r) { turned = r.round().to_i64() } }
+        let sideways = turned % 180 != 0
+        meta.width = if sideways { s.height } else { s.width }
+        meta.height = if sideways { s.width } else { s.height }
+        if turned != 0 { meta.angle = .Some(turned) }
+        if s.display_aspect_ratio.contains(":") && !s.display_aspect_ratio.starts_with("0:") { meta.display_aspect_ratio = .Some(s.display_aspect_ratio.clone()) }
+    }
+    if is_variable(b.content_type) { return }
+    let seconds: Option<f64> = try std.num.parse_f64(found.format.duration)
+    meta.duration = seconds
+    if is_film(b.content_type) { meta.video = .Some(pictures); meta.audio = .Some(sound) }
+}
+
+priv fn whole(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    n
+}

@@ -1,0 +1,7 @@
+/// What the tests use in place of the real clock, log and so on.
+namespace blog
+
+pub bundle Fakes = {
+    std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null,
+    // vein:fakes
+}

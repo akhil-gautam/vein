@@ -1,0 +1,193 @@
+/// Pulse: work that happens outside a request. A job is a struct, its row is kept in the app's
+/// database, and a worker thread hands it to the app's `vein_pulse.Jobs`.
+namespace vein_pulse
+
+/// A kind of job. Its fields are what it works with, so they have to be JSON:
+///
+///     @derive(std.Json)
+///     pub struct Welcome { pub user_id: i64 }
+///
+///     impl vein_pulse.Job for Welcome { fn name() -> str { "welcome" } }
+///
+/// Pass ids instead of records, and load the record when the job runs: it may have changed since.
+pub trait Job {
+    /// What the row calls it. Jobs that wait in the database have this name, so keep it.
+    fn name() -> str
+    /// How this job runs. It sees the job, so the queue or the limit can depend on it.
+    fn settings(_job: Self) -> Settings { Settings {} }
+    /// Changes the job before it's stored. With `false` it isn't stored at all.
+    fn before_enqueue(mut _job: Self) -> bool { true }
+}
+
+/// How a kind of job runs.
+pub struct Settings {
+    pub queue: str = "default",
+    /// The lowest number runs first.
+    pub priority: i64 = 0,
+    /// How often it may run before it counts as failed. Like Rails, Pulse doesn't try again unless told.
+    pub attempts: u64 = 1,
+    /// How long to wait before the next attempt.
+    pub wait: Wait = .Seconds(3),
+    /// How many with the same key may run at once.
+    pub limit: Option<Limit> = .None,
+}
+
+/// The time between two attempts. Pulse adds up to 15%, so that jobs which failed together don't all
+/// return together.
+@derive(Copy, Eq, Show)
+pub enum Wait {
+    Seconds(u64),
+    /// 3 seconds, then 18, 83, 258 and so on: the number of attempts to the fourth power, plus two.
+    Growing,
+}
+
+/// At most `to` jobs with `key` run at once, in all processes together. Jobs of different kinds share the
+/// limit when they use the same key.
+pub struct Limit {
+    pub key: str,
+    pub to: u64 = 1,
+    pub otherwise: Otherwise = .Wait,
+}
+
+/// What happens to a job over the limit.
+@derive(Copy, Eq, Show)
+pub enum Otherwise {
+    /// It runs when another has finished.
+    Wait,
+    /// It isn't stored if `to` others with its key already wait or run.
+    Drop,
+}
+
+/// When and where one job runs, in place of what its kind says:
+/// `vein_pulse.later(job, after: 3600)?`.
+pub struct Options {
+    /// Seconds from now.
+    pub after: u64 = 0,
+    /// Not before this moment. It wins over `after`.
+    pub at: Option<vein.DateTime> = .None,
+    pub queue: str = "",
+    pub priority: Option<i64> = .None,
+}
+
+/// A job ready to be stored, of whatever kind. [[plan]] makes one.
+pub struct Planned {
+    priv name: str,
+    priv args: str,
+    priv settings: Settings,
+    priv at: Option<vein.DateTime>,
+}
+
+/// Why a job stopped. Fail with it to decide what happens next: any other failure uses up an attempt.
+pub enum Failure {
+    /// Runs it again, unless it ran `attempts` times. Without one, its settings say how often and when.
+    Retry { why: str, attempts: Option<u64>, seconds: Option<u64> },
+    /// Forgets the job: nothing can be done, and nobody needs to know.
+    Discard { why: str },
+    /// Keeps it as failed at once, however many attempts are left.
+    Stop { why: str },
+    /// The process is about to stop. The job goes on later, with the steps it finished.
+    Interrupted,
+}
+
+/// To run the job again as its settings say: `fail vein_pulse.again("the bank didn't answer")`.
+pub fn again(why: str) -> Failure { Failure.Retry { why: why.clone(), attempts: .None, seconds: .None } }
+
+/// The app's jobs: what a controller's `call` is to requests. Wrap it in a layer of your own for what
+/// Rails does with `around_perform`.
+pub service Jobs {
+    /// Runs the job named `run.name`. It can happen twice, when a process dies at the wrong moment, so
+    /// write jobs that do no harm the second time.
+    fn perform(mut run: Run) fails { Failure, vein.Error, sql.Error }
+    /// Jobs that run again and again.
+    fn repeats() -> Vec<Repeat> { [] }
+    /// After a job used up its attempts, or was stopped. Errors end up in the log.
+    fn failed(_run: Run, _why: str) fails { vein.Error, sql.Error } { }
+    /// After a job was discarded.
+    fn discarded(_run: Run, _why: str) fails { vein.Error, sql.Error } { }
+}
+
+/// One run of one job.
+pub struct Run {
+    pub name: str,
+    /// The id of its row, or 0 under [[now]].
+    pub id: i64,
+    /// 1 the first time.
+    pub attempt: u64,
+    pub queue: str,
+    priv args: str,
+    priv progress: Progress,
+    priv worker: str,
+    /// Whether a step got somewhere in this run.
+    priv advanced: bool,
+    /// Whether the process was about to stop when this run last looked.
+    priv ending: bool,
+}
+
+/// The steps a job has finished, and how far it got in the next.
+@derive(std.Json)
+priv struct Progress { done: Vec<str> = [], step: str = "", cursor: str = "" }
+
+/// The job itself. It's stopped as failed if the stored fields don't fit `T` any more.
+pub fn Run.job<T: std.Json>(r: Run) -> T fails { Failure } {
+    std.json.decode<T>(r.args) catch {
+        e => fail Failure.Stop { why: "its stored fields don't fit: ${e.format()}" },
+    }
+}
+
+/// The failure for a job no one handles: the last arm of the `match`.
+pub fn Run.unknown(r: Run) -> Failure { Failure.Stop { why: "no job is called ${r.name}" } }
+
+/// Whether the process is about to stop, or has lost this job to another one. A long job without steps
+/// can ask now and then, and fail with `.Interrupted` to go on later.
+pub fn Run.is_ending(r: Run) -> bool needs { sql.Db } fails { sql.Error } {
+    if r.id == 0 || r.ending { return r.ending }
+    // SQLite has no booleans, so it counts.
+    let ending = sql"SELECT count(*) FROM pulse_workers WHERE id = ${r.worker} AND ending".scalar<i64>()?
+    let mine = sql"SELECT count(*) FROM pulse_jobs WHERE id = ${r.id} AND worker = ${r.worker}".scalar<i64>()?
+    ending > 0 || mine == 0
+}
+
+/// A part of the job that isn't repeated once it's done, whatever happens after it.
+///
+///     run.step("import") { mut step =>
+///         for row in rows_after(step.cursor())? {
+///             import(row)?
+///             step.advance("${row.id}")?
+///         }
+///     }?
+///
+/// Code outside of steps runs every time.
+pub fn Run.step(mut r: Run, name: str, body: |mut Run| -> () fails E) needs { sql.Db } fails { Failure, sql.Error, E } {
+    if r.progress.done.contains(name) { return }
+    if r.ending { fail Failure.Interrupted }
+    if r.progress.step != name {
+        r.progress.step = name.clone()
+        r.progress.cursor = ""
+    }
+    body(mut r)?
+    r.progress.done.push(name.clone())
+    r.progress.step = ""
+    r.progress.cursor = ""
+    r.keep_progress()?
+}
+
+/// Where this step got to: what was last given to [[Run.advance]], or empty the first time.
+pub fn Run.cursor(r: Run) -> str { r.progress.cursor.clone() }
+
+/// Remembers that the step got to `cursor`. If the process is stopping, the job ends here and goes on
+/// from `cursor` in another.
+pub fn Run.advance(mut r: Run, cursor: str) needs { sql.Db } fails { Failure, sql.Error } {
+    r.progress.cursor = cursor.clone()
+    r.keep_progress()?
+    if r.ending { fail Failure.Interrupted }
+}
+
+priv fn Run.keep_progress(mut r: Run) needs { sql.Db } fails { sql.Error } {
+    r.advanced = true
+    if r.id == 0 { return }
+    let _ = sql"UPDATE pulse_jobs SET progress = ${std.json.encode(r.progress)} WHERE id = ${r.id} AND worker = ${r.worker}".exec()?
+    r.ending = r.is_ending()?
+}
+
+@derive(sql.Row, Copy)
+priv struct Number { n: i64 }

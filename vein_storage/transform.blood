@@ -1,0 +1,329 @@
+/// Changing images: what Rails does with `image_processing`, in Blood itself.
+namespace vein_storage
+
+/// How an image changes, in this order: turned upright, cropped, resized, rotated, converted.
+///
+///     vein_storage.Transform { resize: .Fill { w: 200, h: 200 }, format: .Webp }
+@derive(std.Json, Copy, Eq, Show)
+pub struct Transform {
+    /// Cuts out a rectangle first.
+    @std.Json(omit_empty: true) pub crop: Option<Area> = .None,
+    pub resize: Resize = .Keep,
+    /// Clockwise, in degrees: 90, 180 or 270.
+    pub rotate: u32 = 0,
+    pub flip: bool = false,
+    pub grayscale: bool = false,
+    pub format: Format = .Same,
+    /// Of a JPEG, from 1 to 100.
+    pub quality: u32 = 82,
+    /// As in `0xRRGGBB`: behind the see-through parts of an image that becomes a JPEG, and around a padded one.
+    pub background: u32 = 0xffffff,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Area { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Resize {
+    Keep,
+    /// Makes it smaller until it fits, and never larger: Rails' `resize_to_limit`.
+    Limit { w: u32, h: u32 },
+    /// Makes it as large as fits: `resize_to_fit`.
+    Fit { w: u32, h: u32 },
+    /// Exactly this size, cutting off what's too much on both sides: `resize_to_fill`.
+    Fill { w: u32, h: u32 },
+    /// Exactly this size, with bars of the background: `resize_and_pad`.
+    Pad { w: u32, h: u32 },
+    /// As small as possible while covering this size: `resize_to_cover`.
+    Cover { w: u32, h: u32 },
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Format {
+    /// The format it has, or PNG when browsers don't show that one.
+    Same,
+    Jpeg,
+    Png,
+    /// Without loss, so photos are smaller as JPEG.
+    Webp,
+    Gif,
+}
+
+/// The largest side a transform may ask for.
+priv const MAX_SIDE: u32 = 16_384
+
+/// The types [[transform]] reads. HEIC, AVIF, Photoshop and icon files go through `ffmpeg` first, if it's
+/// installed.
+priv const READABLE: str = "image/png image/jpeg image/gif image/webp image/bmp image/tiff"
+priv const CONVERTIBLE: str = "image/heic image/heif image/avif image/vnd.adobe.photoshop image/vnd.microsoft.icon"
+
+/// Whether variants can be made of a file of this type.
+pub fn is_variable(content_type: str) -> bool { READABLE.split(" ").contains(content_type) || CONVERTIBLE.split(" ").contains(content_type) }
+
+/// Why an image can't be changed.
+pub enum Unusable { Broken, TooLarge { w: u32, h: u32 }, Impossible { why: str } }
+
+/// The type the result of `t` has for a source of `content_type`.
+priv fn result_type(t: Transform, content_type: str) -> str {
+    match t.format {
+        .Jpeg => "image/jpeg",
+        .Png => "image/png",
+        .Webp => "image/webp",
+        .Gif => "image/gif",
+        .Same => if "image/jpeg image/gif image/webp".split(" ").contains(content_type) { content_type.clone() } else { "image/png" },
+    }
+}
+
+/// `bytes` changed as `t` says. Of an animation it takes the first picture. Nothing of the original's
+/// metadata, such as where a photo was taken, is in the result.
+pub fn transform(bytes: [u8], content_type: str, t: Transform, max_pixels: u64 = 32_000_000) -> Vec<u8> fails { Unusable } {
+    let picture = decode(bytes, max_pixels)?
+    if t.crop is .Some(a) {
+        if a.w == 0 || a.h == 0 || a.x >= picture.w || a.y >= picture.h { fail Unusable.Impossible { why: "the crop is outside the image" } }
+        let rect = image.Rect { x: a.x, y: a.y, w: std.num.min(a.w, picture.w - a.x), h: std.num.min(a.h, picture.h - a.y) }
+        picture = image.crop(picture, rect) catch { _ => fail .Broken }
+    }
+    picture = resized(move picture, t, max_pixels)?
+    if t.flip { picture = oriented(move picture, 2) }
+    picture = match t.rotate % 360 {
+        0 => move picture,
+        90 => oriented(move picture, 6),
+        180 => oriented(move picture, 3),
+        270 => oriented(move picture, 8),
+        _ => fail Unusable.Impossible { why: "an image can be rotated by 90, 180 or 270 degrees" },
+    }
+    if t.grayscale { gray(mut picture) }
+    let out: Vec<u8> = match result_type(t, content_type) {
+        "image/jpeg" => {
+            let solid = image.flatten_rgba(picture, t.background) catch { _ => fail .Broken }
+            image.jpeg_encode(solid, std.num.min(std.num.max(t.quality, 1), 100)) catch { _ => fail .Broken }
+        },
+        "image/gif" => image.gif_encode(picture) catch { _ => fail .Broken },
+        "image/webp" => image.webp_encode(picture) catch { _ => fail .Broken },
+        _ => image.png_encode(picture) catch { _ => fail .Broken },
+    }
+    out
+}
+
+/// The image upright: cameras store how they were held next to the picture.
+priv fn decode(bytes: [u8], max_pixels: u64) -> image.Image fails { Unusable } {
+    let caps = image.Caps { max_pixels }
+    // The header first, so that a small file can't claim a picture that fills the memory.
+    let _ = image.inspect(bytes, caps) catch { e => fail unusable(e) }
+    let picture = image.decode(bytes, caps) catch { e => fail unusable(e) }
+    oriented(move picture, orientation(bytes))
+}
+
+priv fn unusable(e: image.Error) -> Unusable {
+    if e is .PixelLimit { w, h } { .TooLarge { w, h } } else { .Broken }
+}
+
+/// Width and height as the image is shown.
+priv fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let read: Option<image.Header> = try image.inspect(bytes, image.Caps { max_pixels: 1_000_000_000_000 })
+    let .Some(h) = read else { return .None }
+    .Some(if orientation(bytes) >= 5 { (h.h, h.w) } else { (h.w, h.h) })
+}
+
+priv fn resized(move p: image.Image, t: Transform, max_pixels: u64) -> image.Image fails { Unusable } {
+    let (w, h): (u32, u32) = match t.resize {
+        .Keep => return p,
+        .Limit { w, h } | .Fit { w, h } | .Fill { w, h } | .Pad { w, h } | .Cover { w, h } => (w, h),
+    }
+    // As in Rails, 0 leaves a side open.
+    let open = match t.resize { .Limit { .. } | .Fit { .. } => w > 0 || h > 0, _ => w > 0 && h > 0 }
+    if !open || w > MAX_SIDE || h > MAX_SIDE { fail Unusable.Impossible { why: "an image can't become $w by $h" } }
+    let wide: f64 = if w == 0 { 1.0e9 } else { w.to_f64() / p.w.to_f64() }
+    let high: f64 = if h == 0 { 1.0e9 } else { h.to_f64() / p.h.to_f64() }
+    match t.resize {
+        .Keep => p,
+        .Limit { .. } => if wide >= 1.0 && high >= 1.0 { p } else { scaled(p, if wide < high { wide } else { high }, max_pixels)? },
+        .Fit { .. } => scaled(p, if wide < high { wide } else { high }, max_pixels)?,
+        .Cover { .. } => scaled(p, if wide > high { wide } else { high }, max_pixels)?,
+        .Fill { .. } => {
+            // The part of the source that has the right shape, from its middle.
+            let s: f64 = if wide > high { wide } else { high }
+            let cw = between(w.to_f64() / s, 1, p.w)
+            let ch = between(h.to_f64() / s, 1, p.h)
+            let rect = image.Rect { x: (p.w - cw) / 2, y: (p.h - ch) / 2, w: cw, h: ch }
+            image.resample_region(p, rect, w, h, .Lanczos) catch { e => fail unusable(e) }
+        },
+        .Pad { .. } => {
+            let inner = scaled(p, if wide < high { wide } else { high }, max_pixels)?
+            padded(inner, w, h, t.background)
+        },
+    }
+}
+
+/// The whole number nearest to `x`, from `low` to `high`.
+priv fn between(x: f64, low: u32, high: u32) -> u32 { std.num.min(std.num.max(x.round().to_u32_sat(), low), high) }
+
+priv fn scaled(p: image.Image, by: f64, max_pixels: u64) -> image.Image fails { Unusable } {
+    let w = between(p.w.to_f64() * by, 1, std.u32.MAX)
+    let h = between(p.h.to_f64() * by, 1, std.u32.MAX)
+    if w > MAX_SIDE || h > MAX_SIDE || w.to_u64() * h.to_u64() > max_pixels { fail Unusable.TooLarge { w, h } }
+    image.resample(p, w, h, .Lanczos) catch { e => fail unusable(e) }
+}
+
+/// `p` in the middle of a `w` by `h` image. It's no larger than that.
+priv fn padded(p: image.Image, w: u32, h: u32, background: u32) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let (left, top) = ((w - std.num.min(p.w, w)) / 2, (h - std.num.min(p.h, h)) / 2)
+    let (r, g, b) = ((background >> 16) & 255, (background >> 8) & 255, background & 255)
+    for y in 0..h {
+        for x in 0..w {
+            if x >= left && y >= top && x - left < p.w && y - top < p.h {
+                let at = ((y - top).to_u64() * p.w.to_u64() + (x - left).to_u64()) * 4
+                for i in 0..4 { out.push(p.pixels[at + i]) }
+            } else {
+                out.push(r.to_u8())
+                out.push(g.to_u8())
+                out.push(b.to_u8())
+                out.push(255)
+            }
+        }
+    }
+    image.Image { w, h, pixels: out }
+}
+
+priv fn gray(mut p: image.Image) {
+    for i in 0..p.pixels.len() / 4 {
+        let at = i * 4
+        let light = (p.pixels[at].to_u32() * 299 + p.pixels[at + 1].to_u32() * 587 + p.pixels[at + 2].to_u32() * 114 + 500) / 1000
+        let one = light.to_u8()
+        p.pixels[at] = one
+        p.pixels[at + 1] = one
+        p.pixels[at + 2] = one
+    }
+}
+
+/// Turns and mirrors `p` so that an image stored with this EXIF orientation is upright.
+priv fn oriented(move p: image.Image, orientation: u32) -> image.Image {
+    if orientation < 2 || orientation > 8 { return p }
+    let (w, h) = if orientation >= 5 { (p.h, p.w) } else { (p.w, p.h) }
+    let out: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match orientation {
+                2 => (p.w - 1 - x, y),
+                3 => (p.w - 1 - x, p.h - 1 - y),
+                4 => (x, p.h - 1 - y),
+                5 => (y, x),
+                6 => (y, p.h - 1 - x),
+                7 => (p.w - 1 - y, p.h - 1 - x),
+                _ => (p.w - 1 - y, x),
+            }
+            let at = (sy.to_u64() * p.w.to_u64() + sx.to_u64()) * 4
+            for i in 0..4 { out.push(p.pixels[at + i]) }
+        }
+    }
+    image.Image { w, h, pixels: out }
+}
+
+/// The EXIF orientation of a JPEG, from 1 to 8. 1 is upright, and so is everything else.
+priv fn orientation(bytes: [u8]) -> u32 {
+    if !starts_at(bytes, 0, b"\xff\xd8") { return 1 }
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 255 {
+        let kind = bytes[at + 1]
+        // The picture itself begins.
+        if kind == 0xda { return 1 }
+        let size = number(bytes, at + 2, 2, false)
+        if size < 2 { return 1 }
+        if kind == 0xe1 && starts_at(bytes, at + 4, b"Exif\x00\x00") { return exif(bytes, at + 10, std.num.min(at + 2 + size, bytes.len())) }
+        at += 2 + size
+    }
+    1
+}
+
+priv fn exif(bytes: [u8], from: u64, to: u64) -> u32 {
+    if from + 8 > to { return 1 }
+    let little = bytes[from] == 'I'
+    let at = from + number(bytes, from + 4, 4, little)
+    if at + 2 > to { return 1 }
+    for i in 0..number(bytes, at, 2, little) {
+        let entry = at + 2 + i * 12
+        if entry + 12 > to { return 1 }
+        if number(bytes, entry, 2, little) == 0x0112 {
+            let value = number(bytes, entry + 8, 2, little)
+            return if value >= 1 && value <= 8 { value.to_u32() } else { 1 }
+        }
+    }
+    1
+}
+
+/// The number of `count` bytes at `at`, or 0 past the end.
+priv fn number(bytes: [u8], at: u64, count: u64, little: bool) -> u64 {
+    if at + count > bytes.len() { return 0 }
+    let out: u64 = 0
+    for i in 0..count { out = out * 256 + bytes[if little { at + count - 1 - i } else { at + i }].to_u64() }
+    out
+}
+
+/// A name for `t` that is the same whenever `t` is: one variant is stored under it.
+priv fn digest(t: Transform) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(t)))) }
+
+/// Four pixels: red, green, blue and white from the top left.
+priv fn sample() -> image.Image {
+    image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] }
+}
+
+/// The first letter of each pixel's colour.
+priv fn colours(p: image.Image) -> str {
+    let out: str = ""
+    for i in 0..p.pixels.len() / 4 {
+        let (r, g, b) = (p.pixels[i * 4] > 128, p.pixels[i * 4 + 1] > 128, p.pixels[i * 4 + 2] > 128)
+        out.push(if r && g && b { "w" } else if r { "r" } else if g { "g" } else if b { "b" } else { "k" })
+    }
+    out
+}
+
+test "every orientation" {
+    for (n, want) in [(1u32, "rgbw"), (2u32, "grwb"), (3u32, "wbgr"), (4u32, "bwrg"), (5u32, "rbgw"), (6u32, "brwg"), (7u32, "wgbr"), (8u32, "gwrb")] { assert colours(oriented(sample(), n)) == want }
+    for little in [true, false] {
+        // A JPEG's start, with the orientation 6.
+        let tiff: Vec<u8> = if little { [73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0] } else { [77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0] }
+        let bytes: Vec<u8> = [255, 0xd8, 255, 0xe1, 0, 30, 69, 120, 105, 102, 0, 0]
+        bytes.push_bytes(tiff)
+        bytes.push_bytes([255, 0xda])
+        assert orientation(bytes) == 6
+        for cut in 0..bytes.len() - 6 { assert orientation(bytes.slice(0, cut)) == 1 }
+    }
+}
+
+test "every way to resize" {
+    let wide = image.png_encode(padded(sample(), 40, 20, 0xffffff)) catch { _ => { assert false; return } }
+    for (how, w, h) in [
+        (Resize.Keep, 40u32, 20u32), (Resize.Limit { w: 10, h: 10 }, 10u32, 5u32), (Resize.Limit { w: 100, h: 100 }, 40u32, 20u32), (Resize.Limit { w: 0, h: 10 }, 20u32, 10u32),
+        (Resize.Fit { w: 80, h: 80 }, 80u32, 40u32), (Resize.Fill { w: 10, h: 10 }, 10u32, 10u32), (Resize.Pad { w: 30, h: 30 }, 30u32, 30u32), (Resize.Cover { w: 10, h: 10 }, 20u32, 10u32),
+    ] {
+        for format in [Format.Same, Format.Jpeg, Format.Webp, Format.Gif] {
+            let out = transform(wide, "image/png", Transform { resize: how, format }) catch { _ => { assert false; return } }
+            assert dimensions(out) == .Some((w, h))
+            assert sniff(out) == .Some(result_type(Transform { format }, "image/png"))
+        }
+    }
+    let turned = transform(wide, "image/png", Transform { rotate: 90, crop: .Some(Area { x: 0, y: 0, w: 30, h: 99 }) }) catch { _ => { assert false; return } }
+    assert dimensions(turned) == .Some((20, 30))
+}
+
+test "an image that is too large, broken or asked for the impossible is refused" {
+    let png = image.png_encode(sample()) catch { _ => { assert false; return } }
+    assert refusal(png, Transform {}, 3) == "large"
+    assert refusal(png.slice(0, 40), Transform {}, 100) == "broken"
+    assert refusal([], Transform {}, 100) == "broken"
+    assert refusal(png, Transform { resize: .Fit { w: 99_999, h: 1 } }, 100) == "impossible"
+    assert refusal(png, Transform { resize: .Fill { w: 0, h: 9 } }, 100) == "impossible"
+    assert refusal(png, Transform { resize: .Fit { w: 16_000, h: 0 } }, 1000) == "large"
+    assert refusal(png, Transform { rotate: 45 }, 100) == "impossible"
+    assert refusal(png, Transform { crop: .Some(Area { x: 9, y: 0, w: 1, h: 1 }) }, 100) == "impossible"
+}
+
+priv fn refusal(bytes: [u8], t: Transform, most: u64) -> str {
+    let _ = transform(bytes, "image/png", t, most) catch {
+        Unusable.Broken => return "broken",
+        Unusable.TooLarge { .. } => return "large",
+        Unusable.Impossible { .. } => return "impossible",
+    }
+    "fine"
+}

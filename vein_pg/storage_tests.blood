@@ -1,0 +1,213 @@
+/// Storage on PostgreSQL, with real files, threads and programs.
+namespace vein_pg.tests
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "owners")
+struct Owner { id: vein.Uuid, name: str, updated_at: vein.DateTime }
+
+impl vein.Model for Owner {
+    fn blank() -> Owner { Owner { id: vein.Uuid.nil(), name: "", updated_at: vein.DateTime.blank() } }
+    fn assign(mut _o: Owner, mut _p: vein.Params) { }
+    fn validate(_o: Owner, mut _errors: vein.Errors) { }
+    fn before_destroy(o: Owner) -> vein.Effects { vein.Effects.of(vein_storage.gone(o)) }
+}
+impl vein_storage.HasFiles for Owner { fn files() -> Vec<vein_storage.Slot> { [vein_storage.one("avatar"), vein_storage.many("papers", max_files: .Some(4))] } }
+
+layer StorageWork: vein_pulse.Jobs needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } { vein_storage.perform(mut run)? }
+}
+
+fn square(side: u32, shade: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for _ in 0..side * side { for v in [shade, 20u8, 200u8, 255u8] { pixels.push(v) } }
+    image.png_encode(image.Image { w: side, h: side, pixels }) ?? []
+}
+
+fn owners(schema: str) needs { sql.Db } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema(schema)?
+    let _ = vein.migrate([vein_pulse.migration(1), vein_storage.migration(2), vein.migration(3, "owners", [vein.create_table("owners", [vein.uuid_id(), vein.column("name", .Text), vein.column("updated_at", .DateTime)])])])?
+}
+
+fn blobs() -> i64 needs { sql.Db } fails { sql.Error } { vein.from<vein_storage.Blob>().count()? }
+
+/// Attaches two files, and returns how many it could.
+fn add(owner: Owner, name: str, n: u8) -> u64 needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } {
+    let good: u64 = 0
+    for i in [n, n + 4] {
+        let r: Option<vein_storage.Blob> = try vein_storage.attach(owner, name, vein_storage.file("$i.png", square(8, i * 9)))
+        if r is .Some(_) { good += 1 }
+    }
+    good
+}
+
+fn made(b: vein_storage.Blob, t: vein_storage.Transform) -> i64 needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, sql.Db, std.sys.Clock } {
+    let r: Option<vein_storage.Blob> = try vein_storage.variant(b, t)
+    match r { .Some(v) => v.id, .None => 0 }
+}
+
+@tag("postgres")
+test "parallel uploads leave one avatar, one variant and no files behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let folder = "/tmp/vein-storage-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(folder) }
+        provide {
+            std.Log.Null, sql.pg.Open(vein_pg.pool(10, "storage_test")?), vein_storage.Settings.Live(vein_storage.Config { secret: "test" }),
+            vein_storage.Files.None, vein_storage.Disk("local", folder), vein_storage.Programs.None, StorageWork,
+        } {
+            owners("storage_test")?
+            let owner = vein.create(Owner { id: vein.Uuid.nil(), name: "Ada", updated_at: vein.DateTime.blank() })?
+            let added = scope {
+                let (a, b, c, d) = (fork { add(owner, "avatar", 0) }, fork { add(owner, "avatar", 1) }, fork { add(owner, "avatar", 2) }, fork { add(owner, "avatar", 3) })
+                a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok()
+            }
+            assert added == 8
+            assert vein.from<vein_storage.Attachment>().count()? == 1
+            let _ = vein_pulse.work_off()?
+            assert blobs()? == 1
+            let .Some(avatar) = vein_storage.attached(owner, "avatar")? else { assert false; return }
+            assert avatar.meta().width == .Some(8)
+
+            // More than four at once: some are refused, and their files are gone.
+            let good = scope {
+                let (a, b, c, d) = (fork { add(owner, "papers", 0) }, fork { add(owner, "papers", 1) }, fork { add(owner, "papers", 2) }, fork { add(owner, "papers", 3) })
+                a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok()
+            }
+            assert good == 4 && blobs()? == 5
+
+            let thumb = vein_storage.Transform { resize: .Fill { w: 4, h: 4 }, format: .Webp }
+            let ids: Vec<i64> = scope {
+                let (a, b, c, d) = (fork { made(avatar, thumb) }, fork { made(avatar, thumb) }, fork { made(avatar, thumb) }, fork { made(avatar, thumb) })
+                [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+            }
+            for id in ids { assert id == ids[0] && id > 0 }
+            assert blobs()? == 6
+            assert vein_storage.having_file(vein.from<Owner>(), "avatar", sql"storage_blobs.content_type = 'image/png'").count()? == 1
+            assert vein_storage.lacking(vein.from<Owner>(), "papers").count()? == 0
+
+            vein.destroy<Owner>(vein.key(owner.id))?
+            let _ = vein_pulse.work_off()?
+            assert blobs()? == 0 && files_in(folder)? == 0
+        }
+    }
+}
+
+fn files_in(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(folder)? { n += if e.kind is .Dir { files_in(std.path.join(folder, e.name))? } else { 1 } }
+    n
+}
+
+const TILED_HEIC: str = "AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAADCW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAADnBpdG0AAAAAAAcAAAC2aWluZgAAAAAACAAAABVpbmZlAgAAAQABAABodmMxAAAAABVpbmZlAgAAAQACAABodmMxAAAAABVpbmZlAgAAAQADAABodmMxAAAAABVpbmZlAgAAAQAEAABodmMxAAAAABVpbmZlAgAAAQAFAABodmMxAAAAABVpbmZlAgAAAQAGAABodmMxAAAAABVpbmZlAgAAAAAHAABncmlkAAAAABVpbmZlAgAAAQAIAABFeGlmAAAAADJpcmVmAAAAAAAAABhkaW1nAAcABgABAAIAAwAEAAUABgAAAA5jZHNjAAgAAQAHAAABImlwcnAAAADYaXBjbwAAABNjb2xybmNseAACAAIABoAAAAAMY2xsaQDLAEAAAAAUaXNwZQAAAAAAAAIAAAACAAAAABRpc3BlAAAAAAAABEwAAAJYAAAACWlyb3QDAAAAEHBpeGkAAAAAAwgICAAAAHBodmNDAQNwAAAAsAAAAAAAWvAA/P34+AAACwOgAAEAF0ABDAH//wNwAAADALAAAAMAAAMAWnAkoQABACJCAQEDcAAAAwCwAAADAAADAFqgBAIAgFiHuRZVNwICBgCAogABAAlEAcBhcshAUyQAAABCaXBtYQAAAAAAAAAHAAEEg4EChwACBIOBAocAAwSDgQKHAAQEg4EChwAFBIOBAocABgSDgQKHAAcFgQIEBoUAAAAQaWRhdAAAAQIETAJYAAAAkGlsb2MBAAAARAAACAABAAAAAAABAAADYQAAAMgAAgAAAAAAAQAABCkAAADIAAMAAAAAAAEAAATxAAAA3gAEAAAAAAABAAAFzwAAANQABQAAAAAAAQAABqMAAADUAAYAAAAAAAEAAAd3AAAA+QAHAAEAAAABAAAAAAAAAAgACAAAAAAAAQAAAz0AAAAkAAAAAW1kYXQAAAAAAAAFQwAAAAZFeGlmAABNTQAqAAAACAABARIAAwAAAAEABgAAAAAAAAAAAMQoAa+EC8e5jFrSlCDGMWBGgXz//MZnr/iO//89VPsW/Z6UeyTGvAaFhwADwj5txfzjiovyvzTeCAAAKSAisWIj7WKd/agAAAMAIyAKr16i2EUAAAMAAATUAuHwigAAAwAAAwASMAPSwAAAAwAAAwAWMAAAAwAAAwAAAwASsAAAAwAAAwAABAQAAAMAAAMAAJ+AAAADAAADAAoYAAADAAADAIqAAAADAAAElAAAAwAAG9AAAAMAAHjAAAADAAF1AAADAARkAAAAxCgBr4QLx7mMWtKUIMYxYEaBfP/8xmev+I7//z1U+xb9npR7JMa8BoWHAAPCPm3F/OOKi/K/NN4IAAApICKxYiPtYp39qAAAAwAjIAqvXqLYRQAAAwAABNQC4fCKAAADAAADABIwA9LAAAADAAADABYwAAADAAADAAADABKwAAADAAADAAAEBAAAAwAAAwAAn4AAAAMAAAMAChgAAAMAAAMAioAAAAMAAASUAAADAAAb0AAAAwAAeMAAAAMAAXUAAAMABGQAAADaKAGvhA3Z5xhhZJBAwwwoosBGgXz//MZnr/iO//89VPoLHSYPXK9pVU5yme6PR3T4Z7hZMjIXqGuvoKUAdyJ/7/v2DOk2gAAAAwAAKaA+bcZTbGaFe9fWcI8AAAQ8IrFjafaxTv7UAAADABGQCq9x4WwigAAAAwACagLinEUAAAMAAAMACRgD1QAAAwAAAwAACxgACGQAAAMAAAlYABawAAADAAICAD/AAAADAE/AAHJgAAAFDADogAAARUABjAAAAwJKAn8AAA3oA3gAADxgBNcAALqABloAAjIAAADQKAGvhAvH9axakoQcxilgRoF8//zGZ6/4jv//PVT7Fv2elHskxrwGhYcAA8I+bcX844qL8r803ggAACkgVFw5N0QaQ/9gT/mjVgF9QHQN61MgAAADAAADAAr4U1qsAAADAAADAAADA5YAAAMAAAMAAAMAAAVMAAADAAADAAADAAYMAAADAAADAAADAlIAAAMAAAMAAExAAAADAAADAAhIAAADAAADAEdAAAADAAADAzYAAAMAABMwAAADAABcQAAAAwABNQAAAwADqgAAAwAJeAAAANAoAa+EC8f1rFqShBzGKWBGgXz//MZnr/iO//89VPsW/Z6UeyTGvAaFhwADwj5txfzjiovyvzTeCAAAKSBUXDk3RBpD/2BP+aNWAX1AdA3rUyAAAAMAAAMACvhTWqwAAAMAAAMAAAMDlgAAAwAAAwAAAwAABUwAAAMAAAMAAAMABgwAAAMAAAMAAAMCUgAAAwAAAwAATEAAAAMAAAMACEgAAAMAAAMAR0AAAAMAAAMDNgAAAwAAEzAAAAMAAFxAAAADAAE1AAADAAOqAAADAAl4AAAA9SgBr4QN2fCaYWUSQQOMMKLARoF8//zGZ6/4jv//PVT6Cx0mD1yvaVVOcpnuj0d0+Ge4WTIyF6hrr6ClAHcif+/79gzpNoAAAAMAACmgPm3GU2xmhXvX1nCPAAAEPFRcOTdEGkP/YE/5o1YBfUB0DofuiDRBeGQAAAMAAAMAJ6BTWzcAAAMAAAMAAAMB4wAAAwAAAwAAAwAABUwAAAMAAAMAAAMABgwAAAMAAAMAAAMCUgAAAwAAAwAATEAAAAMAAAMACEgAAAMAAAMAR0AAAAMAAAMDNgAAAwAAEzAAAAMAAFxAAAADAAE1AAADAAOqAAADAAl4"
+
+/// Needs `ffmpeg` and `ffprobe`. Skips PDF files without `pdftoppm`, and HEIC if `ffmpeg` is older than version 8
+/// and there is no `heif-convert`, unless `TEST_PROGRAMS` is `required`.
+@tag("postgres")
+@tag("programs")
+test "videos, sounds and PDF files are analyzed and have previews" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let folder = "/tmp/vein-storage-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(folder) }
+        provide {
+            std.Log.Null, sql.pg.Open(vein_pg.pool(2, "storage_media")?), vein_storage.Settings.Live(vein_storage.Config { secret: "test" }),
+            vein_storage.Files.None, vein_storage.Disk("local", folder), vein_storage.Programs.Installed(30), StorageWork,
+        } {
+            owners("storage_media")?
+            let source = ["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=64x48:rate=10", "-f", "lavfi", "-i", "sine=duration=2"]
+            let video = source.to_vec()
+            for a in ["-c:v", "mpeg4", "-c:a", "aac", "-f", "mp4", "-y", "{output}"] { video.push(a.clone()) }
+            let .Some(mp4) = vein_storage.Programs.run("ffmpeg", video)? else { assert false; return }
+            let film = vein_storage.analyze(vein_storage.store(vein_storage.file("a film.mp4", mp4.clone()))?)?
+            let m = film.meta()
+            assert film.content_type == "video/mp4" && m.width == .Some(64) && m.height == .Some(48) && m.video == .Some(true) && m.audio == .Some(true)
+            assert (m.duration ?? 0.0) > 1.9 && (m.duration ?? 0.0) < 2.3 && m.angle is .None
+            let small = vein_storage.variant(film, vein_storage.Transform { resize: .Limit { w: 32, h: 32 } })?
+            assert small.filename == "a film.jpg" && vein_storage.analyze(small)?.meta().width == .Some(32)
+
+            let .Some(wav) = vein_storage.Programs.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-f", "wav", "-y", "{output}"])? else { assert false; return }
+            let sound = vein_storage.analyze(vein_storage.store(vein_storage.file("a.wav", wav))?)?
+            assert sound.content_type == "audio/x-wav" && (sound.meta().duration ?? 0.0) > 0.9 && (sound.meta().bit_rate ?? 0) > 100_000
+
+            // Broken, and a playlist that names a file of the server.
+            let broken = vein_storage.analyze(vein_storage.store(vein_storage.file("b.mp4", mp4.slice(0, 200)))?)?
+            assert broken.meta().analyzed && broken.meta().width is .None
+            let trick = vein_storage.store(vein_storage.file("c.mp4", std.bytes.of_str("#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n")))?
+            assert trick.content_type == "text/plain"
+            let none: Option<vein_storage.Blob> = try vein_storage.preview(trick)
+            assert none is .None
+
+            let missing: Option<Vec<u8>> = vein_storage.Programs.run("vein-no-such-program", [])?
+            assert missing is .None
+            // A blue photo of six tiles that lies on its side, as phones make them. Its size needs no program.
+            let heic = std.enc.base64_decode_vec(std.bytes.of_str(TILED_HEIC), .Standard)?
+            let photo = vein_storage.analyze(vein_storage.store(vein_storage.file("a.heic", heic))?)?
+            assert photo.content_type == "image/heic" && photo.meta().width == .Some(600) && photo.meta().height == .Some(1100)
+            // Not every ffmpeg can read it, and then there's no thumbnail, rather than one of a single tile.
+            let thumb: Option<vein_storage.Blob> = try vein_storage.variant(photo, vein_storage.Transform { resize: .Limit { w: 110, h: 110 }, format: .Png })
+            if thumb is .Some(t) {
+                let made = vein_storage.analyze(t)?
+                assert t.filename == "a.png" && made.meta().width == .Some(60) && made.meta().height == .Some(110)
+                let shown = image.decode(t.download()?, image.Caps.default())?
+                let last = shown.pixels.len() - 4
+                for at in [0u64, last] { assert shown.pixels[at] < 80 && shown.pixels[at + 2] > 150 }
+            } else {
+                assert vein.env("TEST_PROGRAMS", "") != "required"
+            }
+
+            let pdftoppm: Option<Option<Vec<u8>>> = try vein_storage.Programs.run("pdftoppm", ["-v"])
+            if pdftoppm is .Some(found) && found is .Some(_) {
+                // Cropped and turned, and a page that claims 900 million pixels.
+                for (size, w, h) in [("/MediaBox[0 0 200 100]", 200i64, 100i64), ("/MediaBox[0 0 500 500]/CropBox[100 100 300 200]/Rotate 90", 100i64, 200i64), ("/MediaBox[0 0 30000 30000]", 5656i64, 5656i64)] {
+                    let pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R$size>>endobj\ntrailer<</Root 1 0 R>>\n"
+                    let file = vein_storage.store(vein_storage.file("a.pdf", std.bytes.of_str(pdf)))?
+                    let page = vein_storage.analyze(vein_storage.preview(file)?)?
+                    assert page.content_type == "image/png" && page.meta().width == .Some(w) && page.meta().height == .Some(h)
+                    let small = vein_storage.analyze(vein_storage.variant(file, vein_storage.Transform { resize: .Fill { w: 20, h: 20 }, format: .Webp })?)?
+                    assert small.filename == "a.webp" && small.meta().width == .Some(20)
+                }
+                let damaged: Option<vein_storage.Blob> = try vein_storage.preview(vein_storage.store(vein_storage.file("b.pdf", std.bytes.of_str("%PDF-1.7\nnonsense")))?)
+                assert damaged is .None
+            } else {
+                assert vein.env("TEST_PROGRAMS", "") != "required"
+            }
+        }
+    }
+}
+
+/// Changes the same file 25 times, and returns how often that failed.
+fn keep_changing(owner: Owner, how: str) -> u64 needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } {
+    let failed: u64 = 0
+    for i in 0u64..25 {
+        let done: Option<()> = try change(owner, how, i)
+        if done is .None { failed += 1 }
+    }
+    failed
+}
+
+fn change(owner: Owner, how: str, i: u64) needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let file = vein_storage.file("$how.txt", [98, i.to_u8()])
+    match how {
+        "attach" => { let _ = vein_storage.attach(owner, "avatar", file)? },
+        "update" => { let _ = vein_storage.update(owner, Owner { name: "n$i", ..owner.clone() }, [("avatar", vein_storage.Source.File(file))])? },
+        _ => { let _ = vein_storage.detach(owner, "avatar")? },
+    }
+}
+
+@tag("postgres")
+test "attaching, updating and detaching at once don't wait for each other for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide {
+            std.Log.Null, sql.pg.Open(vein_pg.pool(6, "storage_lock_test")?), vein_storage.Settings.Live(vein_storage.Config { secret: "test" }),
+            vein_storage.Files.Memory, vein_storage.Programs.None, StorageWork,
+        } {
+            owners("storage_lock_test")?
+            let owner = vein.create(Owner { id: vein.Uuid.nil(), name: "Ada", updated_at: vein.DateTime.blank() })?
+            let failed = scope {
+                let a = fork { keep_changing(owner, "attach") }
+                let b = fork { keep_changing(owner, "update") }
+                let c = fork { keep_changing(owner, "detach") }
+                a.join_ok() + b.join_ok() + c.join_ok()
+            }
+            assert failed == 0
+        }
+    }
+}

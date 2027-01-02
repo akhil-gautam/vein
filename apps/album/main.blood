@@ -1,0 +1,45 @@
+/// An example: photos with files. They go to a folder, or to a bucket of S3 with `STORAGE_SERVICE=amazon`,
+/// `STORAGE_BUCKET` and the `AWS_` variables.
+namespace album
+
+/// Sends each request to its controller.
+pub layer App(admin_token: str): vein.Application needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, sql.Db, std.sys.Clock } {
+    fn routes(mut r: vein.Routes) { draw(mut r) }
+
+    fn call(c: vein.Ctx) -> http.Response fails { vein.Error, sql.Error } {
+        match c.controller {
+            "storage" => vein_storage.respond(c)?,
+            "photos" => album.photos.call(c, admin_token)?,
+            // vein:controllers
+            _ => fail c.no_action(),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    // AWS-LC signs the requests to S3 and encrypts them.
+    provide { http.Client.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let path = vein.env("DATABASE_PATH", "album.db")
+        try {
+            provide {
+                vein.Log(.{}),
+                sql.sqlite.Open(path, readers: vein.workers()),
+                vein_storage.Settings.Live(storage()), vein_storage.Programs.Installed(60),
+                vein_storage.Files.None, vein_storage.Disk("local", vein.env("STORAGE_PATH", "storage")),
+                vein_storage.S3("amazon", vein_storage.bucket(vein.env("STORAGE_BUCKET", "album"))),
+                // vein:services
+                vein.Extension.None,
+                Work, vein_pulse.Workers(.{ threads: vein_pulse.threads() }),
+                // vein:layers
+                App(vein.env("ADMIN_TOKEN", "")), vein.Rack, vein.RequestLog,
+            } {
+                vein.run(migrations(), max_body: vein_storage.body_limit(storage().max_upload))
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: can't open the database $path: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,238 @@
+/// Storing jobs: the tables, and every way to add a row.
+namespace vein_pulse
+
+/// The migration that creates Pulse's tables. Put it in `db/migrations.blood`, as `vein g jobs` does.
+pub fn migration(version: i64) -> vein.Migration {
+    vein.migration(version, "create_pulse", [
+        vein.create_table("pulse_jobs", [
+            vein.id(),
+            vein.column("name", .Text),
+            vein.column("args", .Text),
+            vein.column("queue", .Text),
+            vein.column("priority", .Int),
+            vein.column("state", .Text),
+            vein.column("run_at", .DateTime),
+            vein.column("enqueued_at", .DateTime),
+            vein.column("started_at", .DateTime).optional(),
+            vein.column("attempt", .Int),
+            vein.column("attempts", .Int),
+            vein.column("wait", .Int),
+            vein.column("limit_key", .Text).optional(),
+            vein.column("limit_to", .Int),
+            vein.column("worker", .Text).optional(),
+            vein.column("progress", .Text),
+            vein.column("error", .Text),
+        ]),
+        // Each holds only the rows it's for, so finished and failed jobs don't slow down the next one.
+        vein.only(.Postgres, [
+            // Not for queries about one queue, which would read past the jobs of all others: without "id > 0" in
+            // the query, PostgreSQL doesn't use it.
+            vein.add_index(vein.index("pulse_jobs", ["priority", "id"]).named("pulse_ready").where("state = 'ready' AND id > 0")),
+            vein.add_index(vein.index("pulse_jobs", ["queue", "priority", "id"]).named("pulse_ready_in_queue").where("state = 'ready'")),
+            vein.add_index(vein.index("pulse_jobs", ["run_at"]).named("pulse_scheduled").where("state = 'scheduled'")),
+            vein.add_index(vein.index("pulse_jobs", ["limit_key", "state", "priority", "id"]).named("pulse_limited").where("limit_key IS NOT NULL")),
+            vein.add_index(vein.index("pulse_jobs", ["worker"]).named("pulse_running").where("worker IS NOT NULL")),
+            vein.add_index(vein.index("pulse_jobs", ["id"]).named("pulse_failed").where("state = 'failed'")),
+        ]),
+        // Blood's SQLite uses no such index to answer a query.
+        vein.only(.Sqlite, [
+            vein.add_index(vein.index("pulse_jobs", ["state", "priority", "id"]).named("pulse_ready")),
+            vein.add_index(vein.index("pulse_jobs", ["state", "queue", "priority", "id"]).named("pulse_ready_in_queue")),
+            vein.add_index(vein.index("pulse_jobs", ["state", "run_at"]).named("pulse_scheduled")),
+            vein.add_index(vein.index("pulse_jobs", ["limit_key", "state", "priority", "id"]).named("pulse_limited")),
+            vein.add_index(vein.index("pulse_jobs", ["worker"]).named("pulse_running")),
+        ]),
+        vein.create_table_keyed("pulse_workers", ["id"], [vein.column("id", .Text), vein.column("beat_at", .DateTime), vein.column("ending", .Bool)]),
+        vein.create_table_keyed("pulse_pauses", ["queue"], [vein.column("queue", .Text)]),
+        vein.create_table_keyed("pulse_repeats", ["name"], [vein.column("name", .Text), vein.column("last_at", .DateTime)]),
+    ])
+}
+
+/// The row of a job that hasn't finished. Finished ones are deleted. It's an ordinary model, for a page
+/// that lists jobs: `vein.from<vein_pulse.Entry>().where_eq("state", "failed")`. Change rows only with
+/// the functions of this package.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "pulse_jobs")
+pub struct Entry {
+    pub id: i64,
+    pub name: str,
+    /// The job's fields as JSON.
+    pub args: str,
+    pub queue: str,
+    pub priority: i64,
+    /// `scheduled` until `run_at`, `ready`, `blocked` by its limit, `running` or `failed`. For a moment
+    /// it can be `checking`: a worker took it and looks at its limit.
+    pub state: str,
+    pub run_at: vein.DateTime,
+    pub enqueued_at: vein.DateTime,
+    pub started_at: Option<vein.DateTime>,
+    /// How often it has started.
+    pub attempt: i64,
+    pub attempts: i64,
+    /// Seconds before another attempt, or -1 for growing waits.
+    pub wait: i64,
+    pub limit_key: Option<str>,
+    pub limit_to: i64,
+    pub worker: Option<str>,
+    pub progress: str,
+    /// Why the last attempt failed.
+    pub error: str,
+}
+
+impl vein.Model for Entry {
+    fn blank() -> Entry {
+        let t = vein.DateTime.blank()
+        Entry {
+            id: 0, name: "", args: "{}", queue: "default", priority: 0, state: "ready", run_at: t, enqueued_at: t, started_at: .None,
+            attempt: 0, attempts: 1, wait: 3, limit_key: .None, limit_to: 1, worker: .None, progress: "", error: "",
+        }
+    }
+    fn assign(mut _e: Entry, mut _p: vein.Params) { }
+    fn validate(_e: Entry, mut _errors: vein.Errors) { }
+}
+
+/// `job` ready to be stored, or `.None` when its `before_enqueue` says no.
+pub fn plan<J: Job + std.Json + std.Clone + std.Storable>(job: J, options: Options = Options {}) -> Option<Planned> needs { std.sys.Clock } {
+    let at: Option<vein.DateTime> = if options.at is .Some(t) { .Some(t) } else if options.after > 0 { .Some(vein.DateTime.now().plus(options.after.to_i64())) } else { .None }
+    planned(job, options, at)
+}
+
+priv fn planned<J: Job + std.Json + std.Clone + std.Storable>(job: J, options: Options, at: Option<vein.DateTime>) -> Option<Planned> {
+    let ready = job.clone()
+    if !Job.before_enqueue(mut ready) { return .None }
+    let settings: Settings = Job.settings(ready)
+    if !options.queue.is_empty() { settings.queue = options.queue.clone() }
+    if options.priority is .Some(p) { settings.priority = p }
+    .Some(Planned { name: Job.name<J>(), args: std.json.encode(ready), settings, at })
+}
+
+/// Stores `job` for a worker and returns its id: Rails' `perform_later`. `.None` when its
+/// `before_enqueue` said no, or when it's over a limit that drops it.
+///
+///     let _ = vein_pulse.later(Welcome { user_id: user.id })?
+///     let _ = vein_pulse.later(Reminder { user_id: user.id }, after: 86_400)?
+///
+/// In a transaction, the job is stored when the transaction commits and not at all if it doesn't.
+pub fn later<J: Job + std.Json + std.Clone + std.Storable>(job: J, options: Options = Options {}) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let one: Option<Planned> = plan(job, options)
+    match one {
+        .Some(p) => store(p)?,
+        .None => .None,
+    }
+}
+
+/// Stores many jobs of one kind with few statements and returns how many.
+pub fn later_all<J: Job + std.Json + std.Clone + std.Storable>(jobs: [J], options: Options = Options {}) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let plans: Vec<Planned> = []
+    for job in jobs {
+        let one: Option<Planned> = plan(job, options)
+        if one is .Some(p) { plans.push(p) }
+    }
+    enqueue(plans)?
+}
+
+/// Rows in one `INSERT`. SQLite allows 32,766 values.
+priv const BATCH: u64 = 500
+
+/// Stores jobs of any kind, as [[plan]] made them, and returns how many: Rails' `perform_all_later`.
+/// All are stored, or none.
+pub fn enqueue(plans: [Planned]) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = vein.DateTime.now()
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let stored: u64 = 0
+            let rows: Vec<sql.Query> = []
+            for p in plans {
+                // A limit that drops has to look first, one by one.
+                if p.drops() {
+                    if store(p)? is .Some(_) { stored += 1 }
+                    continue
+                }
+                rows.push(p.row(now))
+                stored += 1
+                if rows.len() == BATCH {
+                    let _ = insert(rows).exec()?
+                    rows = []
+                }
+            }
+            if !rows.is_empty() { let _ = insert(rows).exec()? }
+            stored
+        }
+    }?
+}
+
+/// The `INSERT` for `job`, for a callback of a model, which returns SQL to run with its write:
+///
+///     fn after_create(user: User) -> vein.Effects {
+///         vein.Effects.of(vein_pulse.queries(Welcome { user_id: user.id }))
+///     }
+///
+/// Empty when its `before_enqueue` said no. A limit that drops makes it wait instead, and `after` is
+/// not known here: use `at`.
+pub fn queries<J: Job + std.Json + std.Clone + std.Storable>(job: J, options: Options = Options {}) -> Vec<sql.Query> {
+    // There's no clock here. Scheduled for 1970, it's due at once, and a worker fills in the time.
+    let at = options.at ?? vein.DateTime.blank()
+    let one: Option<Planned> = planned(job, options, .Some(at))
+    match one {
+        .Some(p) => [insert([p.row(vein.DateTime.blank())])],
+        .None => [],
+    }
+}
+
+priv fn Planned.drops(p: Planned) -> bool {
+    match p.settings.limit {
+        .Some(limit) => limit.otherwise == .Drop,
+        .None => false,
+    }
+}
+
+priv fn Planned.row(p: Planned, now: vein.DateTime) -> sql.Query {
+    let s = p.settings
+    let wait: i64 = match s.wait {
+        .Seconds(n) => std.num.min(n, 1_000_000_000).to_i64(),
+        .Growing => -1,
+    }
+    let (key, to): (Option<str>, i64) = match s.limit {
+        .Some(limit) => (.Some(limit.key.clone()), std.num.max(limit.to, 1).to_i64()),
+        .None => (.None, 1),
+    }
+    let state: str = if p.at is .Some(_) { "scheduled" } else { "ready" }
+    let at = p.at ?? now
+    let attempts = std.num.min(std.num.max(s.attempts, 1), 1_000_000).to_i64()
+    sql"(${p.name}, ${p.args}, ${s.queue}, ${s.priority}, $state, $at, $now, 0, $attempts, $wait, $key, $to, '', '')"
+}
+
+priv fn insert(rows: [sql.Query]) -> sql.Query {
+    let all = sql.join_queries([r.clone() for r in rows], ", ")
+    sql"INSERT INTO pulse_jobs (name, args, queue, priority, state, run_at, enqueued_at, attempt, attempts, wait, limit_key, limit_to, progress, error) VALUES $all"
+}
+
+/// Stores one job, unless it's over a limit that drops it.
+priv fn store(p: Planned) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = vein.DateTime.now()
+    let add = insert([p.row(now)])
+    let add_one = sql"$add RETURNING id AS n"
+    let .Some(limit) = p.settings.limit else { return .Some(add_one.returning_one<Number>()?.n) }
+    if limit.otherwise == .Wait { return .Some(add_one.returning_one<Number>()?.n) }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            lock_key(limit.key)?
+            let others = sql"SELECT count(*) FROM pulse_jobs WHERE limit_key = ${limit.key} AND state <> 'failed'".scalar<i64>()?
+            if others >= limit.to.to_i64() { Option<i64>.None } else { Option<i64>.Some(add_one.returning_one<Number>()?.n) }
+        }
+    }?
+}
+
+/// Lets one transaction at a time count and change the jobs with `key`.
+priv fn lock_key(key: str) needs { sql.Db } fails { sql.Error } { vein.advisory_lock("pulse $key")? }
+
+/// Runs `job` here and now, without storing it: Rails' `perform_now`. Nothing is tried again.
+pub fn now<J: Job + std.Json + std.Clone + std.Storable>(job: J) needs { Jobs, std.sys.Clock } fails { Failure, vein.Error, sql.Error } {
+    let one: Option<Planned> = plan(job)
+    let .Some(p) = one else { return }
+    let run = Run {
+        name: p.name.clone(), id: 0, attempt: 1, queue: p.settings.queue.clone(), args: p.args.clone(),
+        progress: Progress {}, worker: "", advanced: false, ending: false,
+    }
+    Jobs.perform(mut run)?
+}

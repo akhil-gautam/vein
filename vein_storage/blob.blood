@@ -1,0 +1,255 @@
+/// The rows: a blob for every stored file, attachments that tie blobs to records, and the variants made.
+namespace vein_storage
+
+/// The migration that creates the tables. Put it in `db/migrations.blood`, as `vein g storage` does.
+/// Records may have any kind of id: integer, UUID or text.
+pub fn migration(version: i64) -> vein.Migration {
+    vein.migration(version, "create_storage", [
+        vein.create_table("storage_blobs", [
+            vein.id(),
+            vein.column("key", .Text),
+            vein.column("filename", .Text),
+            vein.column("content_type", .Text),
+            vein.column("metadata", .Text),
+            vein.column("service", .Text),
+            vein.column("byte_size", .Int),
+            vein.column("checksum", .Text),
+            vein.column("kept", .Bool),
+            vein.column("created_at", .DateTime),
+        ]),
+        vein.add_index(vein.index("storage_blobs", ["key"]).unique()),
+        vein.add_index(vein.index("storage_blobs", ["created_at"])),
+        vein.create_table("storage_attachments", [
+            vein.id(),
+            vein.column("name", .Text),
+            vein.column("record_type", .Text),
+            vein.column("record_id", .Text),
+            vein.references("blob_id", "storage_blobs"),
+            vein.column("created_at", .DateTime),
+        ]),
+        vein.add_index(vein.index("storage_attachments", ["record_type", "record_id", "name", "blob_id"]).named("storage_attached_once").unique()),
+        vein.create_table("storage_variants", [
+            vein.id(),
+            vein.references("blob_id", "storage_blobs"),
+            vein.column("digest", .Text),
+            vein.references("image_id", "storage_blobs"),
+        ]),
+        vein.add_index(vein.index("storage_variants", ["blob_id", "digest"]).named("storage_variant_once").unique()),
+    ])
+}
+
+/// A stored file. `id` and `key` are for the server: give clients [[url]] or [[signed_id]].
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "storage_blobs")
+pub struct Blob {
+    pub id: i64,
+    /// The file's name in its service.
+    pub key: str,
+    /// As the person who uploaded it called it, without folders.
+    pub filename: str,
+    pub content_type: str,
+    /// JSON: see [[Blob.meta]].
+    pub metadata: str,
+    pub service: str,
+    pub byte_size: i64,
+    /// The MD5 in Base64.
+    pub checksum: str,
+    /// Whether it stays although no record has it: see [[detach]].
+    pub kept: bool,
+    pub created_at: vein.DateTime,
+}
+
+impl vein.Model for Blob {
+    fn blank() -> Blob { Blob { id: 0, key: "", filename: "", content_type: "", metadata: "{}", service: "", byte_size: 0, checksum: "", kept: false, created_at: vein.DateTime.blank() } }
+    fn assign(mut _b: Blob, mut _p: vein.Params) { }
+    fn validate(_b: Blob, mut _errors: vein.Errors) { }
+}
+
+/// What ties a blob to a record: an ordinary model, for queries of your own.
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "storage_attachments")
+pub struct Attachment {
+    pub id: i64,
+    /// What the model calls it, such as `avatar`.
+    pub name: str,
+    /// The table of the record.
+    pub record_type: str,
+    pub record_id: str,
+    pub blob_id: i64,
+    pub created_at: vein.DateTime,
+}
+
+pub fn Attachment.blob_of() -> vein.BelongsTo<Attachment, Blob> { vein.belongs_to("blob_id") }
+
+impl vein.Model for Attachment {
+    fn blank() -> Attachment { Attachment { id: 0, name: "", record_type: "", record_id: "", blob_id: 0, created_at: vein.DateTime.blank() } }
+    fn assign(mut _a: Attachment, mut _p: vein.Params) { }
+    fn validate(_a: Attachment, mut _errors: vein.Errors) { }
+}
+
+/// What is known about a file's content. Most of it is found out in the background: see `analyzed`.
+@derive(std.Json, Eq, Show)
+pub struct Meta {
+    /// Whether the type comes from the content.
+    pub identified: bool = false,
+    /// Whether the rest has been looked for.
+    pub analyzed: bool = false,
+    /// Of an image or a video, as it's shown.
+    @std.Json(omit_empty: true) pub width: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub height: Option<i64> = .None,
+    /// Seconds of a video or audio.
+    @std.Json(omit_empty: true) pub duration: Option<f64> = .None,
+    /// How far a video has to be turned, in degrees.
+    @std.Json(omit_empty: true) pub angle: Option<i64> = .None,
+    /// Such as `16:9`.
+    @std.Json(omit_empty: true) pub display_aspect_ratio: Option<str> = .None,
+    /// Whether a video has sound, and pictures.
+    @std.Json(omit_empty: true) pub audio: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub video: Option<bool> = .None,
+    /// Of audio, in bits per second.
+    @std.Json(omit_empty: true) pub bit_rate: Option<i64> = .None,
+    /// What a layer of yours found out: see [[Programs.analyze]].
+    @std.Json(omit_empty: true) pub found: Option<std.json.Value> = .None,
+    /// What the app added: see `File.custom`.
+    @std.Json(omit_empty: true) pub custom: Option<std.json.Value> = .None,
+}
+
+pub fn Blob.meta(b: Blob) -> Meta {
+    let read: Option<Meta> = try std.json.decode<Meta>(b.metadata)
+    read ?? Meta {}
+}
+
+pub fn Blob.is_image(b: Blob) -> bool { b.content_type.starts_with("image/") }
+pub fn Blob.is_video(b: Blob) -> bool { b.content_type.starts_with("video/") }
+pub fn Blob.is_audio(b: Blob) -> bool { b.content_type.starts_with("audio/") }
+pub fn Blob.is_text(b: Blob) -> bool { b.content_type.starts_with("text/") }
+
+/// A file to store.
+@derive(Eq, Show)
+pub struct File {
+    pub filename: str,
+    pub bytes: Vec<u8>,
+    /// What its sender says it is. Only believed when the content doesn't tell, unless `identify` is false.
+    pub content_type: str = "",
+    /// Whether to find out the type from the content.
+    pub identify: bool = true,
+    /// The name in the service, such as `logos/2026.png`. Empty for a random one, which nobody can guess.
+    pub key: str = "",
+    /// A JSON object to keep with the file, as `Meta.custom`.
+    pub custom: Option<std.json.Value> = .None,
+}
+
+/// A file with this content, such as one your app has just made.
+pub fn file(filename: str, move bytes: Vec<u8>) -> File { File { filename: filename.clone(), bytes } }
+
+/// The file at `path` on this machine.
+pub fn open_file(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError } {
+    file(safe_name(path), std.sys.Fs.read(path)?)
+}
+
+/// Stores `f` without attaching it. Uploads nobody attaches within two days are deleted by [[sweep]].
+pub fn store(f: File, service: str = "") -> Blob needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let config = Settings.config()
+    let key: str = if f.key.is_empty() { Settings.fresh_key() catch { p => fail p.to_error() } } else { f.key.clone() }
+    let name = safe_name(f.filename)
+    let content_type: str = if f.identify {
+        identify(f.bytes.slice(0, std.num.min(f.bytes.len(), HEAD)), name, f.content_type)
+    } else {
+        let declared = media_type(f.content_type)
+        if declared.is_empty() { OCTETS.clone() } else { declared }
+    }
+    // The row first: if the upload fails or the process ends, `sweep` still finds the file.
+    let blob = vein.create(Blob {
+        id: 0, key, filename: name, content_type, metadata: std.json.encode(Meta { identified: true, custom: f.custom.clone() }),
+        service: if service.is_empty() { config.service.clone() } else { service.clone() },
+        byte_size: f.bytes.len().to_i64(), checksum: checksum(f.bytes), kept: false, created_at: vein.DateTime.blank(),
+    })?
+    Files.put(blob.service, blob.key, f.bytes, about(blob, config)) catch {
+        p => {
+            let failure = p.to_error()
+            // The file may be there all the same: in one of several services, or because only the answer got lost.
+            purge_id(blob.id) catch { e => Settings.report("can't delete ${blob.key} yet: ${std.text.show(e)}") }
+            fail failure
+        },
+    }
+    blob
+}
+
+priv fn about(b: Blob, config: Config) -> About {
+    let (content_type, inline) = serving(config, b.content_type, false)
+    About { content_type, checksum: b.checksum.clone(), filename: b.filename.clone(), inline }
+}
+
+/// The whole content.
+pub fn Blob.download(b: Blob) -> Vec<u8> needs { Files, Settings } fails { vein.Error } {
+    Files.get(b.service, b.key, .None) catch { p => fail p.to_error() }
+}
+
+/// Bytes `from` up to `to`, for files too large to hold at once.
+pub fn Blob.download_part(b: Blob, from: u64, to: u64) -> Vec<u8> needs { Files, Settings } fails { vein.Error } {
+    Files.get(b.service, b.key, .Some(Span { from, to })) catch { p => fail p.to_error() }
+}
+
+/// How much of a file is in memory while it's copied.
+priv const PIECE: u64 = 16_777_216
+
+/// Downloads the file to a temporary one and gives `use` its path, for a program that reads files. It's
+/// deleted afterwards.
+///
+///     let pages = blob.open { path => count_pages(path)? }?
+pub fn Blob.open<R>(b: Blob, use: |str| -> R from { use } fails E) -> R needs { Files, Settings, std.sys.Fs } fails { vein.Error, E } {
+    let path = to_temporary(b)?
+    defer discard(path)
+    use(path)?
+}
+
+priv fn to_temporary(b: Blob) -> str needs { Files, Settings, std.sys.Fs } fails { vein.Error } {
+    let end = extension(b.filename)
+    try {
+        let path = "/tmp/vein-${Settings.fresh_key()?}.${if is_simple(end) { end } else { "bin" }}"
+        copy_to(b, path) catch { p => { discard(path); fail p } }
+        path
+    } catch { p => fail p.to_error() }
+}
+
+/// A piece at a time, so that a long video doesn't have to fit into memory.
+priv fn copy_to(b: Blob, path: str) needs { Files, std.sys.Fs } fails { Problem } {
+    let size = std.num.max(b.byte_size, 0).to_u64()
+    // The file system of a test begins without any folder.
+    std.sys.Fs.make_dir_all("/tmp") catch { e => fail Problem.Failed { why: "/tmp: ${std.text.show(e.kind)}" } }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch { e => fail Problem.Failed { why: "$path: ${std.text.show(e.kind)}" } }
+    defer std.sys.Fs.close_quiet(move file)
+    let at: u64 = 0
+    while at < size {
+        let piece = Files.get(b.service, b.key, .Some(Span { from: at, to: std.num.min(at + PIECE, size) }))?
+        if piece.is_empty() { fail Problem.Failed { why: "blob ${b.id} is shorter than it should be" } }
+        if size <= PIECE && !b.checksum.is_empty() && checksum(piece) != b.checksum { fail Problem.Failed { why: "the content of blob ${b.id} doesn't match its checksum" } }
+        std.sys.Fs.write_all(file, piece) catch { e => fail disk_problem(e) }
+        at += piece.len()
+    }
+}
+
+/// Whether a file name's ending can be part of a path.
+priv fn is_simple(end: str) -> bool {
+    for b in std.bytes.of_str(end) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') { return false } }
+    !end.is_empty() && end.len() < 10
+}
+
+priv fn discard(path: str) needs { Settings, std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { e => if !(e.kind is .NotFound) { Settings.report("can't delete $path: ${std.text.show(e.kind)}") } }
+}
+
+/// What a client sends back to attach this file, or to keep it in [[replace]]. Nobody can make one up.
+pub fn Blob.signed_id(b: Blob) -> str needs { Settings } { seal(Settings.config().secret, "attach", "${b.id}", 0) }
+
+/// The blob that `signed` stands for, or `.None`.
+pub fn find_signed(signed: str) -> Option<Blob> needs { Settings, sql.Db, std.sys.Clock } fails { sql.Error } { blob_in(signed, "attach")? }
+
+priv fn blob_in(token: str, purpose: str) -> Option<Blob> needs { Settings, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(id) = unseal(Settings.config().secret, purpose, token, now_seconds()) else { return .None }
+    vein.find_by<Blob, str>("id", id)?
+}
+
+priv fn set_meta(b: Blob, meta: Meta) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE storage_blobs SET metadata = ${std.json.encode(meta)} WHERE id = ${b.id}".exec()?
+}

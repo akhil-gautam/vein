@@ -16,6 +16,8 @@ New here? Follow [Getting started](getting-started.md). Coming from Rails? Keep 
 - [Queries](queries.md)
 - [Migrations](migrations.md)
 - [Column types](types.md)
+- [Background jobs](jobs.md)
+- [Files](storage.md)
 - [Encryption and passwords](encryption.md)
 - [Several databases](databases.md)
 - [Errors](errors.md)
@@ -28,7 +30,8 @@ New here? Follow [Getting started](getting-started.md). Coming from Rails? Keep 
 
 - [Vein for Rails developers](rails.md)
 - [ActiveRecord, section by section](activerecord.md)
+- [Active Storage, section by section](activestorage.md)
 - [How Vein works](architecture.md)
 - [The whole API in one file, for AI agents](agents.md)
 
-Every Blood example in the guides from Models to Several databases is compiled on every change, and run against PostgreSQL where it can be (`scripts/check_docs.py`). Many others come from the two apps in [`apps/`](../apps).
+Every Blood example in the guides from Models to Several databases is compiled on every change, and run against PostgreSQL where it can be (`scripts/check_docs.py`). Many others come from the three apps in [`apps/`](../apps).

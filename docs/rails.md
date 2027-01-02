@@ -96,6 +96,21 @@ This page has what you look up most. [ActiveRecord, section by section](activere
 | `transaction do ... end` | [`sql.tx_write` with `sql.InTx`](models.md#transactions) |
 | `before_save`, `after_create` and so on | [the same names](models.md#callbacks) |
 
+## Jobs and files
+
+| Rails | Vein |
+|---|---|
+| `WelcomeJob.perform_later(user.id)` | [`vein_pulse.later(Welcome { user_id: user.id })?`](jobs.md) |
+| `.set(wait: 1.hour)` | `after: 3600` |
+| `retry_on`, `discard_on` | `attempts` and `wait` in `settings`, or fail with a `vein_pulse.Failure` |
+| `config/recurring.yml` | `vein_pulse.cron("0 3 * * *", Cleanup {})` in `repeats` |
+| `bin/jobs` | `shop jobs`. The server runs jobs too |
+| `has_one_attached :avatar` | [`vein_storage.one("avatar")`](storage.md) in `files` |
+| `user.avatar.attach(file)` | `vein_storage.attach(user, "avatar", file)?` |
+| `url_for(user.avatar)` | `vein_storage.url(user, "avatar")?` |
+| `user.avatar.variant(resize_to_fill: [200, 200])` | `blob.url(transform: .Some(vein_storage.Transform { resize: .Fill { w: 200, h: 200 } }))` |
+| `user.avatar.purge_later` | `vein_storage.purge_later(user, "avatar")?` |
+
 ## Things that will surprise you
 
 - **`?` means "this can fail".** Put it after every call that can, or the program doesn't compile. It passes the failure up, like an exception you can see.

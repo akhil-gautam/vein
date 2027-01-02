@@ -1,0 +1,113 @@
+/// Google Cloud Storage, through links signed with a service account's key.
+namespace vein_storage
+
+/// A bucket and the service account that may use it.
+pub struct GcsBucket {
+    pub name: str,
+    /// The service account's JSON key: the text of the file Google gives you, not its path.
+    pub credentials: str,
+    /// Links never end, and need no signature. The bucket has to let everyone read.
+    pub public: bool = false,
+    pub cache_control: str = "",
+    /// Somewhere else for tests, such as an emulator.
+    pub endpoint: str = "https://storage.googleapis.com",
+    pub timeout_seconds: u64 = 60,
+    pub retries: u64 = 2,
+}
+
+@derive(std.Json)
+priv struct ServiceAccount { client_email: str, private_key: str }
+
+/// Keeps the files of the service `name` in a bucket of Google Cloud Storage. The service account needs the
+/// role Storage Object User.
+pub layer Gcs(name: str, move bucket: GcsBucket): Files needs { Files, http.Client, crypto.Crypto, std.sys.Clock } {
+    fn has(service: str) -> bool { service == name || Files.has(service) }
+    fn put(service: str, key: str, bytes: [u8], about: About) fails { Problem } {
+        if service != name { return Files.put(service, key, bytes, about)? }
+        let r = ask_gcs(bucket, .Put, key, headers_of(about, bucket.cache_control), bytes, 0)?
+        if r.status >= 300 { fail refused("PUT", key, r) }
+    }
+    fn get(service: str, key: str, span: Option<Span>) -> Vec<u8> fails { Problem } {
+        if service != name { return Files.get(service, key, span)? }
+        if empty(span) { return [] }
+        received(ask_gcs(bucket, .Get, key, range_header(span), [], most_bytes(span))?, key, span)?
+    }
+    fn remove(service: str, key: str) fails { Problem } {
+        if service != name { return Files.remove(service, key)? }
+        let r = ask_gcs(bucket, .Delete, key, [], [], 0)?
+        if r.status >= 300 && r.status != 404 { fail refused("DELETE", key, r) }
+    }
+    fn exists(service: str, key: str) -> bool fails { Problem } {
+        if service != name { return Files.exists(service, key)? }
+        let r = ask_gcs(bucket, .Head, key, [], [], 0)?
+        if r.status >= 300 && r.status != 404 { fail refused("HEAD", key, r) }
+        r.status < 300
+    }
+    fn link(service: str, key: str, served: Served) -> str fails { Problem } {
+        if service != name { return Files.link(service, key, served)? }
+        if bucket.public { return "${bucket.endpoint}/${encoded("${bucket.name}/$key")}" }
+        let query = [("response-content-disposition", disposition(served.filename, served.inline)), ("response-content-type", served.content_type.clone())]
+        bucket.signed("GET", key, query, [], served.seconds)?
+    }
+    fn upload_link(service: str, key: str, expected: Expected) -> Direct fails { Problem } {
+        if service != name { return Files.upload_link(service, key, expected)? }
+        let headers: Vec<(str, str)> = [
+            ("Content-Type", expected.content_type.clone()), ("Content-MD5", expected.checksum.clone()),
+            // Scripts can't set Content-Length, so Google has a header that limits it.
+            ("x-goog-content-length-range", "${expected.size},${expected.size}"),
+        ]
+        if !expected.filename.is_empty() { headers.push(("Content-Disposition", disposition(expected.filename, expected.inline))) }
+        if !bucket.cache_control.is_empty() { headers.push(("Cache-Control", bucket.cache_control.clone())) }
+        Direct { url: bucket.signed("PUT", key, [], headers, expected.seconds)?, headers }
+    }
+    fn copies(service: str) -> Vec<str> { Files.copies(service) }
+}
+
+priv fn ask_gcs(b: GcsBucket, method: http.Method, key: str, headers: [(str, str)], body: [u8], most: u64) -> Answer needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let url = b.signed(http.method_name(method), key, [], headers, 300)?
+    exchange(request(method, url, headers, body, b.timeout_seconds, most)?, b.retries)?
+}
+
+/// A link signed as in Google's "V4 signing process".
+priv fn GcsBucket.signed(b: GcsBucket, method: str, key: str, query: [(str, str)], headers: [(str, str)], seconds: u64) -> str needs { crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let read: Option<ServiceAccount> = try std.json.decode<ServiceAccount>(b.credentials)
+    let .Some(account) = read else { fail Problem.Failed { why: "the credentials of bucket ${b.name} aren't a service account's JSON key" } }
+    let (day, time) = stamp(now_seconds())
+    let scope = "$day/auto/storage/goog4_request"
+    let all: Vec<(str, str)> = [("host", host_of(b.endpoint))]
+    // Several spaces in a row count as one.
+    for h in headers { all.push((h.0.lower(), std.text.join([w.clone() for w in h.1.split(" ") if !w.is_empty()], " "))) }
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let names = std.text.join([h.0.clone() for h in all], ";")
+    let life = std.num.min(std.num.max(seconds, 1), 604_800)
+    let asked: Vec<(str, str)> = [q.clone() for q in query]
+    asked.push(("X-Goog-Algorithm", "GOOG4-RSA-SHA256"))
+    asked.push(("X-Goog-Credential", "${account.client_email}/$scope"))
+    asked.push(("X-Goog-Date", time.clone()))
+    asked.push(("X-Goog-Expires", "$life"))
+    asked.push(("X-Goog-SignedHeaders", names.clone()))
+    let pairs: Vec<str> = ["${escaped(q.0, false)}=${escaped(q.1, false)}" for q in asked]
+    pairs.sort()
+    let text = std.text.join(pairs, "&")
+    let path = encoded("/${b.name}/$key")
+    let lines = std.text.join(["${h.0}:${h.1}\n" for h in all], "")
+    let canonical = "$method\n$path\n$text\n$lines\n$names\nUNSIGNED-PAYLOAD"
+    let message = "GOOG4-RSA-SHA256\n$time\n$scope\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))}"
+    let der = key_bytes(account.private_key)?
+    let signature = crypto.Crypto.rsa_sign(der, .Pkcs1v15, .Sha256, std.bytes.of_str(message)) catch { e => fail Problem.Failed { why: "can't sign for Google: ${std.text.show(e)}" } }
+    "${b.endpoint}$path?$text&X-Goog-Signature=${std.enc.hex_str(signature)}"
+}
+
+/// The bytes between the lines of a PEM file.
+priv fn key_bytes(pem: str) -> Vec<u8> fails { Problem } {
+    let body = std.text.join([l.trim().clone() for l in pem.split("\n") if !l.contains("-----")], "")
+    std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard) catch { _ => fail Problem.Failed { why: "the service account's private key is broken" } }
+}
+
+/// `20260131` and `20260131T235959Z`.
+priv fn stamp(seconds: i64) -> (str, str) {
+    let text: str = std.text.show(vein.DateTime { micros: seconds * 1_000_000 })
+    let digits: str = ""
+    for b in std.bytes.of_str(text) { if b >= '0' && b <= '9' && digits.len() < 14 { digits.push_byte(b) } }
+    (digits[0..8].clone(), "${digits[0..8]}T${digits[8..14]}Z")
+}

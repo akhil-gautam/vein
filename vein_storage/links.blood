@@ -1,0 +1,344 @@
+/// Links to files, and the controller that answers them.
+namespace vein_storage
+
+/// What a link leads to.
+@derive(Copy)
+pub struct LinkOptions {
+    /// An image made of the file, when somebody first opens the link.
+    pub transform: Option<Transform> = .None,
+    /// Saves the file instead of showing it.
+    pub download: bool = false,
+    /// Through the app, or by redirecting to the service. `.None` for what [[Config]] says.
+    pub proxy: Option<bool> = .None,
+    /// How many seconds the link works. 0 for ever: whoever has it can open the file until it's deleted.
+    pub seconds: u64 = 0,
+}
+
+/// Which routes [[draw]] draws.
+pub struct DrawOptions {
+    /// Has to be that of [[Config]].
+    pub prefix: str = "/storage",
+    /// Also draws `POST /storage/direct_uploads`, which lets anyone store files. To ask for a login first, leave
+    /// it out and call [[direct_upload]] from a controller of your own.
+    pub direct: bool = false,
+}
+
+/// Draws the routes that links lead to: `vein_storage.draw(mut r)`.
+pub fn draw(mut r: vein.Routes, options: DrawOptions = DrawOptions {}) {
+    let prefix = options.prefix
+    r.get("$prefix/blobs/{mode}/{token}/{filename}", "storage#blob")
+    r.get("$prefix/representations/{mode}/{token}/{variation}/{filename}", "storage#representation")
+    r.get("$prefix/disk/{token}/{filename}", "storage#disk")
+    r.put("$prefix/disk/{token}", "storage#disk_upload")
+    if options.direct { r.post("$prefix/direct_uploads", "storage#direct_upload") }
+}
+
+/// Answers the routes of [[draw]]. In the app's `call`:
+///
+///     "storage" => vein_storage.respond(c)?,
+pub fn respond(c: vein.Ctx) -> http.Response needs { Files, Programs, Settings, std.sys.Fs, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "blob" => {
+            let (b, until) = linked(c)?
+            show(c, b, until)?
+        },
+        "representation" => {
+            let (b, until) = linked(c)?
+            let text = unseal(Settings.config().secret, "variation", c.param("variation") ?? "", now_seconds())
+            let .Some(json) = text else { fail no_file() }
+            let t: Option<Transform> = try std.json.decode<Transform>(json)
+            let .Some(wanted) = t else { fail no_file() }
+            show(c, variant(b, wanted)?, until)?
+        },
+        "disk" => show_disk(c)?,
+        "disk_upload" => take_disk(c)?,
+        "direct_upload" => direct_upload(c)?,
+        other => fail vein.Error.NoAction { name: "storage#$other" },
+    }
+}
+
+priv fn no_file() -> vein.Error { vein.Error.NotFound { detail: "There's no such file, or the link is too old" } }
+
+priv fn linked(c: vein.Ctx) -> (Blob, i64) needs { Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let text = opened(Settings.config().secret, "link", c.param("token") ?? "", now_seconds())
+    let .Some(link) = text else { fail no_file() }
+    let .Some(b) = vein.find_by<Blob, str>("id", link.0)? else { fail no_file() }
+    (b, link.1)
+}
+
+/// A link to the file. It doesn't look whether the file exists, and needs no query.
+pub fn Blob.url(b: Blob, options: LinkOptions = LinkOptions {}) -> str needs { Settings, std.sys.Clock } {
+    let config = Settings.config()
+    let mode = if options.proxy ?? config.proxy { "proxy" } else { "redirect" }
+    let until: i64 = if options.seconds == 0 { 0 } else { now_seconds() + options.seconds.to_i64() }
+    let token = seal(config.secret, "link", "${b.id}", until)
+    let (path, filename): (str, str) = match options.transform {
+        .Some(t) => {
+            let source: str = if is_variable(b.content_type) { b.content_type.clone() } else { "image/jpeg" }
+            ("representations/$mode/$token/${seal(config.secret, "variation", std.json.encode(t), 0)}", renamed(b.filename, result_type(t, source)))
+        },
+        .None => ("blobs/$mode/$token", b.filename.clone()),
+    }
+    let name: str = ""
+    std.url.encode_component(mut name, filename)
+    "${config.host}${config.prefix}/$path/$name${if options.download { "?disposition=attachment" } else { "" }}"
+}
+
+/// A link that leads straight to the service and works for `seconds` (0 for what [[Config]] says), or for
+/// ever if the service is public. It's for programs that can't follow a redirect.
+pub fn Blob.service_url(b: Blob, seconds: u64 = 0) -> str needs { Files, Settings } fails { vein.Error } { service_link(b, seconds, false)? }
+
+priv fn service_link(b: Blob, seconds: u64, download: bool) -> str needs { Files, Settings } fails { vein.Error } {
+    let config = Settings.config()
+    let (content_type, inline) = serving(config, b.content_type, download)
+    Files.link(b.service, b.key, Served { filename: b.filename.clone(), content_type, inline, seconds: if seconds == 0 { config.link_seconds } else { seconds } }) catch { p => fail p.to_error() }
+}
+
+/// A link to the record's file called `name`, or `.None` if it has none.
+///
+///     vein_storage.url(user, "avatar")?
+///     vein_storage.url(user, "avatar", transform: .Some(vein_storage.named<User>("avatar", "thumb")?))?
+pub fn url<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, options: LinkOptions = LinkOptions {}) -> Option<str>
+    needs { Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let found = attached(record, name)?
+    match found { .Some(b) => .Some(b.url(options)), .None => .None }
+}
+
+/// Links to all files of the record called `name`.
+pub fn urls<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params>(record: T, name: str, options: LinkOptions = LinkOptions {}) -> Vec<str>
+    needs { Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    [b.url(options) for b in all_attached(record, name)?]
+}
+
+/// The record as JSON with links to its files: `"avatar"` is a URL or null, and `"images"` a list of them.
+///
+///     c.render(200, vein_storage.json(user)?)
+pub fn json<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params + std.Json + std.Clone>(record: T, options: LinkOptions = LinkOptions {}) -> std.json.Value
+    needs { Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let all = json_all([record.clone()], options)?
+    all[0].clone()
+}
+
+/// Like [[json]] for many records, with two queries for each name their files have:
+///
+///     let found = c.page_of(vein.from<User>())?
+///     found.render(vein_storage.json_all(found.items)?)
+pub fn json_all<T: HasFiles + vein.Model + sql.Table + sql.Row + sql.Params + std.Json>(records: [T], options: LinkOptions = LinkOptions {}) -> Vec<std.json.Value>
+    needs { Settings, sql.Db, std.sys.Clock }
+    fails { vein.Error, sql.Error }
+{
+    let slots: Vec<Slot> = HasFiles.files<T>()
+    let loaded: Vec<Loaded> = []
+    for s in slots { loaded.push(load(records, s.name)?) }
+    let out: Vec<std.json.Value> = []
+    for r in records {
+        let o = std.json.object()
+        let plain: Option<std.json.Value> = try std.json.decode<std.json.Value>(std.json.encode(r))
+        if plain is .Some(v) && v is .Object { keys, values } {
+            for i in 0..keys.len() { o.push(keys[i], values[i].clone()) }
+        }
+        for i in 0..slots.len() {
+            let links: Vec<std.json.Value> = [std.json.Value.Str { value: b.url(options) } for b in loaded[i].of(r)?]
+            o.push(slots[i].name, if slots[i].several { std.json.Value.List { items: links.items } } else if links.is_empty() { .Null } else { links[0].clone() })
+        }
+        out.push(o.finish())
+    }
+    out
+}
+
+/// Answers a link that ends at `until`, or never if that's 0. No copy of the answer may outlive the link.
+priv fn show(c: vein.Ctx, b: Blob, until: i64) -> http.Response needs { Files, Settings, std.sys.Clock } fails { vein.Error } {
+    let download = c.query("disposition") == .Some("attachment")
+    let left: Option<u64> = if until == 0 { .None } else { .Some(std.num.max(until - now_seconds(), 0).to_u64()) }
+    if c.param("mode") == .Some("proxy") {
+        return sending(b, download).answer(c, match left { .Some(s) => "public, max-age=${std.num.min(s, YEAR)}", .None => FOR_EVER.clone() })?
+    }
+    let seconds = std.num.min(left ?? YEAR, Settings.config().link_seconds)
+    http.Response.empty(302).with_header("Location", service_link(b, std.num.max(seconds, 1), download)?)
+        // The link in it ends, so the answer may not live longer.
+        .with_header("Cache-Control", "max-age=$seconds, private")
+}
+
+priv const YEAR: u64 = 31_536_000
+priv const FOR_EVER: str = "public, max-age=31536000, immutable"
+
+/// How [[send]] answers.
+@derive(Copy)
+pub struct SendOptions {
+    /// Saves the file instead of showing it.
+    pub download: bool = false,
+    /// Lets a CDN keep it for a year. Leave it out when only some people may see the file.
+    pub shared: bool = false,
+}
+
+/// Answers with the file itself, or the part the client asked for. For a controller that first checks who is
+/// asking:
+///
+///     let file = vein_storage.attached(invoice, "pdf")? ?? fail ..
+///     vein_storage.send(c, file)?
+pub fn send(c: vein.Ctx, b: Blob, options: SendOptions = SendOptions {}) -> http.Response needs { Files, Settings } fails { vein.Error } {
+    sending(b, options.download).answer(c, if options.shared { FOR_EVER } else { "private, no-cache" })?
+}
+
+priv fn sending(b: Blob, download: bool) -> Sending needs { Settings } {
+    let (content_type, inline) = serving(Settings.config(), b.content_type, download)
+    Sending { service: b.service.clone(), key: b.key.clone(), size: std.num.max(b.byte_size, 0).to_u64(), content_type, disposition: disposition(b.filename, inline), etag: b.checksum.clone() }
+}
+
+priv struct Sending { service: str, key: str, size: u64, content_type: str, disposition: str, etag: str }
+
+/// A player that asks for everything from some point on gets this much, and then asks again.
+priv const STREAM: u64 = 8_388_608
+
+priv fn Sending.answer(s: Sending, c: vein.Ctx, cache: str) -> http.Response needs { Files, Settings } fails { vein.Error } {
+    let etag = "\"${s.etag}\""
+    if !s.etag.is_empty() && (c.request.header("If-None-Match") ?? "").contains(etag) { return s.headed(http.Response.empty(304), cache) }
+    let asked: str = c.request.header("Range") ?? ""
+    let same = match c.request.header("If-Range") { .Some(tag) => tag == etag, .None => true }
+    let most = Settings.config().max_download
+    let wanted: Option<Part> = if asked.is_empty() || !same { .None } else { part_of(asked, s.size) }
+    match wanted {
+        .Some(.Outside) => s.headed(http.Response.empty(416), cache).with_header("Content-Range", "bytes */${s.size}"),
+        .Some(.Bytes { from, to, open }) => {
+            let limit = if open && (s.content_type.starts_with("video/") || s.content_type.starts_with("audio/")) { std.num.min(STREAM, most) } else { most }
+            let end = std.num.min(to, from + limit)
+            let bytes = Files.get(s.service, s.key, .Some(Span { from, to: end })) catch { p => fail p.to_error() }
+            s.headed(http.Response.bytes(206, bytes), cache).with_content_type(s.content_type)
+                .with_header("Content-Disposition", s.disposition)
+                .with_header("Content-Range", "bytes $from-${end - 1}/${s.size}")
+        },
+        .None => {
+            if s.size > most { fail vein.Error.BadRequest { detail: "This file is only sent in parts: ask with a Range header" } }
+            let bytes = Files.get(s.service, s.key, .None) catch { p => fail p.to_error() }
+            s.headed(http.Response.bytes(200, bytes), cache).with_content_type(s.content_type).with_header("Content-Disposition", s.disposition)
+        },
+    }
+}
+
+priv fn Sending.headed(s: Sending, move r: http.Response, cache: str) -> http.Response {
+    let out = r.with_header("Cache-Control", cache).with_header("Accept-Ranges", "bytes").with_header("X-Content-Type-Options", "nosniff")
+    if s.etag.is_empty() { out } else { out.with_header("ETag", "\"${s.etag}\"") }
+}
+
+/// What a `Range` header asks for. `open` when it names no end.
+@derive(Copy, Eq, Show)
+priv enum Part { Bytes { from: u64, to: u64, open: bool }, Outside }
+
+/// `.None` for what isn't a range, or is several: then the whole file is a correct answer.
+priv fn part_of(header: str, size: u64) -> Option<Part> {
+    let text: str = header.trim().clone()
+    if !text.starts_with("bytes=") || text.contains(",") { return .None }
+    let ends: Vec<str> = text[6..text.len()].clone().split("-")
+    if ends.len() != 2 { return .None }
+    let first: Option<u64> = try std.num.parse_u64(ends[0].trim())
+    let last: Option<u64> = try std.num.parse_u64(ends[1].trim())
+    if ends[0].trim().is_empty() {
+        let .Some(count) = last else { return .None }
+        if count == 0 || size == 0 { return .Some(.Outside) }
+        return .Some(.Bytes { from: size - std.num.min(count, size), to: size, open: false })
+    }
+    let .Some(from) = first else { return .None }
+    if from >= size { return .Some(.Outside) }
+    match last {
+        .Some(to) => if to < from { .None } else { .Some(.Bytes { from, to: std.num.min(to, size - 1) + 1, open: false }) },
+        .None => if ends[1].trim().is_empty() { .Some(.Bytes { from, to: size, open: true }) } else { .None },
+    }
+}
+
+priv fn on_disk(c: vein.Ctx, purpose: str) -> OnDisk needs { Settings, std.sys.Clock } fails { vein.Error } {
+    let text = unseal(Settings.config().secret, purpose, c.param("token") ?? "", now_seconds())
+    let .Some(json) = text else { fail no_file() }
+    let read: Option<OnDisk> = try std.json.decode<OnDisk>(json)
+    let .Some(what) = read else { fail no_file() }
+    what
+}
+
+priv fn show_disk(c: vein.Ctx) -> http.Response needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let what = on_disk(c, "disk")?
+    // For its size. The type and how it's shown were decided when the link was made.
+    let found = vein.find_by<Blob, str>("key", what.key)?
+    let .Some(b) = found else { fail no_file() }
+    let sending = Sending { service: what.service.clone(), key: what.key.clone(), size: std.num.max(b.byte_size, 0).to_u64(), content_type: what.content_type.clone(), disposition: disposition(b.filename, what.inline), etag: b.checksum.clone() }
+    sending.answer(c, "private, max-age=${Settings.config().link_seconds}")?
+}
+
+priv fn take_disk(c: vein.Ctx) -> http.Response needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let what = on_disk(c, "disk upload")?
+    // Without a row, nobody would ever delete the file.
+    if !vein.from<Blob>().where_eq("key", what.key).exists()? { fail no_file() }
+    let bytes = c.request.body_bytes()
+    let given = media_type(c.request.header("Content-Type") ?? "")
+    if bytes.len() != what.size || checksum(bytes) != what.checksum || given != media_type(what.content_type) {
+        fail bad("file", "isn't the one that was announced", "mismatch")
+    }
+    Files.put(what.service, what.key, bytes, About { content_type: what.content_type.clone(), checksum: what.checksum.clone() }) catch { p => fail p.to_error() }
+    http.Response.no_content()
+}
+
+@derive(std.Json)
+priv struct Announcement { blob: Announced }
+@derive(std.Json)
+priv struct Announced { filename: str, byte_size: i64, checksum: str, content_type: str = "", metadata: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+priv struct Announcing { signed_id: str, filename: str, content_type: str, byte_size: i64, checksum: str, direct_upload: DirectJson }
+@derive(std.Json)
+priv struct DirectJson { url: str, headers: std.json.Value }
+
+/// Lets the client send one file straight to the service, so a large one doesn't go through the app. The
+/// request and the answer are those of Rails' `direct_uploads`, and its JavaScript library works with them:
+///
+///     {"blob": {"filename": "a.mp4", "byte_size": 9000000, "checksum": "<MD5 in Base64>", "content_type": "video/mp4"}}
+///
+/// The client then sends the file with `PUT` to `direct_upload.url`, with `direct_upload.headers`, and
+/// attaches it with `signed_id`.
+pub fn direct_upload(c: vein.Ctx, service: str = "") -> http.Response needs { Files, Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let config = Settings.config()
+    let read: Option<Announcement> = try std.json.decode_bytes<Announcement>(c.request.body_bytes())
+    let .Some(Announcement { blob: a }) = read else { fail vein.Error.BadRequest { detail: "The body must be {\"blob\": {\"filename\", \"byte_size\", \"checksum\", \"content_type\"}}" } }
+    let errors = vein.Errors.new()
+    let sum: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(a.checksum), .Standard)
+    let good = match sum { .Some(bytes) => bytes.len() == 16, .None => false }
+    if !good { errors.add_kind("checksum", "must be the MD5 of the file in Base64", kind: "invalid", value: "") }
+    if a.byte_size < 0 { errors.add_kind("byte_size", "must be the size of the file", kind: "invalid", value: "") }
+    if a.byte_size > config.max_direct_upload.to_i64() { errors.add_kind("byte_size", "is larger than ${show_size(config.max_direct_upload)}", kind: "too_large", value: "${config.max_direct_upload}") }
+    let declared = media_type(a.content_type)
+    let content_type: str = if declared.is_empty() { type_of_name(a.filename) ?? OCTETS } else { declared }
+    if !allows(config.types, content_type) { errors.add_kind("content_type", "can't be a file of this type", kind: "type", value: content_type.clone()) }
+    if !errors.is_empty() { fail vein.Error.Invalid { errors } }
+    let key = Settings.fresh_key() catch { p => fail p.to_error() }
+    let blob = vein.create(Blob {
+        id: 0, key, filename: safe_name(a.filename), content_type, metadata: std.json.encode(Meta { custom: a.metadata.clone() }),
+        service: if service.is_empty() { config.service.clone() } else { service.clone() },
+        byte_size: a.byte_size, checksum: a.checksum.clone(), kept: false, created_at: vein.DateTime.blank(),
+    })?
+    // The service keeps these, and a public one sends them to everyone.
+    let (shown_as, inline) = serving(config, blob.content_type, false)
+    let expected = Expected { content_type: shown_as, filename: blob.filename.clone(), inline, size: blob.byte_size.to_u64(), checksum: blob.checksum.clone(), seconds: config.link_seconds }
+    let to = Files.upload_link(blob.service, blob.key, expected) catch { p => fail p.to_error() }
+    let headers = std.json.object()
+    for h in to.headers { headers.push(h.0, std.json.Value.Str { value: h.1.clone() }) }
+    c.render(201, Announcing {
+        signed_id: blob.signed_id(), filename: blob.filename.clone(), content_type: blob.content_type.clone(), byte_size: blob.byte_size,
+        checksum: blob.checksum.clone(), direct_upload: DirectJson { url: to.url.clone(), headers: headers.finish() },
+    })
+}
+
+test "ranges" {
+    assert part_of("bytes=0-4", 10) == .Some(.Bytes { from: 0, to: 5, open: false })
+    assert part_of("bytes=5-", 10) == .Some(.Bytes { from: 5, to: 10, open: true })
+    assert part_of("bytes=-3", 10) == .Some(.Bytes { from: 7, to: 10, open: false })
+    assert part_of("bytes=-99", 10) == .Some(.Bytes { from: 0, to: 10, open: false })
+    assert part_of("bytes=0-999", 10) == .Some(.Bytes { from: 0, to: 10, open: false })
+    assert part_of("bytes=0-18446744073709551615", 10) == .Some(.Bytes { from: 0, to: 10, open: false })
+    assert part_of("bytes=10-", 10) == .Some(.Outside)
+    assert part_of("bytes=-0", 10) == .Some(.Outside)
+    assert part_of("bytes=0-", 0) == .Some(.Outside)
+    for bad in ["bytes=", "bytes=-", "bytes=5-2", "bytes=0-1,3-4", "items=0-1", "bytes=a-b", "bytes=1-b"] { assert part_of(bad, 10) is .None }
+}

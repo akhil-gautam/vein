@@ -1,0 +1,63 @@
+/// The S3 and Google services against a server that checks every signature. `scripts/check_services.py` starts
+/// one of its own. To use another, set `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET` and the `AWS_` variables.
+namespace vein_pg.tests
+
+/// Everything the app does with a service, and what a client does with its links.
+fn exercise(service: str) needs { http.Client, vein_storage.Files } fails { vein_storage.Problem, http.ClientError, http.InvalidHeader } {
+    let bytes: Vec<u8> = [(i % 251).to_u8() for i in 0u64..300_000]
+    let about = vein_storage.About { content_type: "image/png", checksum: vein_storage.checksum(bytes), filename: "Grüße  & mehr.png", inline: true }
+    for key in ["$service/0123456789abcdefghijklmnopqr", "$service/a+b=c_(1)~'&.png"] {
+        assert !vein_storage.Files.exists(service, key)?
+        vein_storage.Files.put(service, key, bytes, about)?
+        assert vein_storage.Files.exists(service, key)?
+        assert vein_storage.Files.get(service, key, .None)? == bytes
+        assert vein_storage.Files.get(service, key, .Some(vein_storage.Span { from: 10, to: 20 }))? == bytes.slice(10, 20)
+        assert vein_storage.Files.get(service, key, .Some(vein_storage.Span { from: 299_999, to: 400_000 }))?.len() == 1
+
+        let link = vein_storage.Files.link(service, key, vein_storage.Served { filename: "Grüße & mehr.png", content_type: "image/png", inline: false, seconds: 60 })?
+        let shown = http.Client.execute(http.ClientRequest.get(link))?
+        assert shown.status == 200 && shown.body == bytes && shown.headers.get("Content-Type") == .Some("image/png")
+        assert (shown.headers.get("Content-Disposition") ?? "").starts_with("attachment")
+        assert http.Client.execute(http.ClientRequest.get(link.replace("Expires=60", "Expires=61")))?.status == 403
+
+        vein_storage.Files.remove(service, key)?
+        vein_storage.Files.remove(service, key)?
+        let gone: bool = try { let _ = vein_storage.Files.get(service, key, .None)?; false } catch { vein_storage.Problem.NotFound => true, e => fail e }
+        assert gone
+
+        let small = std.bytes.of_str("hello")
+        let to = vein_storage.Files.upload_link(service, key, vein_storage.Expected { content_type: "text/plain", size: 5, checksum: vein_storage.checksum(small), seconds: 60, filename: "two  spaces.txt" })?
+        assert to.headers.any { h => h.0 == "Content-Disposition" && h.1.starts_with("attachment") }
+        assert send(to, std.bytes.of_str("hallo"))? >= 400 && send(to, std.bytes.of_str("hello there"))? >= 400
+        assert send(to, small)? == 200 && vein_storage.Files.get(service, key, .None)? == small
+        vein_storage.Files.remove(service, key)?
+    }
+}
+
+fn send(to: vein_storage.Direct, bytes: [u8]) -> u16 needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.put(to.url).with_bytes_body(bytes.to_vec())
+    for h in to.headers { req = req.with_header(h.0, h.1)? }
+    http.Client.execute(req)?.status
+}
+
+@tag("services")
+test "file service S3" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let bucket = vein_storage.bucket(vein.env("TEST_S3_BUCKET", "vein-test"))
+        bucket.endpoint = vein.env("TEST_S3_ENDPOINT", "")
+        // Without a server to test against, run: blood test --skip-tag services
+        assert !bucket.endpoint.is_empty()
+        bucket.cache_control = "max-age=60"
+        provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), vein_storage.Files.None, vein_storage.S3("s3", bucket) } { exercise("s3")? }
+    }
+}
+
+@tag("services")
+test "file service Google" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let bucket = vein_storage.GcsBucket { name: vein.env("TEST_GCS_BUCKET", "vein-test"), credentials: vein.env("TEST_GCS_CREDENTIALS", "") }
+        bucket.endpoint = vein.env("TEST_GCS_ENDPOINT", bucket.endpoint)
+        assert !bucket.credentials.is_empty()
+        provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), vein_storage.Files.None, vein_storage.Gcs("google", bucket) } { exercise("google")? }
+    }
+}

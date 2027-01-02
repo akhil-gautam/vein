@@ -35,6 +35,16 @@ Only the model and its migration.
 
 A controller with one `GET` route per action. `vein g controller pages about contact` draws `GET /pages/about` and `GET /pages/contact`. The name is used as you write it, with no plural.
 
+### `vein g job NAME [FIELD ...]`
+
+A [background job](jobs.md) with its test, and a line in `jobs.blood`. The first one also adds the package `vein_pulse`, its tables and the threads that run jobs. `vein g jobs` does only that.
+
+### `vein g storage`
+
+Adds [file storage](storage.md): the package `vein_storage`, its tables, routes and jobs, and `storage.blood` with the settings. A field of type `attachment` does it too.
+
+After the first job or file, run `blood pkg lock` and `db:migrate`, as the command says.
+
 ### `vein g migration NAME ...`
 
 ```sh
@@ -63,6 +73,7 @@ The name says which table to add the fields to, or remove them from. Otherwise, 
 | `binary` | | `vein.Binary` | `BYTEA` |
 | `enum(draft,live)` | | an enum named after the model and field | a PostgreSQL enum |
 | `references` | `belongs_to` | `i64`, or `vein.Uuid` if the parent has one | the same, with a foreign key and an index |
+| `attachment`, `attachments` | | [one file, or several](storage.md), named in the model | no column |
 
 - **An array:** `'tags:str[]'` is a `vein.Array<str>`, and `TEXT[]`.
 - **Unique or indexed:** `email:str:unique` adds a unique index and the model's `unique()` rule, and `sku:str:index` an index.
@@ -81,7 +92,7 @@ Plurals follow the regular English rules (`category` to `categories`, `box` to `
 
 A generator plans every change before it writes any. If one part can't be done, for example because a file exists, it changes nothing.
 
-It finds where to add code by the comments `// vein:routes`, `// vein:controllers` and `// vein:migrations`. You can move them, but keep them.
+It finds where to add code by the comments that start with `// vein:`, such as `// vein:routes`. You can move them, but keep them. When you have changed a line that it would change too, it says `by hand` and prints what to write there.
 
 There's no `destroy` command. To undo a generator, use Git.
 
@@ -97,6 +108,7 @@ After `blood build shop.main -o bin/shop`, use `bin/shop COMMAND`.
 |---|---|
 | `server` | Serves the API. This is the default. It refuses to start while migrations are pending |
 | `routes` | Prints the route table |
+| `jobs`, `jobs:status`, `jobs:failed` and more | [Background jobs](jobs.md#watching-them), in an app that has them |
 | `db:migrate` | Runs pending migrations |
 | `db:rollback [STEPS]`, `db:redo [STEPS]` | Undoes the last migrations. `redo` then runs them again |
 | `db:up VERSION`, `db:down VERSION` | Runs or undoes one migration |

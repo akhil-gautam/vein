@@ -10,7 +10,7 @@ You need Blood 0.0.30, git and curl. On macOS, you also need the Xcode Command L
 git clone https://github.com/akhil-gautam/vein.git
 cd vein
 blood check
-blood test
+blood test --skip-tag postgres --skip-tag services
 mkdir -p bin && blood build vein_cli.main -o bin/vein
 ```
 
@@ -20,8 +20,9 @@ mkdir -p bin && blood build vein_cli.main -o bin/vein
 
 ```sh
 blood check
-blood test
+blood test --skip-tag postgres --skip-tag services
 blood lint
+scripts/check_services.py
 scripts/e2e.sh
 ```
 
@@ -35,10 +36,10 @@ Include the output of `vein version` and `blood --version`, what you ran, what y
 
 ## Releasing
 
-1. Change the version in `vein/package.blood`, `VERSION` in `vein_cli/generate.blood` and the first line of `docs/agents.md`.
+1. Change the version in `package.blood` of `vein`, `vein_pulse` and `vein_storage`, `VERSION` in `vein_cli/generate.blood` and the first line of `docs/agents.md`.
 2. Move the notes in `CHANGELOG.md` under the new version and its date.
 3. Merge to `main` and wait for CI.
-4. Tag it: `git tag v0.2.0 && git push origin v0.2.0`.
+4. Tag it: `git tag v0.3.0 && git push origin v0.3.0`.
 
 The tag starts the release workflow. It checks that the tag matches the versions in the code, builds `vein` for each platform, and publishes the programs with their checksums. Never move a published tag: apps record its commit in `package.lock`.
 

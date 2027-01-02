@@ -1,0 +1,45 @@
+/// The `photos` API with files, tested in memory: no sockets, no folders, no threads.
+namespace album.photos
+
+fn picture(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for i in 0..w * h { for v in [(i % 200).to_u8(), 90u8, 160u8, 255u8] { pixels.push(v) } }
+    image.png_encode(image.Image { w, h, pixels }) ?? []
+}
+
+/// Sends a form, as a browser does.
+fn upload(method: http.Method, path: str, fields: [(str, str)], files: [(str, vein_storage.File)]) -> http.Response needs { http.App } {
+    let form = vein_storage.form_request(fields, files)
+    vein.request(method, path, headers: form.headers, bytes: form.bytes)
+}
+
+test "a photo is uploaded, shown small, downloaded with a token and deleted" {
+    provide { album.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(album.migrations())), album.App("secret"), album.Work, vein.Rack } {
+        let made = upload(.Post, "/photos", [("photo[title]", "Lake")], [("photo[image]", vein_storage.file("lake.png", picture(400, 300)))])
+        assert made.status == 201
+        // Finds out the size, and makes the small one.
+        assert vein_pulse.work_off()? == 2
+        let photo = std.json.decode<album.Shown>(vein.body_text(vein.request(.Get, "/photos/1")))?
+        assert photo.title == "Lake" && photo.width == .Some(400) && photo.height == .Some(300)
+        let moved = vein.request(.Get, photo.thumb ?? "")
+        assert moved.status == 302
+        let small = vein.request(.Get, moved.header("Location") ?? "")
+        assert small.status == 200 && small.header("Content-Type") == .Some("image/webp")
+
+        assert vein.request(.Get, "/photos/1/original").status == 401
+        let whole = vein.request(.Get, "/photos/1/original", headers: "Authorization: Bearer secret\r\n")
+        assert whole.body.as_bytes().to_vec() == picture(400, 300)
+
+        assert vein.request(.Delete, "/photos/1").status == 204
+        let _ = vein_pulse.work_off()?
+        assert vein.request(.Get, small.header("Location") ?? moved.header("Location") ?? "").status == 404
+    }
+}
+
+test "what isn't a photo is refused and nothing is kept" {
+    provide { album.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(album.migrations())), album.App("secret"), album.Work, vein.Rack } {
+        let refused = upload(.Post, "/photos", [("photo[title]", "Notes")], [("photo[image]", vein_storage.file("lake.png", std.bytes.of_str("not a picture")))])
+        assert refused.status == 422 && vein.body_text(refused).contains("\"image\"")
+        assert vein.from<album.Photo>().count()? == 0 && vein.from<vein_storage.Blob>().count()? == 0
+    }
+}

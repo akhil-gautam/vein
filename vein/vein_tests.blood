@@ -577,3 +577,27 @@ test "a key of several columns in a URL" {
         assert unclear is .None
     }
 }
+
+test "a form's text stands for what the attribute is" {
+    let p = vein.Params.of_fields([("title", "12"), ("count", "12"), ("price", "1.5"), ("live", "0"), ("live", "on"), ("note", ""), ("bad", "x"), ("tags[]", "a"), ("tags[]", ""), ("tags[]", "b")])
+    let (title, count, price, live): (str, i64, f64, bool) = ("", 0, 0.0, false)
+    let note: Option<str> = .Some("old")
+    let day: Option<i64> = .Some(1)
+    let bad: i64 = 7
+    p.set("title", mut title)
+    p.set("count", mut count)
+    p.set("price", mut price)
+    p.set("live", mut live)
+    p.set("note", mut note)
+    p.set("bad", mut bad)
+    p.set("missing", mut day)
+    assert title == "12" && count == 12 && price == 1.5 && live && note == .Some("") && day == .Some(1) && bad == 7
+    assert p.errors().items.len() == 1 && p.errors().is_kind("bad", "type")
+    let empty = vein.Params.of_fields([("day", "")])
+    empty.set("day", mut day)
+    assert day is .None
+    // JSON stays strict.
+    let json = vein.Params.parse(b"{\"count\":\"12\"}")?
+    json.set("count", mut count)
+    assert json.errors().is_kind("count", "type")
+}

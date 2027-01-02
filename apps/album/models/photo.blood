@@ -1,0 +1,67 @@
+/// A row of `photos`.
+namespace album
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "photos")
+pub struct Photo {
+    pub id: i64,
+    pub title: str,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
+}
+
+impl vein_storage.HasFiles for Photo {
+    fn files() -> Vec<vein_storage.Slot> {
+        [vein_storage.one("image", types: ["image/*"], max_size: .Some(10_000_000), variants: [
+            // Every list shows it, so it's made as soon as the photo is there.
+            vein_storage.Named { name: "thumb", transform: vein_storage.Transform { resize: .Fill { w: 200, h: 200 }, format: .Webp }, ahead: true },
+            vein_storage.Named { name: "large", transform: vein_storage.Transform { resize: .Limit { w: 1600, h: 1600 } } },
+        ])]
+    }
+}
+
+/// A photo as clients see it.
+@derive(std.Json)
+pub struct Shown { pub id: i64, pub title: str, pub thumb: Option<str>, pub large: Option<str>, pub width: Option<i64>, pub height: Option<i64> }
+
+/// Two queries, however many photos there are.
+pub fn shown(photos: [Photo]) -> Vec<Shown> needs { vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let images = vein_storage.load(photos, "image")?
+    let (thumb, large) = (vein_storage.named<Photo>("image", "thumb")?, vein_storage.named<Photo>("image", "large")?)
+    let out: Vec<Shown> = []
+    for p in photos {
+        let show = Shown { id: p.id, title: p.title.clone(), thumb: .None, large: .None, width: .None, height: .None }
+        if images.one(p)? is .Some(b) {
+            let meta = b.meta()
+            show.thumb = .Some(b.url(transform: .Some(thumb)))
+            show.large = .Some(b.url(transform: .Some(large)))
+            show.width = meta.width
+            show.height = meta.height
+        }
+        out.push(show)
+    }
+    out
+}
+
+impl vein.Model for Photo {
+    fn blank() -> Photo {
+        Photo {
+            id: 0,
+            title: "",
+            created_at: vein.DateTime { micros: 0 },
+            updated_at: vein.DateTime { micros: 0 },
+        }
+    }
+
+    /// The attributes a request may set.
+    fn assign(mut photo: Photo, mut p: vein.Params) {
+        p.set("title", mut photo.title)
+    }
+
+    fn validate(photo: Photo, mut errors: vein.Errors) {
+        errors.presence("title", photo.title)
+    }
+
+    /// Its files go with it.
+    fn before_destroy(photo: Photo) -> vein.Effects { vein.Effects.of(vein_storage.gone(photo)) }
+}

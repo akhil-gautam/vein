@@ -1,0 +1,189 @@
+/// Pulse on PostgreSQL, with the threads and processes it has in an app.
+namespace vein_pg.tests
+
+@derive(std.Json)
+struct Mark { n: i64, key: str = "" }
+
+impl vein_pulse.Job for Mark {
+    fn name() -> str { "mark" }
+    fn settings(m: Mark) -> vein_pulse.Settings {
+        vein_pulse.Settings {
+            queue: if m.n % 2 == 0 { "even" } else { "odd" }, attempts: 3, wait: .Seconds(0),
+            limit: if m.key.is_empty() { .None } else { .Some(vein_pulse.Limit { key: m.key.clone(), to: 2 }) },
+        }
+    }
+}
+
+/// Writes down that it ran. One with a key also notes how many with its key run at this moment.
+layer Marks: vein_pulse.Jobs needs { sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        let m = run.job<Mark>()?
+        if !m.key.is_empty() {
+            let _ = sql"INSERT INTO inside (n, key) VALUES (${m.n}, ${m.key})".exec()?
+            let _ = sql"INSERT INTO together (n) SELECT count(*) FROM inside WHERE key = ${m.key}".exec()?
+            std.sys.Clock.sleep(std.time.millis(3))
+            let _ = sql"DELETE FROM inside WHERE n = ${m.n}".exec()?
+        }
+        let _ = sql"INSERT INTO marks (n) VALUES (${m.n})".exec()?
+        if m.n == 7 && run.attempt == 1 { fail vein_pulse.again("once more") }
+    }
+    fn repeats() -> Vec<vein_pulse.Repeat> { [vein_pulse.every(1, Mark { n: -1 })] }
+}
+
+fn many_jobs() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema("pulse_test")?
+    let _ = vein.migrate([vein_pulse.migration(1)])?
+    for table in ["marks (n bigint)", "inside (n bigint, key text)", "together (n bigint)"] { sql.Db.exec_script("CREATE TABLE $table")? }
+    let jobs: Vec<Mark> = [Mark { n } for n in 0i64..1000]
+    for n in 1000i64..1060 { jobs.push(Mark { n, key: "k${n % 2}" }) }
+    assert vein_pulse.later_all(jobs)? == 1060
+    // A process that died with a job. This one has attempts left.
+    let _ = sql"UPDATE pulse_jobs SET state = 'running', worker = 'dead', attempt = 1 WHERE args LIKE '%:3,%'".exec()?
+    let stop = std.sync.Atomic.new<bool>(false)
+    let left: i64 = 1
+    provide { std.Log.Null, vein.Extension.None, Marks, vein_pulse.Workers(.{ pools: [vein_pulse.Pool { queues: ["even", "o*"], threads: 4 }] }) } {
+        scope {
+            let one = fork { vein.Extension.background(stop, true, .Some(2000)) }
+            let two = fork { vein.Extension.background(stop, false, .Some(2000)) }
+            for _ in 0..500 {
+                left = sql"SELECT count(*) FROM pulse_jobs WHERE queue = 'even' OR args NOT LIKE '%:-1,%'".scalar<i64>() ?? 1
+                if left == 0 { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            // Long enough for a repeating job.
+            std.sys.Clock.sleep(std.time.millis(1500))
+            stop.store(true, .Release)
+            one.join_ok()
+            two.join_ok()
+        }
+    }
+    assert left == 0
+    assert sql"SELECT count(DISTINCT n) FROM marks WHERE n >= 0".scalar<i64>()? == 1060
+    // Number 7 ran twice, because it asked to.
+    assert sql"SELECT count(*) FROM marks WHERE n >= 0".scalar<i64>()? == 1061
+    assert sql"SELECT max(n) FROM together".scalar<i64>()? == 2
+    let ticks = sql"SELECT count(*) FROM marks WHERE n = -1".scalar<i64>()?
+    let seconds = sql"SELECT extract(epoch FROM max(last_at) - min(last_at) + interval '20 seconds')::bigint FROM pulse_repeats".scalar<i64>()?
+    assert ticks >= 1 && ticks <= seconds
+    assert sql"SELECT count(*) FROM pulse_workers".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM pulse_jobs WHERE state IN ('running', 'checking', 'blocked')".scalar<i64>()? == 0
+}
+
+@tag("postgres")
+test "many threads share the jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { sql.pg.Open(vein_pg.pool(12, "pulse_test")?) } { many_jobs()? }
+    }
+}
+
+/// Sleeps for `ms`, and fails at the end if it has a `why`.
+@derive(std.Json)
+struct Slow { ms: i64, why: str = "" }
+
+impl vein_pulse.Job for Slow { fn name() -> str { "slow" } }
+
+layer Slowly: vein_pulse.Jobs needs { sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        let job = run.job<Slow>()?
+        std.sys.Clock.sleep(std.time.millis(job.ms))
+        let _ = sql"INSERT INTO marks (n) VALUES (${job.ms})".exec()?
+        if !job.why.is_empty() { fail vein_pulse.again(job.why) }
+    }
+}
+
+/// Starts a job of a second, and asks the process to stop while it runs.
+fn stopped(drain_ms: Option<u64>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { vein.MigrationError, sql.Error } {
+    vein_pg.empty_schema("pulse_stop_test")?
+    let _ = vein.migrate([vein_pulse.migration(1)])?
+    sql.Db.exec_script("CREATE TABLE marks (n bigint)")?
+    let stop = std.sync.Atomic.new<bool>(false)
+    let found: Vec<str> = []
+    provide { std.Log.Null, vein.Extension.None, Slowly, vein_pulse.Workers(.{ threads: 1 }) } {
+        let _ = vein_pulse.later(Slow { ms: 1800 })?
+        scope {
+            let work = fork { vein.Extension.background(stop, true, drain_ms) }
+            for _ in 0..100 {
+                if (sql"SELECT count(*) FROM pulse_jobs WHERE state = 'running'".scalar<i64>() ?? 0) == 1 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            stop.store(true, .Release)
+            std.sys.Clock.sleep(std.time.millis(1400))
+            found.push(sql"SELECT coalesce(max(state), 'gone') FROM pulse_jobs".scalar<str>() ?? "?")
+            work.join_ok()
+        }
+    }
+    found.push("${sql"SELECT count(*) FROM marks".scalar<i64>()?} run, ${sql"SELECT count(*) FROM pulse_jobs".scalar<i64>()?} left, ${sql"SELECT count(*) FROM pulse_workers".scalar<i64>()?} workers")
+    found
+}
+
+@tag("postgres")
+test "jobs go back only if their process is about to be killed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { sql.pg.Open(vein_pg.pool(6, "pulse_stop_test")?) } {
+            assert stopped(.Some(0))? == ["scheduled", "1 run, 1 left, 0 workers"]
+            assert stopped(.None)? == ["running", "1 run, 0 left, 0 workers"]
+        }
+    }
+}
+
+@tag("postgres")
+test "a reason with a zero byte is noted without it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { std.Log.Null, sql.pg.Open(vein_pg.pool(3, "pulse_zero_test")?), Slowly } {
+            vein_pg.empty_schema("pulse_zero_test")?
+            let _ = vein.migrate([vein_pulse.migration(1)])?
+            sql.Db.exec_script("CREATE TABLE marks (n bigint)")?
+            let _ = vein_pulse.later(Slow { ms: 0, why: "the bank said \u{0}no" })?
+            assert vein_pulse.work_off()? == 1
+            assert vein.from<vein_pulse.Entry>().first()? is .Some(e) && e.state == "failed" && e.error == "the bank said no"
+        }
+    }
+}
+
+@derive(std.Json)
+struct Idle { queue: str }
+
+impl vein_pulse.Job for Idle {
+    fn name() -> str { "idle" }
+    fn settings(i: Idle) -> vein_pulse.Settings { vein_pulse.Settings { queue: i.queue.clone() } }
+}
+
+layer Idling: vein_pulse.Jobs { fn perform(mut _run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } { } }
+
+/// Microseconds for 50 jobs, at best.
+fn pace() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let best: u64 = 1_000_000_000
+    for _ in 0..4 {
+        let _ = vein_pulse.later_all([Idle { queue: "small" } for _ in 0..50])?
+        let began = std.sys.Clock.now()
+        provide { std.Log.Null, Idling } { assert vein_pulse.work_off(50)? == 50 }
+        best = std.num.min(best, (std.sys.Clock.now() - began) / 1000)
+    }
+    best
+}
+
+/// Jobs take as long with 20,000 others waiting, paused or not, as with none.
+fn steady() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let alone = pace()?
+    let _ = vein_pulse.later_all([Idle { queue: "big" } for _ in 0..20_000])?
+    vein_pulse.pause("big")?
+    let paused = pace()?
+    vein_pulse.resume("big")?
+    let behind = pace()?
+    assert paused <= alone * 6 && behind <= alone * 6
+}
+
+test "a long queue doesn't slow jobs down on SQLite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([vein_pulse.migration(1)])) } { steady()? }
+}
+
+@tag("postgres")
+test "a long queue doesn't slow jobs down" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { sql.pg.Open(vein_pg.pool(1, "pulse_pace_test")?) } {
+            vein_pg.empty_schema("pulse_pace_test")?
+            let _ = vein.migrate([vein_pulse.migration(1)])?
+            steady()?
+        }
+    }
+}

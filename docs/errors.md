@@ -61,6 +61,7 @@ fail vein.Error.Invalid { errors }
 | Another constraint failed, such as `CHECK` | 422 |
 | Someone else saved the record first, with [`lock_version`](models.md#locking) | 409 |
 | The database is busy, timed out or can't be reached | 503, with `Retry-After: 1` |
+| `vein.Error.Unavailable { detail }`, also when the [file storage](storage.md) can't be reached | 503, with `Retry-After: 1` |
 | Anything else, such as invalid SQL | 500 |
 
 The response never says what went wrong inside the database. For 500 and 503, the log does, with the action's name.

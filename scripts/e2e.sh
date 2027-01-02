@@ -34,13 +34,18 @@ expect() {
   echo "ok: $method $path $got"
 }
 
+# Pulse depends on Vein, and Blood allows a file:// URL below the first level only when asked.
+export BLOOD_PKG_ALLOW_LOCAL=1
+
 cd "$repo"
 blood build vein_cli.main -o "$work/vein"
 version=$("$work/vein" version | cut -d' ' -f2)
 
 # A one-commit copy of the working tree, tagged as the release, stands in for GitHub.
 mkdir "$work/origin"
-cp -R vein "$work/origin/vein"
+git ls-files -co --exclude-standard | while read -r file; do
+  if [ -f "$file" ]; then mkdir -p "$work/origin/$(dirname "$file")" && cp "$file" "$work/origin/$file"; fi
+done
 git -C "$work/origin" init -q
 git -C "$work/origin" add -A
 git -C "$work/origin" -c user.name=e2e -c user.email=e2e@example.invalid -c commit.gpgsign=false commit -qm "vein $version"
@@ -59,9 +64,26 @@ blood pkg lock
 ../vein g controller pages about contact
 ../vein g scaffold event 'name:str:unique' 'state:enum(draft,open)' 'tags:str[]' 'price:decimal?' on:date starts_at:datetime meta:json --uuid
 ../vein g scaffold seat event:references label:str
+../vein g job send_note product_id:int 'note:str?'
+../vein g job tidy
+../vein g scaffold member name:str avatar:attachment photos:attachments
 ../vein g migration add_sku_to_products 'sku:str?:index'
 ../vein g migration count_things 'CREATE VIEW totals AS SELECT count(*) AS n FROM products' 'DROP VIEW totals'
-# What a person would add: a seed.
+blood pkg lock
+# What a person would add: a job that does something, one that repeats, and a seed.
+sed 's|let _job = run.job<SendNote>()?|let job = run.job<SendNote>()?\n    if job.product_id == 13 { fail vein_pulse.Failure.Stop { why: "unlucky" } }\n    let _ = sql"UPDATE products SET notes = ${job.note} WHERE id = ${job.product_id}".exec()?|' jobs/send_note.blood > job.tmp
+mv job.tmp jobs/send_note.blood
+sed 's|-> Vec<vein_pulse.Repeat> { \[|&vein_pulse.cron("0 3 * * *", Tidy {}), |' jobs.blood > jobs.tmp
+mv jobs.tmp jobs.blood
+# More places for files. An app with many layers once didn't build, and only "blood build" noticed.
+awk '/vein:services/ { for (i = 1; i <= 6; i++) print "                vein_storage.Disk(\"more" i "\", \"storage/more" i "\"),"; print "                vein_storage.Mirror(\"both\", \"local\", [\"more1\"]), vein_storage.Mirror(\"all\", \"local\", [\"more1\", \"more2\"])," } { print }' main.blood > main.tmp
+mv main.tmp main.blood
+grep -q more6 main.blood || fail "main.blood has no place for services"
+# Direct uploads are off until the app wants them.
+sed 's|vein_storage.draw(mut r)|vein_storage.draw(mut r, direct: true)|' routes.blood > routes.tmp
+mv routes.tmp routes.blood
+awk '{ print } /let product = vein.create/ { print "    for id in [product.id, 13] { let _ = vein_pulse.later(shop.SendNote { product_id: id, note: .Some(\"from a job\") })? }" }' controllers/products.blood > products.tmp
+mv products.tmp controllers/products.blood
 awk '{ print } /fn routes\(mut r/ { print "\n    fn migrating(version: i64, statement: str) -> Vec<str> { [\"CREATE TABLE IF NOT EXISTS before_$version (id integer)\", statement.clone()] }\n\n    fn seed() fails { vein.Error, sql.Error } {\n        let supplier = vein.Model.blank<Supplier>()\n        supplier.name = \"Acme\"\n        let _ = vein.find_or_create(vein.from<Supplier>().where_eq(\"name\", \"Acme\"), supplier)?\n    }" }' main.blood > main.tmp
 mv main.tmp main.blood
 blood check
@@ -114,6 +136,15 @@ until_up() {
 until_up
 expect 201 POST /products '{"name":"Lamp","price":40,"active":true,"weight":1.5}'
 expect 200 GET /products/1
+until curl -sS "http://127.0.0.1:$port/products/1" | grep -q 'from a job'; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 100 ] || fail "the job never ran: $(cat "$work/log")"
+  sleep 0.1
+done
+echo "ok: a job ran in the server"
+./shop-server jobs:failed | grep -q '13.*unlucky' || fail "jobs:failed: $(./shop-server jobs:failed)"
+[ "$(./shop-server jobs:discard all)" = "1 job(s) deleted" ] || fail "jobs:discard"
+./shop-server jobs:repeats | grep -q 'tidy.*0 3' || fail "jobs:repeats"
 expect 200 PATCH /products/1 '{"product":{"price":45}}'
 expect 422 POST /products '{"name":"","price":"free"}'
 expect 201 POST /reviews '{"product_id":1,"stars":5,"body":"Bright"}'
@@ -135,6 +166,37 @@ expect 422 POST /events '{"name":"Launch","state":"closed","tags":"a","on":"2027
 expect 201 POST /seats "{\"event_id\":\"$event\",\"label\":\"A1\"}"
 expect 409 DELETE "/events/$event"
 
+# Files: a form with a picture, its link, a part of it, a small version, and a direct upload.
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' | base64 -d > "$work/dot.png"
+got=$(curl -sS -o "$work/body" -w '%{http_code}' "http://127.0.0.1:$port/members" -F 'member[name]=Ada' -F "member[avatar]=@$work/dot.png" -F "member[photos][]=@$work/dot.png" -F "member[photos][]=@$work/dot.png")
+[ "$got" = 201 ] || fail "an upload answered $got: $(cat "$work/body")"
+avatar=$(sed 's/.*"avatar":"\([^"]*\)".*/\1/' "$work/body")
+curl -sSL -o "$work/back.png" "http://127.0.0.1:$port$avatar"
+cmp "$work/dot.png" "$work/back.png" || fail "the picture came back changed"
+part=$(curl -sSL -r 1-3 "http://127.0.0.1:$port$avatar")
+[ "$part" = PNG ] || fail "a part of the picture is $part"
+echo "ok: a picture was uploaded and came back"
+sum=$(openssl dgst -md5 -binary "$work/dot.png" | base64)
+size=$(wc -c < "$work/dot.png" | tr -d ' ')
+expect 201 POST /storage/direct_uploads "{\"blob\":{\"filename\":\"dot.png\",\"content_type\":\"image/png\",\"byte_size\":$size,\"checksum\":\"$sum\"}}"
+signed=$(sed 's/.*"signed_id":"\([^"]*\)".*/\1/' "$work/body")
+target=$(sed 's/.*"direct_upload":{"url":"\([^"]*\)".*/\1/' "$work/body")
+case $target in http*) ;; *) target="http://127.0.0.1:$port$target" ;; esac
+got=$(curl -sS -o "$work/put" -w '%{http_code}' -X PUT -H 'Content-Type: image/png' --data-binary "@$work/dot.png" "$target")
+[ "$got" = 204 ] || fail "a direct upload answered $got: $(cat "$work/put")"
+expect 200 PATCH /members/1 "{\"avatar\":\"$signed\"}"
+expect 422 PATCH /members/1 '{"avatar":"made-up"}'
+expect 200 PATCH /members/1 '{"photos":null}'
+grep -q '"photos":\[\]' "$work/body" || fail "null left photos: $(cat "$work/body")"
+expect 204 DELETE /members/1
+tries=0
+while [ -n "$(find storage -type f ! -name '.secret*')" ]; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 100 ] || fail "files were left behind: $(find storage -type f) $(cat "$work/log")"
+  sleep 0.1
+done
+echo "ok: the files went with their record"
+
 crashed=$(pgrep -P "$server" | head -n 1)
 [ -n "$crashed" ] || fail "the supervisor has no processes"
 kill -KILL "$crashed"
@@ -147,4 +209,17 @@ echo "ok: a killed process was replaced"
 kill -TERM "$server"
 wait "$server" || fail "the server didn't stop cleanly"
 server=
+
+# Jobs in a process of their own, with the server running none.
+./shop-server jobs:pause default
+PROCESSES=1 ./shop-server jobs 2>"$work/jobs" &
+server=$!
+sleep 1
+kill -0 "$server" || fail "the jobs process ended: $(cat "$work/jobs")"
+./shop-server jobs:status | grep -q 'default.*paused' || fail "jobs:status"
+./shop-server jobs:resume default
+kill -TERM "$server"
+wait "$server" || fail "the jobs process didn't stop cleanly: $(cat "$work/jobs")"
+server=
+echo "ok: jobs in a process of their own"
 echo "e2e: passed"

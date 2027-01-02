@@ -1,0 +1,223 @@
+/// Jobs that run again and again.
+namespace vein_pulse
+
+/// A job with the times it runs at. Return them from `Jobs.repeats`:
+///
+///     fn repeats() -> Vec<vein_pulse.Repeat> {
+///         [vein_pulse.cron("0 3 * * *", Cleanup {}), vein_pulse.every(300, Refresh {})]
+///     }
+///
+/// Each time is run once, however many processes there are. A time that passed while none was running is
+/// made up for once at the next start.
+pub struct Repeat { priv pattern: str, priv times: Times, priv job: Option<Planned> }
+
+priv enum Times {
+    Every(u64),
+    Cron(Cron),
+    Bad(str),
+}
+
+/// Every `seconds`, counted from 1970, so `every(3600, ..)` is on the hour.
+pub fn every<J: Job + std.Json + std.Clone + std.Storable>(seconds: u64, job: J) -> Repeat {
+    let times: Times = if seconds == 0 { .Bad("it can't repeat every 0 seconds") } else { .Every(seconds) }
+    Repeat { pattern: "every ${seconds}s", times, job: planned(job, Options {}, .None) }
+}
+
+/// At the minutes that match `pattern`, in UTC: minute, hour, day of the month, month and day of the
+/// week, from 0 or `sun`. `"30 9 * * mon-fri"` is half past nine on working days, `"*/10 * * * *"` every
+/// ten minutes. A pattern that can't be read is reported in the log when the workers start, and
+/// by the command `jobs:repeats`.
+pub fn cron<J: Job + std.Json + std.Clone + std.Storable>(pattern: str, job: J) -> Repeat {
+    let times: Times = match Cron.parse(pattern) {
+        .Some(c) => .Cron(c),
+        .None => .Bad("\"$pattern\" isn't a cron pattern such as \"30 9 * * mon-fri\""),
+    }
+    Repeat { pattern: pattern.clone(), times, job: planned(job, Options {}, .None) }
+}
+
+/// What its row in `pulse_repeats` is called.
+priv fn Repeat.key(r: Repeat) -> str {
+    match r.job {
+        .Some(p) => "${r.pattern} ${p.name} ${p.args}",
+        .None => r.pattern.clone(),
+    }
+}
+
+/// The last time at or before `now`, if there is one.
+priv fn Repeat.due(r: Repeat, now: vein.DateTime) -> Option<vein.DateTime> {
+    match r.times {
+        .Every(seconds) => {
+            let step = std.num.min(seconds, 1_000_000_000).to_i64() * 1_000_000
+            .Some(vein.DateTime { micros: now.micros.div_floor(step) * step })
+        },
+        .Cron(c) => c.before(now),
+        .Bad(_) => .None,
+    }
+}
+
+/// The allowed values of each field, one bit each.
+@derive(Copy)
+priv struct Cron { minutes: u64, hours: u64, days: u64, months: u64, weekdays: u64, any_day: bool, any_weekday: bool }
+
+priv const DAY_NAMES: str = "sunmontuewedthufrisat"
+priv const MONTH_NAMES: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+priv fn Cron.parse(pattern: str) -> Option<Cron> {
+    let parts: Vec<str> = [p.clone() for p in pattern.split(" ") if !p.is_empty()]
+    if parts.len() != 5 { return .None }
+    let .Some(minutes) = bits(parts[0], 0, 59, "") else { return .None }
+    let .Some(hours) = bits(parts[1], 0, 23, "") else { return .None }
+    let .Some(days) = bits(parts[2], 1, 31, "") else { return .None }
+    let .Some(months) = bits(parts[3], 1, 12, MONTH_NAMES) else { return .None }
+    // 7 is Sunday too.
+    let .Some(raw) = bits(parts[4], 0, 7, DAY_NAMES) else { return .None }
+    let weekdays = if raw & 128 != 0 { raw | 1 } else { raw }
+    .Some(Cron { minutes, hours, days, months, weekdays, any_day: parts[2].starts_with("*"), any_weekday: parts[4].starts_with("*") })
+}
+
+/// The bits of `1,5-9,*/10`.
+priv fn bits(text: str, low: u64, high: u64, names: str) -> Option<u64> {
+    let out: u64 = 0
+    for part in text.split(",") {
+        let halves = part.split("/")
+        if halves.len() > 2 { return .None }
+        let step: u64 = 1
+        if halves.len() == 2 {
+            let n: Option<u64> = try std.num.parse_u64(halves[1])
+            let .Some(s) = n else { return .None }
+            if s == 0 { return .None }
+            step = s
+        }
+        let (from, to): (u64, u64) = (low, high)
+        if halves[0] != "*" {
+            let ends = halves[0].split("-")
+            if ends.len() > 2 { return .None }
+            let .Some(a) = value(ends[0], low, high, names) else { return .None }
+            from = a
+            to = a
+            if ends.len() == 2 {
+                let .Some(b) = value(ends[1], low, high, names) else { return .None }
+                to = b
+            } else if halves.len() == 2 { to = high }
+            if to < from { return .None }
+        }
+        let at = from
+        while at <= to {
+            out = out | (1u64 << at)
+            if step > to { break }
+            at += step
+        }
+    }
+    .Some(out)
+}
+
+priv fn value(text: str, low: u64, high: u64, names: str) -> Option<u64> {
+    if text.len() == 3 && !names.is_empty() {
+        let word: str = text.lower()
+        for i in 0..names.len() / 3 {
+            if names[i * 3..i * 3 + 3] == word { return .Some(i + low) }
+        }
+    }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    match n {
+        .Some(v) if v >= low && v <= high => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn has(bits: u64, n: i64) -> bool { bits & (1u64 << n.to_u64()) != 0 }
+
+priv fn Cron.on(c: Cron, day: i64) -> bool {
+    let d = std.time.civil_from_days(day)
+    if !has(c.months, d.month.to_i64()) { return false }
+    // 1970 began on a Thursday.
+    let (in_month, in_week) = (has(c.days, d.day.to_i64()), has(c.weekdays, (day + 4).rem_floor(7)))
+    // As in cron: with both given, either will do.
+    if c.any_day || c.any_weekday { in_month && in_week } else { in_month || in_week }
+}
+
+priv const DAY_MINUTES: i64 = 1440
+
+/// The last minute that matches, at or before `now`. 29 February is at most eight years back.
+priv fn Cron.before(c: Cron, now: vein.DateTime) -> Option<vein.DateTime> {
+    let minute = now.micros.div_floor(60_000_000)
+    let today = minute.div_floor(DAY_MINUTES)
+    for back in 0i64..2930 {
+        let day = today - back
+        if !c.on(day) { continue }
+        let last = if back == 0 { minute.rem_floor(DAY_MINUTES) } else { DAY_MINUTES - 1 }
+        let hour = last / 60
+        while hour >= 0 {
+            if has(c.hours, hour) {
+                let m = if hour == last / 60 { last % 60 } else { 59i64 }
+                while m >= 0 {
+                    if has(c.minutes, m) { return .Some(vein.DateTime { micros: (day * DAY_MINUTES + hour * 60 + m) * 60_000_000 }) }
+                    m -= 1
+                }
+            }
+            hour -= 1
+        }
+    }
+    .None
+}
+
+@derive(sql.Row)
+priv struct LastTime { name: str, last_at: vein.DateTime }
+
+/// Stores the jobs whose time has come.
+priv fn run_repeats() needs { Jobs, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let all = Jobs.repeats()
+    if all.is_empty() { return }
+    let now = vein.DateTime.now()
+    let seen = sql"SELECT name, last_at FROM pulse_repeats".query_as<LastTime>()?
+    for r in all {
+        let .Some(job) = r.job else { continue }
+        let .Some(due) = r.due(now) else { continue }
+        let key = r.key()
+        let last: Option<vein.DateTime> = .None
+        for s in seen { if s.name == key { last = .Some(s.last_at) } }
+        let .Some(before) = last else {
+            // It starts with the first time after the app first knew about it.
+            let _ = sql"INSERT INTO pulse_repeats (name, last_at) VALUES ($key, $now) ON CONFLICT (name) DO NOTHING".exec()?
+            continue
+        }
+        if before.micros >= due.micros { continue }
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                // Only one process gets to change the row.
+                let mine = sql"UPDATE pulse_repeats SET last_at = $due WHERE name = $key AND last_at < $due".exec()?
+                if mine == 1 { let _ = store(job)? }
+            }
+        }?
+    }
+}
+
+/// The last time `pattern` matched before `now`, for the test.
+priv fn last(pattern: str, now: str) -> str {
+    let .Some(c) = Cron.parse(pattern) else { return "bad" }
+    let .Some(t) = vein.DateTime.parse(now) else { return "bad time" }
+    match c.before(t) {
+        .Some(found) => std.json.encode(found)[1..17].clone(),
+        .None => "never",
+    }
+}
+
+test "cron patterns" {
+    let now = "2027-01-01T10:07:30Z"
+    assert last("* * * * *", now) == "2027-01-01T10:07"
+    assert last("*/10 * * * *", now) == "2027-01-01T10:00"
+    assert last("0 3 * * *", now) == "2027-01-01T03:00"
+    assert last("30 11 * * *", now) == "2026-12-31T11:30"
+    // 1 January 2027 is a Friday.
+    assert last("0 0 * * mon", now) == "2026-12-28T00:00"
+    assert last("0 0 * * 7", now) == "2026-12-27T00:00"
+    assert last("0 9 * * mon-fri", now) == "2027-01-01T09:00"
+    assert last("15,45 8-9 * * *", now) == "2027-01-01T09:45"
+    assert last("0 0 29 feb *", now) == "2024-02-29T00:00"
+    // Either the 13th or a Wednesday.
+    assert last("0 0 13 * 3", now) == "2026-12-30T00:00"
+    assert last("0 0 31 2 *", now) == "never"
+    for bad in ["", "* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "*/0 * * * *", "5-1 * * * *", "a * * * *", "1-2-3 * * * *"] {
+        assert last(bad, now) == "bad"
+    }
+}

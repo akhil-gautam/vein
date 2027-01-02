@@ -33,6 +33,20 @@ impl Attr for f64 {
     fn expected() -> str { "a number" }
 }
 
+/// A list of texts, for a list of ids for example. For a column that is a list, use [[Array]].
+impl Attr for Vec<str> {
+    fn read(v: std.json.Value) -> Option<Vec<str>> {
+        let .List { items } = v else { return .None }
+        let out: Vec<str> = []
+        for i in 0..items.len() {
+            let .Str { value } = items[i] else { return .None }
+            out.push(value.clone())
+        }
+        .Some(out)
+    }
+    fn expected() -> str { "a list of strings" }
+}
+
 /// `null` clears an optional attribute.
 impl<T: Attr> Attr for Option<T> {
     fn read(v: std.json.Value) -> Option<Option<T>> {
@@ -56,6 +70,48 @@ priv fn decode_attr<T: std.Json>(v: std.json.Value) -> Option<T> {
 pub struct Params {
     priv body: std.json.Value,
     priv errors: Errors,
+    /// From a form, where every value is text.
+    priv loose: bool = false,
+}
+
+/// The fields of an HTML form as parameters. Its values are text, so `"12"` also sets a number, `"1"`,
+/// `"on"` and `"true"` a boolean, and an empty one clears an optional attribute that is no text. A name that ends in `[]`
+/// is a list. Files aren't among them: see `vein_storage.form`.
+pub fn Params.of_fields(fields: [(str, str)]) -> Params {
+    let o = std.json.object()
+    let seen: Vec<str> = []
+    for f in fields {
+        if seen.contains(f.0) { continue }
+        seen.push(f.0.clone())
+        if f.0.ends_with("[]") {
+            let items: Vec<std.json.Value> = [std.json.Value.Str { value: g.1.clone() } for g in fields if g.0 == f.0 && !g.1.is_empty()]
+            o.push(f.0[0..f.0.len() - 2].clone(), std.json.Value.List { items: items.items })
+            continue
+        }
+        // As in Rails, the last one counts: a hidden field before a checkbox has the value for unchecked.
+        let last: str = f.1.clone()
+        for g in fields { if g.0 == f.0 { last = g.1.clone() } }
+        o.push(f.0, std.json.Value.Str { value: last })
+    }
+    Params { body: o.finish(), errors: Errors.new(), loose: true }
+}
+
+/// Reads `v` as a `T`. In a form, text may stand for a number, a boolean or nothing.
+priv fn Params.read<T: Attr>(p: Params, v: std.json.Value) -> Option<T> {
+    let found: Option<T> = Attr.read<T>(v)
+    if found is .Some(_) || !p.loose { return found }
+    let .Str { value } = v else { return .None }
+    if value.is_empty() { return Attr.read<T>(.Null) }
+    let meant: Option<std.json.Value> = try std.json.decode<std.json.Value>(value.trim())
+    if meant is .Some(m) && m is .Number { .. } {
+        let number: Option<T> = Attr.read<T>(m)
+        if number is .Some(_) { return number }
+    }
+    match value.lower() {
+        "1" | "on" | "true" => Attr.read<T>(.Bool { value: true }),
+        "0" | "off" | "false" => Attr.read<T>(.Bool { value: false }),
+        _ => .None,
+    }
 }
 
 /// Reads `body` as a JSON object. An empty body is an empty object.
@@ -72,7 +128,7 @@ pub fn Params.parse(body: [u8]) -> Params fails { Error } {
 /// without the `key` object is used as it is.
 pub fn Params.unwrap(move p: Params, key: str) -> Params {
     let inner = p.body.get(key) ?? std.json.Value.Null
-    if inner is .Object { .. } { return Params { body: inner, errors: move p.errors } }
+    if inner is .Object { .. } { return Params { body: inner, errors: move p.errors, loose: p.loose } }
     p
 }
 
@@ -85,7 +141,7 @@ pub fn Params.has(p: Params, key: str) -> bool {
 pub fn Params.get<T: Attr>(p: Params, key: str) -> Option<T> {
     let found: Option<std.json.Value> = try p.body.get(key)
     match found {
-        .Some(v) => Attr.read<T>(v),
+        .Some(v) => p.read<T>(v),
         .None => .None,
     }
 }
@@ -95,7 +151,7 @@ pub fn Params.get<T: Attr>(p: Params, key: str) -> Option<T> {
 pub fn Params.set<T: Attr>(mut p: Params, key: str, mut slot: T) {
     let found: Option<std.json.Value> = try p.body.get(key)
     let .Some(v) = found else { return }
-    match Attr.read<T>(v) {
+    match p.read<T>(v) {
         .Some(x) => slot = x,
         .None => p.errors.add_kind(key, "must be ${Attr.expected<T>()}", kind: "type", value: Attr.expected<T>()),
     }

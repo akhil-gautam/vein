@@ -1,0 +1,148 @@
+/// Looking at jobs and changing them, from the app or with a command.
+namespace vein_pulse
+
+/// How many jobs a queue has in one state.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Count { pub queue: str, pub state: str, pub jobs: i64 }
+
+pub fn counts() -> Vec<Count> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT queue, state, count(*) AS jobs FROM pulse_jobs GROUP BY queue, state ORDER BY queue, state".query_as<Count>()?
+}
+
+/// Runs a failed or scheduled job now, with all its attempts again and the steps it finished kept.
+/// Returns false when there's none with this id.
+pub fn retry(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE pulse_jobs SET state = 'ready', attempt = 0 WHERE id = $id AND state IN ('failed', 'scheduled')".exec()? == 1
+}
+
+/// Runs every failed job again and returns how many.
+pub fn retry_failed() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE pulse_jobs SET state = 'ready', attempt = 0 WHERE state = 'failed'".exec()?
+}
+
+/// Deletes a job that isn't running. Returns false when there's none with this id.
+pub fn discard(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM pulse_jobs WHERE id = $id AND state NOT IN ('running', 'checking')".exec()? == 1
+}
+
+/// Deletes every failed job and returns how many.
+pub fn discard_failed() -> i64 needs { sql.Db } fails { sql.Error } { sql"DELETE FROM pulse_jobs WHERE state = 'failed'".exec()? }
+
+/// Takes no more jobs from `queue`. Those that run finish, and new ones wait.
+pub fn pause(queue: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO pulse_pauses (queue) VALUES ($queue) ON CONFLICT (queue) DO NOTHING".exec()?
+}
+
+pub fn resume(queue: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM pulse_pauses WHERE queue = $queue".exec()? }
+
+@derive(sql.Row)
+priv struct Paused { queue: str }
+
+/// The queues that are paused.
+pub fn paused() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [p.queue.clone() for p in sql"SELECT queue FROM pulse_pauses ORDER BY queue".query_as<Paused>()?]
+}
+
+/// The jobs of kind `J` that haven't started, oldest first, for a test:
+/// `assert vein_pulse.waiting<Welcome>()?.len() == 1`.
+pub fn waiting<J: Job + std.Json>() -> Vec<J> needs { sql.Db } fails { Failure, sql.Error } {
+    let all: sql.Query = sql.Table.cols<Entry>()
+    let out: Vec<J> = []
+    for e in sql"SELECT $all FROM pulse_jobs WHERE name = ${Job.name<J>()} AND state IN ('scheduled', 'ready', 'blocked') ORDER BY id".query_as<Entry>()? {
+        out.push(run_of(e).job<J>()?)
+    }
+    out
+}
+
+/// Runs the jobs that are due, and those they add, until none is left or `most` have run. Returns how many
+/// ran. It's for tests, and uses no other threads: Rails' `perform_enqueued_jobs`.
+pub fn work_off(most: u64 = 1000) -> u64 needs { Jobs, sql.Db, std.Log, std.sys.Clock } fails { sql.Error } {
+    let some_paused = !paused()?.is_empty()
+    let ran: u64 = 0
+    // Nobody waits long for a job's end to be noted here.
+    let stop = std.sync.Atomic.new<bool>(true)
+    while ran < most {
+        let _ = wake_scheduled()?
+        let got: Option<Entry> = claim("work_off", ["*"], some_paused)?
+        let .Some(entry) = got else { break }
+        run_entry(entry, stop)
+        ran += 1
+    }
+    ran
+}
+
+priv const USAGE: str = "  jobs                   run jobs, without serving requests\n  jobs:status            count the jobs in each queue\n  jobs:failed            list failed jobs, the last 50 first\n  jobs:retry ID|all      run a failed job again, or all of them\n  jobs:discard ID|all    delete a job, or all failed ones\n  jobs:pause QUEUE       take no more jobs from a queue\n  jobs:resume QUEUE      go on with it\n  jobs:repeats           list the repeating jobs\n"
+
+/// Runs a `jobs:` command and returns its exit code, or `.None` for any other.
+priv fn run_command(words: [str]) -> Option<u8> needs { Jobs, sql.Db, std.sys.Stdio } {
+    if words.is_empty() || !words[0].starts_with("jobs:") { return .None }
+    let word: str = if words.len() > 1 { words[1].clone() } else { "" }
+    try {
+        let text: Option<str> = command_text(words[0], word)?
+        match text {
+            .Some(t) => {
+                std.sys.Stdio.write_out(t)?
+                .Some(0)
+            },
+            .None => {
+                std.sys.Stdio.eprintln(USAGE)
+                .Some(2)
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => .Some(1),
+        e => {
+            std.sys.Stdio.eprintln("error: database: ${std.text.show(e)}")
+            .Some(1)
+        },
+    }
+}
+
+/// What the command prints, or `.None` when it isn't used like this.
+priv fn command_text(command: str, word: str) -> Option<str> needs { Jobs, sql.Db } fails { sql.Error } {
+    let number: Option<i64> = try std.num.parse_i64(word)
+    match command {
+        "jobs:status" => {
+            let out: str = ""
+            for c in counts()? { out.push("${c.queue}  ${c.state}  ${c.jobs}\n") }
+            for q in paused()? { out.push("$q  paused\n") }
+            .Some(if out.is_empty() { "no jobs\n" } else { out })
+        },
+        "jobs:failed" => {
+            let all: sql.Query = sql.Table.cols<Entry>()
+            let out: str = ""
+            for e in sql"SELECT $all FROM pulse_jobs WHERE state = 'failed' ORDER BY id DESC LIMIT 50".query_as<Entry>()? {
+                out.push("${e.id}  ${e.name}  ${e.args}  ${e.error}\n")
+            }
+            .Some(if out.is_empty() { "no failed jobs\n" } else { out })
+        },
+        "jobs:retry" | "jobs:discard" => {
+            let again = command == "jobs:retry"
+            if word == "all" {
+                let n = if again { retry_failed()? } else { discard_failed()? }
+                return .Some("$n job(s) ${if again { "will run again" } else { "deleted" }}\n")
+            }
+            let .Some(id) = number else { return .None }
+            let found = if again { retry(id)? } else { discard(id)? }
+            .Some(if !found { "no such job\n" } else if again { "job $id will run again\n" } else { "job $id deleted\n" })
+        },
+        "jobs:pause" | "jobs:resume" => {
+            if word.is_empty() { return .None }
+            if command == "jobs:pause" { pause(word)? } else { resume(word)? }
+            .Some("$word is ${command[5..command.len()]}d\n")
+        },
+        "jobs:repeats" => {
+            let out: str = ""
+            for r in Jobs.repeats() {
+                let name: str = match r.job {
+                    .Some(p) => "${p.name} ${p.args}",
+                    .None => "(its before_enqueue says no)",
+                }
+                let note: str = if r.times is .Bad(why) { "never: $why" } else { r.pattern.clone() }
+                out.push("$name  $note\n")
+            }
+            .Some(if out.is_empty() { "no repeating jobs\n" } else { out })
+        },
+        _ => .None,
+    }
+}

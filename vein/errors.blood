@@ -90,6 +90,7 @@ pub fn Errors.clear(mut e: Errors) { e.items.clear() }
 /// | `NotFound` | 404 |
 /// | `Conflict` | 409 |
 /// | `Invalid` | 422, with an `errors` object |
+/// | `Unavailable` | 503: something the app depends on doesn't answer |
 /// | `NoAction` | 500: a route names an action that no controller handles |
 @derive(Eq, Show)
 pub enum Error {
@@ -99,6 +100,7 @@ pub enum Error {
     NotFound { detail: str },
     Conflict { detail: str },
     Invalid { errors: Errors },
+    Unavailable { detail: str },
     NoAction { name: str },
 }
 
@@ -145,6 +147,7 @@ pub fn Error.to_response(e: Error) -> http.Response {
             detail: "Validation failed",
             errors: .Some(errors_object(errors)),
         }),
+        .Unavailable { detail } => problem(503, "Service Unavailable", detail).with_header("Retry-After", "1"),
         .NoAction { .. } => problem(500, "Internal Server Error", ""),
     }
 }
