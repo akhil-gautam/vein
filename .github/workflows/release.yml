@@ -73,6 +73,6 @@ jobs:
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
           # This version's section of the changelog.
           awk -v start="## $version " 'index($0, start) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md |
-            sed "s|](docs/|](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/|g" > notes.md
+            sed -E "s#\]\((docs|apps)/#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1/#g" > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no notes for $version"; exit 1; }
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Vein $version" --notes-file notes.md

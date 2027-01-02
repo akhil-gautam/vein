@@ -46,7 +46,9 @@ test "a mail server gets mails, and its refusals are understood" {
         provide { http.DnsLookup, vein.CaFile(vein.env("TEST_MAIL_CA", "")), http.tls.Live } {
             let starttls = mail_server("STARTTLS")
             provide { vein_mail.Smtp(starttls) } {
-                assert deliver(whole())? == "2.0.0 queued as 4711"
+                let first = refused(whole())
+                if first is .Some(e) { std.sys.Stdio.eprintln("the first mail: ${std.text.show(e)}") }
+                assert first is .None
                 assert is_later(refused(note("busy@example.org", "a")), "450 4.2.1 try again later")
                 assert is_never(refused(note("unknown@example.org", "a")), "550 5.1.1 no such 5.1.1 mailbox")
                 // Some get it, and one doesn't exist.

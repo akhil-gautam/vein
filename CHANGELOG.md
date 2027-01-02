@@ -2,7 +2,7 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
-## 0.4.0 - unreleased
+## 0.4.0 - 2027-01-03
 
 Mail: what Action Mailer does in Rails, and how mails look.
 

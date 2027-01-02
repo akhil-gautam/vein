@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_services import KEY_ID, SECRET, mac, sha  # noqa: E402
 
 USER, PASSWORD = "ada@shop.example", "p:w + ü"
-mails, problems, connections = [], [], {}
+mails, problems, connections, broken = [], [], {}, []
 
 
 class Session:
@@ -155,8 +155,8 @@ def serve(kind, context):
             def one():
                 try:
                     Session(sock, kind, context).run()
-                except (ssl.SSLError, ConnectionError, OSError):
-                    pass
+                except OSError as e:  # Some servers here are refused on purpose.
+                    broken.append(f"{kind}: {e!r}")
                 except Exception as e:  # noqa: BLE001
                     problems.append(f"{kind}: {e!r}")
                 finally:
@@ -376,8 +376,10 @@ def read_full(sender, to, raw):
     """The mail that `whole` in vein_pg/mail_tests.blood makes."""
     check("sender", sender == "shop@xn--bcher-kva.example")
     check(f"recipients {to}", to == ["ada@example.org", "bob@example.org", "boss@shop.example"])
-    check("bcc is secret", b"boss@shop.example" not in raw and b"bcc" not in raw.lower())
     m = message_from_bytes(raw, policy=default)
+    # Not only the letters "bcc": a random boundary can have those too.
+    contents = b"".join(p.get_payload(decode=True) or b"" for p in m.walk())
+    check("bcc is secret", b"boss" not in (raw + contents).lower() and not re.search(rb"(?im)^[a-z-]*bcc[ \t]*:", raw))
     check(f"defects {m.defects}", not m.defects and not any(p.defects for p in m.walk()))
     check(f"from {m['From']}", str(m["From"]) == '"Bücher & Söhne, GmbH" <shop@xn--bcher-kva.example>' or m["From"].addresses[0].display_name == "Bücher & Söhne, GmbH")
     check("to", m["To"].addresses[0].display_name == 'Ada "Countess" Lovelace' and m["Cc"].addresses[0].addr_spec == "bob@example.org")
@@ -452,6 +454,8 @@ cat > {folder}/sendmail.in
     print(f"mails: {len(mails)}, connections: {connections}, services: {services}")
     for p in problems:
         print("problem:", p)
+    if problems or done.returncode:
+        print("broken connections:", broken, ssl.OPENSSL_VERSION, sys.version)
     return done.returncode or (1 if problems else 0)
 
 
