@@ -1,0 +1,46 @@
+/// What the examples about jobs and files use: a user with files, and a few jobs.
+namespace vein_pg
+
+@derive(sql.Table, sql.Params, std.Json, Eq, Show)
+@sql.Table(name: "users")
+pub struct User {
+    pub id: i64,
+    pub name: str,
+    pub created_at: vein.DateTime,
+    pub updated_at: vein.DateTime,
+}
+
+impl vein.Model for User {
+    fn blank() -> User { User { id: 0, name: "", created_at: vein.DateTime.blank(), updated_at: vein.DateTime.blank() } }
+    fn assign(mut user: User, mut p: vein.Params) { p.set("name", mut user.name) }
+    fn validate(user: User, mut errors: vein.Errors) { errors.presence("name", user.name) }
+    fn before_destroy(user: User) -> vein.Effects { vein.Effects.of(vein_storage.gone(user)) }
+}
+
+impl vein_storage.HasFiles for User {
+    fn files() -> Vec<vein_storage.Slot> {
+        let thumb = vein_storage.Named { name: "thumb", transform: vein_storage.Transform { resize: .Fill { w: 100, h: 100 } } }
+        [vein_storage.one("avatar", variants: [thumb]), vein_storage.many("images"), vein_storage.one("video")]
+    }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Welcome { pub user_id: i64 }
+impl vein_pulse.Job for Welcome { fn name() -> str { "welcome" } }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Cleanup { }
+impl vein_pulse.Job for Cleanup { fn name() -> str { "cleanup" } }
+
+pub layer Work: vein_pulse.Jobs needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        match run.name {
+            "welcome" | "cleanup" => { },
+            "storage" => vein_storage.perform(mut run)?,
+            _ => fail run.unknown(),
+        }
+    }
+}
+
+/// A small picture, as the bytes of a PNG file.
+pub fn picture() -> Vec<u8> { image.png_encode(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 255] }) ?? [] }

@@ -401,6 +401,8 @@ pub enum Change {
     CreateEnum { name: str, values: Vec<str> },
     /// SQL for PostgreSQL only, with the SQL that undoes it.
     Postgres { up: Vec<str>, down: Option<Vec<str>> },
+    /// Changes for one of the two databases.
+    Only { dialect: sql.Dialect, of: Vec<Change> },
     /// Undoes other changes.
     Reverse { of: Vec<Change> },
     /// PostgreSQL: a table with something after its columns.
@@ -430,6 +432,10 @@ pub fn create_join_table(name: str, left: TableColumn, right: TableColumn) -> Ch
 
 /// Drops a table. Give its columns, so that undoing it can create it again, without its rows.
 pub fn drop_table(name: str, columns: [TableColumn]) -> Change { .DropTable { name: name.clone(), columns: [c.clone() for c in columns] } }
+
+/// Changes that only one database gets: `vein.only(.Sqlite, [vein.add_index(..)])`. Blood's SQLite, for one, never
+/// uses an index with a `where` to answer a query.
+pub fn only(dialect: sql.Dialect, changes: [Change]) -> Change { .Only { dialect, of: [c.clone() for c in changes] } }
 
 pub fn rename_table(from: str, to: str) -> Change { .RenameTable { from: from.clone(), to: to.clone() } }
 
@@ -712,6 +718,11 @@ priv fn change_up(c: Change, dialect: sql.Dialect) -> Vec<str> {
         } else { [] },
         .Postgres { up, .. } => if dialect == .Postgres { up.clone() } else { [] },
         .Sql { up, .. } => statements(up),
+        .Only { dialect: d, of } => {
+            let all: Vec<str> = []
+            if d == dialect { for x in of { for s in change_up(x, dialect) { all.push(s.clone()) } } }
+            all
+        },
         .WithOptions { of, options } => with_table_options(change_up(of[0], dialect), options, dialect),
         .Together { of } => {
             let all: Vec<str> = []
@@ -741,6 +752,10 @@ priv fn change_down(c: Change, dialect: sql.Dialect) -> Option<Vec<str>> {
         .Postgres { down, .. } => if dialect != .Postgres { [] } else {
             let .Some(list) = down else { return .None }
             list.clone()
+        },
+        .Only { dialect: d, of } => if d != dialect { [] } else {
+            let .Some(list) = undo_all(of, dialect) else { return .None }
+            list
         },
         .Sql { down, .. } => {
             let .Some(text) = down else { return .None }

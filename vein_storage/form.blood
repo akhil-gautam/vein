@@ -1,0 +1,210 @@
+/// Files in a request: an HTML form with files (`multipart/form-data`), or JSON with signed ids.
+namespace vein_storage
+
+/// A form, as a browser or `curl -F` sends it.
+pub struct Form { priv fields: Vec<(str, str)>, priv files: Vec<(str, File)> }
+
+/// How many parts a form may have.
+priv const MAX_PARTS: u64 = 1000
+
+/// Reads the form in the body. With `root`, a field called `user[name]` counts as `name`, as in Rails.
+///
+/// Fails with `Error.BadRequest` if it's broken, and with `Error.Invalid` if a file is larger than
+/// `Config.max_upload`. A request larger than `vein.Config.max_body` doesn't get here.
+pub fn form(c: vein.Ctx, root: str = "") -> Form needs { Settings } fails { vein.Error } {
+    let .Some(boundary) = boundary_of(c.request.header("Content-Type") ?? "") else {
+        fail vein.Error.BadRequest { detail: "The body must be multipart/form-data" }
+    }
+    let .Some(read) = parts(c.request.body_bytes(), boundary) else { fail vein.Error.BadRequest { detail: "The form in the body is broken" } }
+    let most = Settings.config().max_upload
+    let errors = vein.Errors.new()
+    let out = Form { fields: [], files: [] }
+    for p in read {
+        let name = inner(p.name, root)
+        match p.filename {
+            .Some(filename) => {
+                // What a browser sends for a file input that was left empty.
+                if filename.is_empty() && p.body.is_empty() { continue }
+                if p.body.len() > most { errors.add_kind(plain(name), "is larger than ${show_size(most)}", kind: "too_large", value: "$most") }
+                out.files.push((plain(name), File { filename: safe_name(filename), bytes: p.body.clone(), content_type: p.content_type.clone() }))
+            },
+            .None => {
+                let text: Option<str> = try std.bytes.to_str(p.body)
+                let .Some(value) = text else { fail vein.Error.BadRequest { detail: "The form in the body isn't UTF-8" } }
+                out.fields.push((name, value.clone()))
+            },
+        }
+    }
+    if !errors.is_empty() { fail vein.Error.Invalid { errors } }
+    out
+}
+
+/// The fields without files, for `vein.build` and `vein.assign`.
+pub fn Form.params(f: Form) -> vein.Params { vein.Params.of_fields(f.fields) }
+
+/// The file in the field `name`, if one was sent. Of several it's the last.
+pub fn Form.file(f: Form, name: str) -> Option<File> {
+    let all = f.files(name)
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+/// Every file in the field `name`, or `name[]`.
+pub fn Form.files(f: Form, name: str) -> Vec<File> { [x.1.clone() for x in f.files if x.0 == name] }
+
+/// What a client sent for a record with files.
+pub struct Input {
+    /// Everything but the files.
+    pub params: vein.Params,
+    /// For [[create]] and [[update]].
+    pub files: Vec<(str, Source)>,
+}
+
+/// Reads the fields and the files called `names` from a form or from JSON, where a file is the signed id
+/// of a direct upload and `null` deletes what was there. Nothing else is attached, whatever the client sends.
+///
+///     let input = vein_storage.input(c, ["avatar"], "user")?
+///     let user = vein_storage.create(vein.build<User>(mut input.params)?, input.files)?
+pub fn input(c: vein.Ctx, names: [str], root: str = "") -> Input needs { Settings } fails { vein.Error } {
+    let files: Vec<(str, Source)> = []
+    if boundary_of(c.request.header("Content-Type") ?? "") is .Some(_) {
+        let f = form(c, root)?
+        for name in names {
+            for x in f.files(name) { files.push((name.clone(), Source.File(x.clone()))) }
+            // A form may have a signed id in a hidden field.
+            for x in f.fields { if plain(x.0) == name && !x.1.is_empty() { files.push((name.clone(), Source.Signed(x.1.clone()))) } }
+        }
+        return Input { params: f.params(), files }
+    }
+    let p = c.params(root)?
+    for name in names {
+        if p.get<Option<str>>(name) is .Some(given) { if given is .None { files.push((name.clone(), Source.Nothing)) } }
+        if p.get<str>(name) is .Some(id) { if !id.is_empty() { files.push((name.clone(), Source.Signed(id))) } }
+        if p.get<Vec<str>>(name) is .Some(ids) { for id in ids { files.push((name.clone(), Source.Signed(id.clone()))) } }
+    }
+    Input { params: p, files }
+}
+
+/// A form as a request body, for tests: see [[form_request]].
+pub struct Upload { pub headers: str, pub bytes: Vec<u8> }
+
+/// Writes the form a browser would send, to test an upload:
+///
+///     let form = vein_storage.form_request([("user[name]", "Ada")], [("user[avatar]", file)])
+///     let res = vein.request(.Post, "/users", headers: form.headers, bytes: form.bytes)
+pub fn form_request(fields: [(str, str)], files: [(str, File)]) -> Upload {
+    let mark = "vein-5dc4f8a1e2b7"
+    let bytes: Vec<u8> = []
+    for f in fields { append(mut bytes, "--$mark\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n") }
+    for f in files {
+        let kind: str = if f.1.content_type.is_empty() { OCTETS.clone() } else { f.1.content_type.clone() }
+        append(mut bytes, "--$mark\r\nContent-Disposition: form-data; name=\"${f.0}\"; filename=\"${f.1.filename.replace("\"", "%22")}\"\r\nContent-Type: $kind\r\n\r\n")
+        bytes.push_bytes(f.1.bytes)
+        append(mut bytes, "\r\n")
+    }
+    append(mut bytes, "--$mark--\r\n")
+    Upload { headers: "Content-Type: multipart/form-data; boundary=$mark", bytes }
+}
+
+priv fn append(mut out: Vec<u8>, text: str) { out.push_bytes(std.bytes.of_str(text)) }
+
+/// `user[avatar]` as `avatar`, and `user[images][]` as `images[]`.
+priv fn inner(name: str, root: str) -> str {
+    if root.is_empty() || !name.starts_with("$root[") { return name.clone() }
+    let rest: str = name[root.len() + 1..name.len()].clone()
+    let end: Option<u64> = try rest.find("]")
+    if end is .Some(at) { "${rest[0..at]}${rest[at + 1..rest.len()]}" } else { rest }
+}
+
+priv fn plain(name: str) -> str { if name.ends_with("[]") { name[0..name.len() - 2].clone() } else { name.clone() } }
+
+priv struct FormPart { name: str, filename: Option<str>, content_type: str, body: Vec<u8> }
+
+priv fn boundary_of(header: str) -> Option<str> {
+    if media_type(header) != "multipart/form-data" { return .None }
+    let found = parameter(header, "boundary")
+    match found { .Some(b) if !b.is_empty() && b.len() <= 70 => .Some(b), _ => .None }
+}
+
+/// The parameter `wanted` of a header such as `form-data; name="a"; filename="b.png"`.
+priv fn parameter(header: str, wanted: str) -> Option<str> {
+    let bytes = std.bytes.of_str(header)
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] != ';' { at += 1 }
+    while at < bytes.len() {
+        at += 1
+        while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+        let from = at
+        while at < bytes.len() && bytes[at] != '=' && bytes[at] != ';' { at += 1 }
+        let name: str = header[from..at].trim().lower()
+        if at >= bytes.len() || bytes[at] == ';' { continue }
+        at += 1
+        let value: Vec<u8> = []
+        if at < bytes.len() && bytes[at] == '"' {
+            at += 1
+            while at < bytes.len() && bytes[at] != '"' {
+                // Browsers write a quote as %22 and leave a backslash alone; curl puts one before a quote.
+                if bytes[at] == 92 && at + 1 < bytes.len() && (bytes[at + 1] == '"' || bytes[at + 1] == 92) { at += 1 }
+                value.push(bytes[at])
+                at += 1
+            }
+            while at < bytes.len() && bytes[at] != ';' { at += 1 }
+        } else {
+            while at < bytes.len() && bytes[at] != ';' { value.push(bytes[at]); at += 1 }
+        }
+        if name == wanted {
+            let text: Option<str> = try std.bytes.to_str(value)
+            return match text { .Some(t) => .Some(t.trim().replace("%22", "\"").clone()), .None => .None }
+        }
+    }
+    .None
+}
+
+/// The parts between the boundaries, or `.None` if the body isn't a complete form.
+priv fn parts(body: [u8], boundary: str) -> Option<Vec<FormPart>> {
+    let mark: Vec<u8> = [b for b in std.bytes.of_str("\r\n--$boundary")]
+    let out: Vec<FormPart> = []
+    // The first boundary has no line before it.
+    if !starts_at(body, 0, mark.slice(2, mark.len())) { return .None }
+    let at = mark.len() - 2
+    loop {
+        if starts_at(body, at, b"--") { return .Some(out) }
+        while at < body.len() && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if !starts_at(body, at, b"\r\n") || out.len() >= MAX_PARTS { return .None }
+        at += 2
+        let part = FormPart { name: "", filename: .None, content_type: "", body: [] }
+        loop {
+            let end = std.bytes.find(body, at, body.len(), b"\r\n")
+            if end >= body.len() || end - at > 8192 { return .None }
+            if end == at { at += 2; break }
+            let text: Option<str> = try std.bytes.to_str(body[at..end])
+            let .Some(line) = text else { return .None }
+            let low: str = line.lower()
+            if low.starts_with("content-disposition:") {
+                part.name = parameter(line, "name") ?? ""
+                part.filename = parameter(line, "filename")
+            }
+            if low.starts_with("content-type:") { part.content_type = line[13..line.len()].trim().clone() }
+            at = end + 2
+        }
+        let end = std.bytes.find(body, at, body.len(), mark)
+        if end >= body.len() || part.name.is_empty() { return .None }
+        part.body = body[at..end].to_vec()
+        out.push(part)
+        at = end + mark.len()
+    }
+}
+
+test "forms" {
+    let body = "--X\r\nContent-Disposition: form-data; name=\"user[name]\"\r\n\r\nAda\r\n--X\r\ncontent-disposition: form-data; name=\"user[images][]\"; filename=\"a \\\"b\\\";.txt\"\r\nContent-Type: text/plain\r\n\r\none\r\n--two\r\n--X--\r\n"
+    let .Some(all) = parts(std.bytes.of_str(body), "X") else { assert false; return }
+    assert all.len() == 2
+    assert inner(all[0].name, "user") == "name" && std.bytes.to_str(all[0].body)? == "Ada" && all[0].filename is .None
+    assert inner(all[1].name, "user") == "images[]" && all[1].filename == .Some("a \"b\";.txt") && all[1].content_type == "text/plain"
+    assert std.bytes.to_str(all[1].body)? == "one\r\n--two"
+    for bad in ["", "--X", "--X\r\n", "--X\r\n\r\n", "--Y--", "--X\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nno end", "--X\r\nContent-Disposition: form-data\r\n\r\nx\r\n--X--"] {
+        assert parts(std.bytes.of_str(bad), "X") is .None
+    }
+    assert boundary_of("multipart/form-data; boundary=\"a b\"") == .Some("a b")
+    assert boundary_of("multipart/form-data; charset=utf-8; boundary=abc") == .Some("abc")
+    assert boundary_of("application/json; boundary=abc") is .None
+}

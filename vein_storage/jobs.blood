@@ -1,0 +1,168 @@
+/// What happens in the background, through Pulse.
+namespace vein_storage
+
+/// The one kind of job this package has, in the queue `storage`. The app hands it on in its `vein_pulse.Jobs`:
+///
+///     "storage" => vein_storage.perform(mut run)?,
+@derive(std.Json, Eq, Show)
+pub struct Work {
+    priv task: str,
+    priv blob_id: i64 = 0,
+    priv service: str = "",
+    priv key: str = "",
+    @std.Json(omit_empty: true) priv transform: Option<Transform> = .None,
+}
+
+impl vein_pulse.Job for Work {
+    fn name() -> str { "storage" }
+    fn settings(w: Work) -> vein_pulse.Settings {
+        // One of each at a time: two that make the same variant would only waste work.
+        let key = "storage ${w.task} ${w.blob_id}${if w.transform is .Some(t) { digest(t) } else { "" }}"
+        vein_pulse.Settings {
+            queue: "storage", attempts: 10, wait: .Growing,
+            limit: if w.task == "variant" || w.task == "sweep" { .Some(vein_pulse.Limit { key }) } else { .None },
+        }
+    }
+}
+
+priv fn enqueue(w: Work) needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = vein_pulse.later(w)? }
+
+/// Does one job of this package.
+pub fn perform(mut run: vein_pulse.Run) needs { Files, Programs, Settings, std.sys.Fs, sql.Db, std.sys.Clock } fails { vein_pulse.Failure, vein.Error, sql.Error } {
+    let w = run.job<Work>()?
+    match w.task {
+        "remove" => {
+            // A key of the app's own may be in use again.
+            if vein.from<Blob>().where_eq("service", w.service).where_eq("key", w.key).exists()? { return }
+            Files.remove(w.service, w.key) catch { p => fail p.to_error() }
+        },
+        "purge" => purge_id(w.blob_id)?,
+        "gone" => purge_gone()?,
+        "sweep" => sweep()?,
+        _ => {
+            // Deleted in the meantime, so there's nothing left to do.
+            let .Some(b) = vein.find_by<Blob, i64>("id", w.blob_id)? else { return }
+            match w.task {
+                "analyze" => { let _ = analyze(b)? },
+                "mirror" => mirror(b)?,
+                // A file that can't be shown as an image just has no variants.
+                "variant" => if w.transform is .Some(t) && (is_representable(b.content_type) || Programs.previews(b.content_type)) { let _ = variant(b, t)? },
+                other => fail vein_pulse.Failure.Stop { why: "no storage job is called $other" },
+            }
+        },
+    }
+}
+
+/// Deletes what nobody needs: uploads that weren't attached within two days, and the files of deleted
+/// records. Once a day is enough:
+///
+///     fn repeats() -> Vec<vein_pulse.Repeat> { [vein_pulse.every(86_400, vein_storage.sweeping())] }
+pub fn sweeping() -> Work { Work { task: "sweep" } }
+
+/// Does now what [[sweeping]] does.
+pub fn sweep(older_than_seconds: i64 = 172_800) needs { Files, Settings, sql.Db, std.sys.Clock } fails { sql.Error } {
+    purge_gone()?
+    let before = vein.DateTime.now().plus(-older_than_seconds)
+    let last: i64 = 0
+    loop {
+        // By id, so a file that can't be deleted now doesn't come up again and again.
+        let some = vein.from<Blob>()
+            .where(sql"storage_blobs.id > $last AND storage_blobs.created_at < $before AND NOT storage_blobs.kept")
+            .where(sql"NOT EXISTS (SELECT 1 FROM storage_attachments WHERE storage_attachments.blob_id = storage_blobs.id)")
+            .where(sql"NOT EXISTS (SELECT 1 FROM storage_variants WHERE storage_variants.image_id = storage_blobs.id)")
+            .order("id").limit(500).all()?
+        if some.is_empty() { return }
+        for b in some {
+            last = b.id
+            purge_id(b.id)?
+        }
+    }
+}
+
+/// The files whose record was destroyed: see [[gone]].
+priv fn purge_gone() needs { Files, Settings, sql.Db, std.sys.Clock } fails { sql.Error } {
+    loop {
+        let some = vein.from<Attachment>().where_eq("record_type", "").order("id").limit(500).all()?
+        if some.is_empty() { return }
+        for a in some {
+            let _ = sql"DELETE FROM storage_attachments WHERE id = ${a.id}".exec()?
+            purge_id(a.blob_id)?
+        }
+    }
+}
+
+priv fn purge_soon(ids: [i64]) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = vein_pulse.later_all([Work { task: "purge", blob_id: id } for id in ids])?
+}
+
+/// Where a file is.
+@derive(sql.Row, Eq, Show)
+priv struct Place { id: i64, service: str, key: str }
+@derive(sql.Row, Copy)
+priv struct Image { image_id: i64 }
+
+/// Deletes a blob and its variants: the rows first, and then the files. A file without a row is found by
+/// nobody, so a job that deletes it is stored along with that. It has nothing left to do if all goes well.
+priv fn purge_id(id: i64) needs { Files, Settings, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let left: Vec<(Place, Option<i64>)> = drop_rows(id) catch {
+        // Attached since we looked.
+        sql.Error.ForeignKeyViolation => return,
+        e => fail e,
+    }
+    for l in left {
+        let gone: bool = try {
+            Files.remove(l.0.service, l.0.key)?
+            true
+        } catch { p => { let _ = p.to_error(); false } }
+        if gone && l.1 is .Some(job) { let _ = vein_pulse.discard(job)? }
+    }
+}
+
+priv fn drop_rows(id: i64) -> Vec<(Place, Option<i64>)> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let places: Vec<Place> = []
+            // A variant can have variants of its own. What is attached to a record stays.
+            let ids: Vec<i64> = [id]
+            let at: u64 = 0
+            while at < ids.len() {
+                let this = ids[at]
+                at += 1
+                if vein.from<Attachment>().where_eq("blob_id", this).exists()? { continue }
+                for p in sql"SELECT id, service, key FROM storage_blobs WHERE id = $this".query_as<Place>()? { places.push(p.clone()) }
+                for v in sql"SELECT image_id FROM storage_variants WHERE blob_id = $this ORDER BY id".query_as<Image>()? {
+                    if !ids.contains(v.image_id) { ids.push(v.image_id) }
+                }
+            }
+            for p in places { let _ = sql"DELETE FROM storage_variants WHERE blob_id = ${p.id} OR image_id = ${p.id}".exec()? }
+            let left: Vec<(Place, Option<i64>)> = []
+            for p in places {
+                let _ = sql"DELETE FROM storage_blobs WHERE id = ${p.id}".exec()?
+                let job = vein_pulse.later(Work { task: "remove", service: p.service.clone(), key: p.key.clone() }, after: 60)?
+                left.push((p.clone(), job))
+            }
+            left
+        }
+    }?
+}
+
+/// Copies the file to the services that should have it too, after a client sent it to the first one only.
+priv fn mirror(b: Blob) needs { Files, Settings } fails { vein.Error } {
+    try {
+        for service in Files.copies(b.service) {
+            if !Files.exists(service, b.key)? { Files.put(service, b.key, Files.get(b.service, b.key, .None)?, about(b, Settings.config()))? }
+        }
+    } catch { p => fail p.to_error() }
+}
+
+/// Queues a copy of every file of `service`, a [[Mirror]], to the mirrors that don't have it. Returns how many
+/// files it looks at.
+pub fn mirror_all(service: str) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (last, count): (i64, u64) = (0, 0)
+    loop {
+        let some = vein.from<Blob>().where_eq("service", service).where(sql"storage_blobs.id > $last").order("id").limit(500).all()?
+        if some.is_empty() { return count }
+        last = some[some.len() - 1].id
+        count += vein_pulse.later_all([Work { task: "mirror", blob_id: b.id } for b in some])?
+    }
+}

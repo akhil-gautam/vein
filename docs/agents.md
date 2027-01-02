@@ -1,6 +1,6 @@
 # Vein reference for AI agents
 
-The API of Vein 0.2.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
+The API of Vein 0.3.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
 
 Blood is a new language and Vein a new framework. Your training data probably has neither, so don't fill gaps from Rust, Ruby or Rails. If something isn't here, look it up:
 
@@ -12,7 +12,7 @@ blood map 'vein.*' --sig       # every signature
 
 ## Working loop
 
-1. Generate first: `vein g scaffold|model|controller|migration`. It keeps routes, dispatch and migrations in step.
+1. Generate first: `vein g scaffold|model|controller|job|storage|migration`. It keeps routes, dispatch and migrations in step.
 2. Edit the generated files.
 3. `blood check`, then `blood test`, then `blood lint`. Fix the first error first: later ones are often caused by it.
 4. For a live check: `blood run APP.main -- db:migrate`, then `PORT=4000 blood run APP.main` in the background, `curl`, and stop it. A running server doesn't reload code.
@@ -32,6 +32,9 @@ In the examples, the app is `blog`. Its namespace is the package name.
 | `controllers/posts.blood` | `blog.posts` | `fn call(c: vein.Ctx)`, one function per action |
 | `db/migrations.blood` | `blog` | `fn migrations() -> Vec<vein.Migration>` |
 | `tests/posts_tests.blood` | `blog.posts` | request tests |
+| `tests/fakes.blood` | `blog` | `bundle Fakes`: the clock, log and so on for tests |
+| `jobs.blood`, `jobs/NAME.blood` | `blog` | with jobs: `layer Work: vein_pulse.Jobs`, one struct and function per job |
+| `storage.blood` | `blog` | with files: `fn storage() -> vein_storage.Config` |
 
 There are no imports. Use full names from other namespaces: `blog.Post`, `vein.find`, `http.Response`.
 
@@ -42,12 +45,14 @@ vein new APP [--postgres]
 vein g scaffold NAME [FIELD ...] [--uuid]    model, migration, controller, routes, dispatch, test
 vein g model NAME [FIELD ...] [--uuid]       model, migration
 vein g controller NAME [ACTION ...]          controller with GET /NAME/ACTION routes
+vein g job NAME [FIELD ...]                  background job, test; the first also adds Pulse
+vein g storage                               file storage; a field of type attachment does it too
 vein g migration add_X_to_TABLE FIELD ...    add columns; also remove_X_from_TABLE
 vein g migration NAME "SQL" ["UNDO SQL"]
 vein version
 
 FIELD is name:type
-types:   str int float decimal bool date time datetime uuid json binary enum(draft,live) references
+types:   str int float decimal bool date time datetime uuid json binary enum(draft,live) references attachment attachments
 after:   ? optional, [] array: 'subtitle:str?' 'tags:str[]'
 options: email:str:unique sku:str:index
 
@@ -56,7 +61,9 @@ blood run APP.main -- db:migrate [VERSION]|db:rollback [STEPS]|db:redo [STEPS]|d
 blood run APP.main -- db:prepare|db:seed|db:status|db:version|db:schema|db:dump [FILE]|db:load FILE
 ```
 
-`references` adds `NAME_id` with a foreign key to the plural table, which an earlier migration must create, and the association function. Quote fields that contain `?`, `[]` or `()`. The generators insert above the comments `// vein:routes`, `// vein:controllers` and `// vein:migrations`: keep them.
+After the first job or file: `blood pkg lock`, then `db:migrate`. `blood run APP.main -- jobs|jobs:status|jobs:failed|jobs:retry ID|jobs:discard ID|jobs:pause QUEUE|jobs:resume QUEUE|jobs:repeats`.
+
+`references` adds `NAME_id` with a foreign key to the plural table, which an earlier migration must create, and the association function. Quote fields that contain `?`, `[]` or `()`. The generators insert above the comments that start with `// vein:`: keep them.
 
 ## Routes
 
@@ -355,7 +362,7 @@ vein.migration(20270101000000, "create_posts", [
 
 - **Types:** `.Text .Varchar(n) .Int .Int4 .Int2 .Float .Decimal{..} .Bool .Date .Time .DateTime .Interval .Uuid .Json .Binary .Named("inet")`, `vein.array_of(.Text)`.
 - **Columns** are `NOT NULL` unless `.optional()`. Also `.generated(sql) .comment(text) .collate(name)`.
-- **Changes:** `add_column(table, column)`, `drop_column(table, column)`, `rename_column(table, from, to)`, `change_type(table, column, from, to, using)`, `change_default(table, column, from: "0", to: "1")`, `require_column`, `release_column`, `rename_table`, `drop_table(name, columns)`, `add_index`, `drop_index`, `add_foreign_key(vein.foreign_key(table, column, to))`, `add_check(table, name, sql)`, `add_unique(table, name, columns)`, `add_exclusion(table, name, clash: "..")`, `create_enum(name, values)`, `add_enum_value`, `create_view(name, sql)`, `create_materialized_view`, `enable_extension(name)`, `create_join_table(name, references, references)`, `create_table_keyed(name, key, columns)`, `execute(up, down)`, `execute_postgres(up, down)`. All start with `vein.`.
+- **Changes:** `add_column(table, column)`, `drop_column(table, column)`, `rename_column(table, from, to)`, `change_type(table, column, from, to, using)`, `change_default(table, column, from: "0", to: "1")`, `require_column`, `release_column`, `rename_table`, `drop_table(name, columns)`, `add_index`, `drop_index`, `add_foreign_key(vein.foreign_key(table, column, to))`, `add_check(table, name, sql)`, `add_unique(table, name, columns)`, `add_exclusion(table, name, clash: "..")`, `create_enum(name, values)`, `add_enum_value`, `create_view(name, sql)`, `create_materialized_view`, `enable_extension(name)`, `create_join_table(name, references, references)`, `create_table_keyed(name, key, columns)`, `execute(up, down)`, `execute_postgres(up, down)`, `only(.Sqlite, [changes])` for one of the two databases. All start with `vein.`.
 - **An index:** `vein.index(table, columns).unique().named(n).using("gin").where(sql).include(columns).concurrently()`. `concurrently` needs `vein.migration(..).without_transaction()`.
 
 Oldest first. Changes undo themselves. Index every column you filter or sort by. Never edit a migration that has run: `db:migrate` then stops. A new column takes five steps: migration, struct field, `blank`, `assign` if clients may set it, `validate` if it has rules.
@@ -372,6 +379,7 @@ Stop an action with `fail`:
 | `NotFound { detail: "..." }` | 404 |
 | `Conflict { detail: "..." }` | 409 |
 | `Invalid { errors }` (a `vein.Errors`) | 422 |
+| `Unavailable { detail: "..." }` | 503 |
 
 Automatic: a `unique()` rule 422, a unique index or foreign key 409, other constraint 422, database busy or unreachable 503, other database error 500 with the cause only in the log. Bodies are `application/problem+json`: `{"status","title","detail","errors"?}`. The client sees `detail`.
 
@@ -394,7 +402,7 @@ pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
 }
 ```
 
-`main` provides `std.sys.Host` and `std.tasks.PoolTasks`, then, in order: `vein.Log(.{})`, `sql.sqlite.Open(path, readers: vein.workers())` (or `vein.PatientNet, sql.pg.Open(pool)`), `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
+`main` provides `std.sys.Host` and `std.tasks.PoolTasks`, then, in order: `vein.Log(.{})`, `sql.sqlite.Open(path, readers: vein.workers())` (or `vein.PatientNet, sql.pg.Open(pool)`), the file layers if any, `vein.Extension.None` (required), `Work, vein_pulse.Workers(..)` if it has jobs, `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
 
 - Middleware goes after `vein.Rack`, and the last one listed sees a request first: `vein.Cors(move cors)`, `vein.RequestLog`.
 - Settings: `vein.env("NAME", "default")` in `main`, passed as a layer parameter: `pub layer App(admin_token: str): vein.Application ...`, provided as `App(admin_token)`.
@@ -413,11 +421,87 @@ pub layer NoStore: http.App needs { http.App } {
 }
 ```
 
+## Background jobs
+
+Package `vein_pulse`. Add it with `vein g job send_welcome user_id:int`. Jobs are rows in the app's database, and the server's processes run them.
+
+```blood
+@derive(std.Json)
+pub struct SendWelcome { pub user_id: i64 }
+
+impl vein_pulse.Job for SendWelcome {
+    fn name() -> str { "send_welcome" }
+    fn settings(_job: SendWelcome) -> vein_pulse.Settings { vein_pulse.Settings { attempts: 5, wait: .Growing } }
+}
+
+priv fn send_welcome(run: vein_pulse.Run) needs { sql.Db, std.sys.Clock } fails { vein_pulse.Failure, vein.Error, sql.Error } {
+    let job = run.job<SendWelcome>()?
+}
+```
+
+- In `Work.perform`: `"send_welcome" => send_welcome(run)?,`. Repeating, in `Work.repeats`: `[vein_pulse.cron("30 9 * * mon-fri", Cleanup {}), vein_pulse.every(300, Refresh {})]`, in UTC.
+- Start: `vein_pulse.later(job)?` returns `Option<i64>`, so write `let _ =`. Options: `after: 3600`, `at: .Some(time)`, `queue: "mail"`, `priority: .Some(-5)`. Many: `later_all(jobs)?`. Here and now: `vein_pulse.now(job)?`.
+- In a model's callback: `vein.Effects.of(vein_pulse.queries(SendWelcome { user_id: user.id }))`.
+- `Settings`: `queue: "default"`, `priority: 0` (lowest first), `attempts: 1`, `wait: .Seconds(3)` or `.Growing`, `limit: .Some(vein_pulse.Limit { key: "import 7", to: 1, otherwise: .Wait })` or `.Drop`.
+- Fail with `vein_pulse.again("why")` to try again, or `vein_pulse.Failure.Stop { why }` (failed at once), `.Discard { why }` (deleted), `.Retry { why, attempts, seconds }`. Any other failure counts one attempt.
+- List pools in `Workers(.{ pools })`? Then `pool.max_size += vein_pulse.connections(pools)`.
+- A job can run twice after a crash: make the second time harmless. Long ones: `run.step("import") { mut step => ... step.cursor() ... step.advance("$id")? }?`, with `mut run`.
+- Tests: provide `blog.Work`, then `vein_pulse.work_off()?` runs what is due and returns how many; `vein_pulse.waiting<SendWelcome>()?`.
+- `vein_pulse.counts()?`, `retry(id)?`, `retry_failed()?`, `discard(id)?`, `discard_failed()?`, `pause(queue)?`, `resume(queue)?`. Rows: `vein.from<vein_pulse.Entry>()`.
+
+## Files
+
+Package `vein_storage`. Add it with `vein g scaffold user name:str avatar:attachment images:attachments`, or `vein g storage`.
+
+```blood
+impl vein_storage.HasFiles for User {
+    fn files() -> Vec<vein_storage.Slot> {
+        [
+            vein_storage.one("avatar", types: ["image/*"], max_size: .Some(5_000_000), variants: [
+                vein_storage.Named { name: "thumb", transform: vein_storage.Transform { resize: .Fill { w: 100, h: 100 } }, ahead: true },
+            ]),
+            vein_storage.many("images", max_files: .Some(20), service: "amazon"),
+        ]
+    }
+}
+// and in impl vein.Model for User, or its files stay when it's deleted:
+fn before_destroy(user: User) -> vein.Effects { vein.Effects.of(vein_storage.gone(user)) }
+```
+
+```blood
+let input = vein_storage.input(c, ["avatar", "images"], "user")?                       // a form with files, or JSON with signed ids
+let user = vein_storage.create(vein.build<blog.User>(mut input.params)?, input.files)?
+let user = vein_storage.update(before, after, input.files)?                            // replaces a one, adds to a many; null deletes
+c.created(vein_storage.json(user)?, user.id)                                           // the record plus links
+let found = c.page_of(rows)?
+found.render(vein_storage.json_all(found.items)?)
+
+vein_storage.attach(user, "avatar", vein_storage.file("me.png", bytes))?   // returns a Blob; also attach_all, replace
+vein_storage.attached(user, "avatar")?      // Option<Blob>; all_attached, is_attached
+vein_storage.load(users, "avatar")?         // then .one(user)? or .of(user)?: no N+1
+vein_storage.url(user, "avatar")?           // Option<str>; options: transform: .Some(t), download: true, proxy: .Some(true), seconds: 60
+vein_storage.named<blog.User>("avatar", "thumb")?   // the Transform
+vein_storage.having(rows, "avatar"); vein_storage.lacking(rows, "avatar"); vein_storage.having_file(rows, "avatar", sql"storage_blobs.byte_size > 1000")
+vein_storage.purge_later(user, "avatar")?   // or purge, or detach, which keeps the files; a third argument .Some(blob) for just one
+vein_storage.send(c, blob, download: true)? // answer with the file, after your own login check
+vein_storage.direct_upload(c)?              // answer with an address the client sends a large file to
+blob.url(); blob.signed_id(); blob.download()?; blob.download_part(0, 100)?; blob.open { path => .. }?; blob.meta(); blob.purge()?
+vein_storage.variant(blob, transform)?      // makes it now, and returns its Blob
+```
+
+- `Transform` fields: `crop`, `resize` (`.Keep`, `.Limit`, `.Fit`, `.Fill`, `.Pad`, `.Cover`, each `{ w, h }`), `rotate`, `flip`, `grayscale`, `format` (`.Same`, `.Jpeg`, `.Png`, `.Webp`, `.Gif`), `quality`, `background`.
+- Everyone who has a link can open it. For private files, use `send` in a controller, or `seconds`.
+- Don't draw `vein_storage.draw(mut r, direct: true)` unless anyone may upload.
+- Services are layers in `main.blood`, stacked on `vein_storage.Files.None`: `Disk(name, folder)`, `S3(name, bucket)`, `Gcs(name, bucket)`, `Mirror(name, primary, mirrors)`. See [storage.md](storage.md#where-files-are-kept) for what S3 needs in `package.blood`.
+- Uploads are limited by `max_upload` in `storage.blood`. `main.blood` must pass `max_body: vein_storage.body_limit(storage().max_upload)` to `vein.run`.
+- A function that attaches or reads files needs `vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock`. One that calls `variant` also needs `vein_storage.Programs, std.sys.Fs`.
+- Tests: `let form = vein_storage.form_request([("user[name]", "Ada")], [("user[avatar]", vein_storage.file("a.png", bytes))])`, then `vein.request(.Post, "/users", headers: form.headers, bytes: form.bytes)`.
+
 ## Tests
 
 ```blood
 test "posts can be created" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
+    provide { blog.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let res = vein.request(.Post, "/posts", body: r#"{"title":"Hi"}"#, headers: "Authorization: Bearer x")
         assert res.status == 201
         assert res.header("Location") == .Some("/posts/1")
@@ -428,7 +512,7 @@ test "posts can be created" {
 }
 ```
 
-Every layer in that `provide` list is needed, in that order. Each test gets its own database. For many records: `vein.load_fixtures(r#"{"posts": {"hi": {"title": "Hi"}}}"#)?`, whose ids are `vein.fixture_id("hi")`.
+Every layer in that `provide` list is needed, in that order. With jobs or files, add `blog.Work` after the database. Each test gets its own database. For many records: `vein.load_fixtures(r#"{"posts": {"hi": {"title": "Hi"}}}"#)?`, whose ids are `vein.fixture_id("hi")`.
 
 ## Blood, for people who know other languages
 
@@ -450,4 +534,4 @@ Every layer in that `provide` list is needed, in that order. Each test gets its 
 
 ## What Vein doesn't have
 
-HTML, forms, sessions, cookies, file uploads, background jobs, mailers, a console, code reloading, and TLS for clients. Don't invent an API for these. Say that it's missing, or write it in plain Blood.
+HTML, sessions, cookies, mailers, a console, code reloading, and TLS for clients. Don't invent an API for these. Say that it's missing, or write it in plain Blood.

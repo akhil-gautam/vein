@@ -1,0 +1,9 @@
+/// The route table. `blood run album.main -- routes` prints it.
+namespace album
+
+pub fn draw(mut r: vein.Routes) {
+    vein_storage.draw(mut r)
+    r.get("/photos/{id}/original", "photos#original")
+    r.resources("photos")
+    // vein:routes
+}

@@ -1,0 +1,128 @@
+/// The size of HEIC and AVIF images, from the boxes they're made of (ISO 23008-12).
+///
+/// Phones cut a photo into tiles. What reads only the first tile reports that as the image, so the size has
+/// to come from the file itself.
+namespace vein_storage
+
+/// A box: its kind, and where its content begins and ends.
+@derive(Copy)
+priv struct HeifBox { kind: u64, from: u64, to: u64 }
+
+priv const META: u64 = 0x6d657461
+priv const PRIMARY: u64 = 0x7069746d
+priv const PROPERTIES: u64 = 0x69707270
+priv const CONTAINER: u64 = 0x6970636f
+priv const ASSOCIATIONS: u64 = 0x69706d61
+priv const EXTENT: u64 = 0x69737065
+priv const ROTATION: u64 = 0x69726f74
+priv const APERTURE: u64 = 0x636c6170
+
+@derive(Copy)
+priv struct HeifSize {
+    w: u64,
+    h: u64,
+    /// The file cuts something off its edges, so what's shown is smaller.
+    cut: bool,
+}
+
+/// The number in `count` bytes, or `.None` past the end.
+priv fn sized_int(b: [u8], at: u64, count: u64) -> Option<u64> {
+    if at > b.len() || count > b.len() - at { return .None }
+    let n: u64 = 0
+    for i in 0..count { n = n * 256 + b[at + i].to_u64() }
+    .Some(n)
+}
+
+/// The boxes between `from` and `to`. One that goes on after `to` is cut there.
+priv fn boxes(b: [u8], from: u64, to: u64) -> Vec<HeifBox> {
+    let out: Vec<HeifBox> = []
+    let at = from
+    while at < to && to - at >= 8 {
+        let size = sized_int(b, at, 4) ?? 0
+        let kind = sized_int(b, at + 4, 4) ?? 0
+        let head: u64 = 8
+        if size == 1 {
+            // 8 bytes of size. None that we look into is that long.
+            head = 16
+            if to - at < 16 || b[at + 8] != 0 { break }
+            size = sized_int(b, at + 8, 8) ?? 0
+        }
+        if size == 0 || size > to - at { size = to - at }
+        if size < head { break }
+        out.push(HeifBox { kind, from: at + head, to: at + size })
+        at += size
+    }
+    out
+}
+
+priv fn box_of(all: [HeifBox], kind: u64) -> Option<HeifBox> {
+    for p in all { if p.kind == kind { return .Some(p) } }
+    .None
+}
+
+/// Width and height as the image is shown, or `.None` if `b` doesn't say. `b` may be only the beginning of
+/// the file.
+priv fn heif_size(b: [u8]) -> Option<HeifSize> {
+    let .Some(meta) = box_of(boxes(b, 0, b.len()), META) else { return .None }
+    if meta.to - meta.from < 4 { return .None }
+    let inside = boxes(b, meta.from + 4, meta.to)
+    let .Some(primary) = box_of(inside, PRIMARY) else { return .None }
+    let wide: u64 = if (sized_int(b, primary.from, 1) ?? 0) == 0 { 2 } else { 4 }
+    let .Some(shown) = sized_int(b, primary.from + 4, wide) else { return .None }
+    let .Some(properties) = box_of(inside, PROPERTIES) else { return .None }
+    let within = boxes(b, properties.from, properties.to)
+    let .Some(container) = box_of(within, CONTAINER) else { return .None }
+    let known = boxes(b, container.from, container.to)
+    let (w, h, turns, cut): (u64, u64, u64, bool) = (0, 0, 0, false)
+    for list in within {
+        if list.kind != ASSOCIATIONS { continue }
+        for i in associated(b, list, shown) {
+            if i == 0 || i > known.len() { continue }
+            let p = known[i - 1]
+            if p.kind == EXTENT { w = sized_int(b, p.from + 4, 4) ?? 0; h = sized_int(b, p.from + 8, 4) ?? 0 }
+            if p.kind == ROTATION { turns += (sized_int(b, p.from, 1) ?? 0) % 4 }
+            if p.kind == APERTURE { cut = true }
+        }
+    }
+    if w == 0 || h == 0 { return .None }
+    .Some(if turns % 2 == 1 { HeifSize { w: h, h: w, cut } } else { HeifSize { w, h, cut } })
+}
+
+/// The properties of the image `id`, counted from 1.
+priv fn associated(b: [u8], list: HeifBox, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wide: u64 = if (sized_int(b, list.from, 1) ?? 0) == 0 { 2 } else { 4 }
+    let long = (sized_int(b, list.from + 3, 1) ?? 0) % 2 == 1
+    let at = list.from + 8
+    while at < list.to {
+        let .Some(item) = sized_int(b, at, wide) else { break }
+        let .Some(count) = sized_int(b, at + wide, 1) else { break }
+        at += wide + 1
+        for _ in 0..count {
+            // The highest bit says whether a reader has to know the property.
+            let n = if long { (sized_int(b, at, 2) ?? 0) % 32_768 } else { (sized_int(b, at, 1) ?? 0) % 128 }
+            if item == id { out.push(n) }
+            at += if long { 2 } else { 1 }
+        }
+    }
+    out
+}
+
+/// A tiled photo of 1100 by 600 pixels that lies on its side, from Apple's own converter, without its pixels.
+priv const TILED: str = "AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAADCW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAADnBpdG0AAAAAAAcAAAC2aWluZgAAAAAACAAAABVpbmZlAgAAAQABAABodmMxAAAAABVpbmZlAgAAAQACAABodmMxAAAAABVpbmZlAgAAAQADAABodmMxAAAAABVpbmZlAgAAAQAEAABodmMxAAAAABVpbmZlAgAAAQAFAABodmMxAAAAABVpbmZlAgAAAQAGAABodmMxAAAAABVpbmZlAgAAAAAHAABncmlkAAAAABVpbmZlAgAAAQAIAABFeGlmAAAAADJpcmVmAAAAAAAAABhkaW1nAAcABgABAAIAAwAEAAUABgAAAA5jZHNjAAgAAQAHAAABImlwcnAAAADYaXBjbwAAABNjb2xybmNseAACAAIABoAAAAAMY2xsaQDLAEAAAAAUaXNwZQAAAAAAAAIAAAACAAAAABRpc3BlAAAAAAAABEwAAAJYAAAACWlyb3QDAAAAEHBpeGkAAAAAAwgICAAAAHBodmNDAQNwAAAAsAAAAAAAWvAA/P34+AAACwOgAAEAF0ABDAH//wNwAAADALAAAAMAAAMAWnAkoQABACJCAQEDcAAAAwCwAAADAAADAFqgBAIAgFiHuRZVNwICBgCAogABAAlEAcBhcshAUyQAAABCaXBtYQAAAAAAAAAHAAEEg4EChwACBIOBAocAAwSDgQKHAAQEg4EChwAFBIOBAocABgSDgQKHAAcFgQIEBoUAAAAQaWRhdAAAAQIETAJYAAAAkGlsb2MBAAAARAAACAABAAAAAAABAAADYQAAAMgAAgAAAAAAAQAABCkAAADIAAMAAAAAAAEAAATxAAAA3gAEAAAAAAABAAAFzwAAANQABQAAAAAAAQAABqMAAADUAAYAAAAAAAEAAAd3AAAA+QAHAAEAAAABAAAAAAAAAAgACAAAAAAAAQAAAz0AAAAk"
+
+test "the size of a tiled photo is that of all its tiles, upright" {
+    let b = std.enc.base64_decode_vec(std.bytes.of_str(TILED), .Standard)?
+    let .Some(size) = heif_size(b) else { assert false; return }
+    assert size.w == 600 && size.h == 1100 && !size.cut
+    assert sniff(b) == .Some("image/heic")
+    // Cut off anywhere, or with any byte changed, it's no size or another one, and never the end of the process.
+    for i in 0..b.len() {
+        let _ = heif_size(b.slice(0, i))
+        for v in [0u8, 1u8, 127u8, 255u8] {
+            let changed = b.clone()
+            changed[i] = v
+            let _ = heif_size(changed)
+        }
+    }
+}

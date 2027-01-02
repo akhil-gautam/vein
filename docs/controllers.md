@@ -36,6 +36,7 @@ Two parts of the signature are worth knowing:
 | `c.id("post_id")?` | The same for another path parameter |
 | `c.param("slug")` | A path parameter as `Option<str>` |
 | `c.query("q")` | A query-string value as `Option<str>`, decoded |
+| `vein_storage.input(c, ["avatar"], "post")?` | A form with [files](storage.md#files-in-a-request), or JSON |
 | `c.params("post")?` | The JSON body as `vein.Params`. Invalid JSON, or anything but an object, answers 400 |
 | `c.page()?` | `?page=` and `?per_page=` as a `vein.Page` |
 | `c.sort(allowed, default)?` | The checked `?sort=` value |
@@ -66,6 +67,7 @@ It reads `str`, `bool`, `i64`, `f64` and `Option` of these.
 | `c.no_content()` | 204 with no body |
 | `c.paginate(rows)?` | 200 with one page of a [query](queries.md) |
 | `c.list(rows)?` | 200 with one page, without counting the rest |
+| `c.page_of(rows)?`, then `found.render(values)` | The same as `paginate`, with the rows of `found.items` shown as something else |
 | `c.paginate_by_id(rows)?` | 200 with one page of a long list, by id |
 
 Each returns an `http.Response`, so you can add headers: `c.render(200, post).with_header("Cache-Control", "no-store")`.

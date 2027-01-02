@@ -34,6 +34,9 @@ pub fn Key.to_uuid(k: Key) -> Uuid fails { Error } {
     u
 }
 
+/// The id as text, whatever its column's type.
+pub fn Key.to_text(k: Key) -> str { k.text.clone() }
+
 /// The id for use in a URL.
 priv fn encoded_key(k: Key) -> str {
     let out: str = ""

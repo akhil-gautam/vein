@@ -28,6 +28,7 @@ pub fn main() -> u8 {
             provide {
                 vein.Log(.{}),
                 sql.sqlite.Open(path, readers: vein.workers()),
+                vein.Extension.None,
                 App(admin_token), vein.Rack, NoStore, vein.Cors(move cors), vein.RequestLog,
             } {
                 vein.run(migrations(), vein.Config { port: 4000 })

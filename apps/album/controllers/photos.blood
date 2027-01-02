@@ -1,0 +1,56 @@
+/// REST actions for `photos`, plus `original`, which needs the admin token. Files come in a form, or as the signed ids of direct uploads in JSON.
+namespace album.photos
+
+/// What a request may attach.
+priv fn names() -> Vec<str> { ["image"] }
+
+pub fn call(c: vein.Ctx, admin_token: str) -> http.Response needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    match c.action {
+        "index" => index(c)?,
+        "show" => show(c)?,
+        "create" => create(c)?,
+        "update" => update(c)?,
+        "destroy" => destroy(c)?,
+        "original" => original(c, admin_token)?,
+        _ => fail c.no_action(),
+    }
+}
+
+/// `?page=`, `?per_page=` and `?sort=` work here. Give every column you add to the list an index.
+priv fn index(c: vein.Ctx) -> http.Response needs { vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let order = c.sort(["id", "created_at"], "id")?
+    let found = c.page_of(vein.from<album.Photo>().order(order))?
+    found.render(album.shown(found.items)?)
+}
+
+priv fn show(c: vein.Ctx) -> http.Response needs { vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    c.render(200, album.shown([vein.find<album.Photo>(c.id()?)?])?[0])
+}
+
+priv fn create(c: vein.Ctx) -> http.Response needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let input = vein_storage.input(c, names(), "photo")?
+    let photo = vein_storage.create(vein.build<album.Photo>(mut input.params)?, input.files)?
+    c.created(album.shown([photo.clone()])?[0], photo.id)
+}
+
+/// A new file takes the place of a single one, and is added to several.
+priv fn update(c: vein.Ctx) -> http.Response needs { vein_storage.Files, vein_storage.Settings, sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    let photo = vein.find<album.Photo>(c.id()?)?
+    let edited = photo.clone()
+    let input = vein_storage.input(c, names(), "photo")?
+    vein.assign(mut edited, mut input.params)?
+    c.render(200, album.shown([vein_storage.update(photo, edited, input.files)?])?[0])
+}
+
+priv fn destroy(c: vein.Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
+    vein.destroy<album.Photo>(c.id()?)?
+    c.no_content()
+}
+
+/// The file as it was uploaded. A link to it would work for everyone who has it, so this asks who it is first.
+priv fn original(c: vein.Ctx, admin_token: str) -> http.Response needs { vein_storage.Files, vein_storage.Settings, sql.Db } fails { vein.Error, sql.Error } {
+    c.require_token(admin_token)?
+    let image = vein_storage.attached(vein.find<album.Photo>(c.id()?)?, "image")?
+    let .Some(b) = image else { fail vein.Error.NotFound { detail: "This photo has no image" } }
+    vein_storage.send(c, b, download: true)?
+}

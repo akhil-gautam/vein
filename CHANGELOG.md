@@ -2,6 +2,28 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
+## 0.3.0 - unreleased
+
+Background jobs, and files: what Active Job with Solid Queue and Active Storage do in Rails.
+
+- **Pulse:** [background jobs](docs/jobs.md) in your own database, so a job exists only if its transaction commits. With retries, queues, priorities, limits, repeating jobs, and long jobs that go on after a release. `vein g job` adds it.
+- **Files:** [uploads](docs/storage.md) on a disk, in S3 and services like it, or in Google Cloud Storage. With links that can end, a CDN, direct uploads, mirrors, and rules for size and type. `vein g scaffold user avatar:attachment` adds it. [Active Storage, section by section](docs/activestorage.md) lists what's there and what's missing.
+- **Images:** resized, cropped and converted by Blood itself. Videos and PDF files get previews, and HEIC and AVIF photos variants, if `ffmpeg` and `poppler` are installed.
+- **Example:** [`apps/album`](apps/album), with photos on a disk or in S3.
+- **`c.page_of`:** like `paginate`, for rows that are shown as something else.
+- **`vein.only`:** changes in a migration for one of the two databases.
+- **`vein.Error.Unavailable`:** answers 503.
+- **Forms:** `vein.Params.of_fields` reads form fields into a model.
+- **Tests:** `vein.request` takes `bytes` for a body that isn't text. What generated tests share is in `tests/fakes.blood`.
+
+### Upgrading
+
+1. In `package.blood`, change the tag to `v0.3.0`. Run `blood pkg lock`.
+2. In `main.blood`, add two lines after the one that opens the database: the comment `// vein:services`, then `vein.Extension.None,`. Without the second, the app doesn't compile.
+3. For the generators of jobs and files, add the comment `// vein:layers` after `vein.Extension.None,`. On PostgreSQL, also add `// vein:pool` below `pool.max_size = vein.workers()`.
+4. New tests use `Fakes`. Create `tests/fakes.blood` as in [`apps/blog`](apps/blog/tests/fakes.blood), with your app's name.
+5. If you `match` every `vein.Error`, add `Unavailable`.
+
 ## 0.2.0 - 2027-01-01
 
 Made for production traffic, and ActiveRecord's features on PostgreSQL. [ActiveRecord, section by section](docs/activerecord.md) lists them, and what's missing.

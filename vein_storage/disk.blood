@@ -1,0 +1,134 @@
+/// Files in a folder of this machine.
+namespace vein_storage
+
+/// Keeps the files of the service `name` under `root`. For development, and for an app that runs on one
+/// machine: others don't see its files. Links go through the routes of [[draw]].
+pub layer Disk(name: str, root: str): Files needs { Files, Settings, std.sys.Fs, std.sys.Clock } {
+    fn has(service: str) -> bool { service == name || Files.has(service) }
+    fn put(service: str, key: str, bytes: [u8], about: About) fails { Problem } {
+        if service != name { return Files.put(service, key, bytes, about)? }
+        let path = path_of(root, key)?
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+            // Under another name until it's complete, so no reader sees half a file.
+            std.sys.Fs.write_atomic(path, bytes)?
+        } catch { e => fail disk_problem(e) }
+    }
+    fn get(service: str, key: str, span: Option<Span>) -> Vec<u8> fails { Problem } {
+        if service != name { return Files.get(service, key, span)? }
+        let path = path_of(root, key)?
+        try { read_span(path, span)? } catch { e => fail disk_problem(e) }
+    }
+    fn remove(service: str, key: str) fails { Problem } {
+        if service != name { return Files.remove(service, key)? }
+        let path = path_of(root, key)?
+        std.sys.Fs.remove(path) catch { e => { if !(e.kind is .NotFound) { fail disk_problem(e) } } }
+    }
+    fn exists(service: str, key: str) -> bool fails { Problem } {
+        if service != name { return Files.exists(service, key)? }
+        let path = path_of(root, key)?
+        std.sys.Fs.exists(path) catch { e => fail disk_problem(e) }
+    }
+    fn link(service: str, key: str, served: Served) -> str fails { Problem } {
+        if service != name { return Files.link(service, key, served)? }
+        through_app(service, key, served)
+    }
+    fn upload_link(service: str, key: str, expected: Expected) -> Direct fails { Problem } {
+        if service != name { return Files.upload_link(service, key, expected)? }
+        upload_through_app(service, key, expected)
+    }
+    fn copies(service: str) -> Vec<str> { Files.copies(service) }
+}
+
+/// For tests: keeps the files of every service in memory. Its links go through the routes of [[draw]].
+pub layer Files.Memory: Files needs { Settings, std.sys.Clock } {
+    let all: std.sync.Shared<std.sync.Mutex<std.Map<str, Vec<u8>>>> = std.sync.Shared.new_mutex<std.Map<str, Vec<u8>>>(std.Map.new())
+    fn has(_service: str) -> bool { true }
+    fn put(service: str, key: str, bytes: [u8], _about: About) fails { Problem } {
+        let (name, copy) = ("$service $key", bytes.to_vec())
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(all, |mut m: std.Map<str, Vec<u8>>| { let _ = m.insert(name.clone(), copy.clone()) })
+    }
+    fn get(service: str, key: str, span: Option<Span>) -> Vec<u8> fails { Problem } {
+        let found = kept(all, "$service $key")
+        let .Some(bytes) = found else { fail Problem.NotFound }
+        match span {
+            .Some(s) => bytes.slice(std.num.min(s.from, bytes.len()), std.num.min(std.num.max(s.to, s.from), bytes.len())),
+            .None => bytes,
+        }
+    }
+    fn remove(service: str, key: str) fails { Problem } {
+        let name = "$service $key"
+        std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, ()>(all, |mut m: std.Map<str, Vec<u8>>| { let _ = m.remove(name) })
+    }
+    fn exists(service: str, key: str) -> bool fails { Problem } { kept(all, "$service $key") is .Some(_) }
+    fn link(service: str, key: str, served: Served) -> str fails { Problem } { through_app(service, key, served) }
+    fn upload_link(service: str, key: str, expected: Expected) -> Direct fails { Problem } { upload_through_app(service, key, expected) }
+}
+
+priv fn kept(all: std.sync.Shared<std.sync.Mutex<std.Map<str, Vec<u8>>>>, name: str) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<std.Map<str, Vec<u8>>, Option<Vec<u8>>>(all, |mut m: std.Map<str, Vec<u8>>| { let found: Option<Vec<u8>> = try m.get(name); found })
+}
+
+/// What tests of an app with files provide, along with `std.sys.MemFs`: nothing leaves the process.
+pub bundle Fakes = { Settings.Fake, Files.Memory, Programs.None }
+
+/// A link to the routes of [[draw]], for a service that has no address of its own.
+priv fn through_app(service: str, key: str, served: Served) -> str needs { Settings, std.sys.Clock } {
+    let config = Settings.config()
+    let what = std.json.encode(OnDisk { service: service.clone(), key: key.clone(), content_type: served.content_type.clone(), inline: served.inline })
+    let token = seal(config.secret, "disk", what, now_seconds() + served.seconds.to_i64())
+    let file: str = ""
+    std.url.encode_component(mut file, served.filename)
+    "${config.host}${config.prefix}/disk/$token/$file"
+}
+
+priv fn upload_through_app(service: str, key: str, expected: Expected) -> Direct needs { Settings, std.sys.Clock } {
+    let config = Settings.config()
+    let what = std.json.encode(OnDisk { service: service.clone(), key: key.clone(), content_type: expected.content_type.clone(), size: expected.size, checksum: expected.checksum.clone() })
+    let token = seal(config.secret, "disk upload", what, now_seconds() + expected.seconds.to_i64())
+    Direct { url: "${config.host}${config.prefix}/disk/$token", headers: [("Content-Type", expected.content_type.clone())] }
+}
+
+/// What a link to a file on disk is for.
+@derive(std.Json)
+priv struct OnDisk { service: str, key: str, content_type: str, inline: bool = false, size: u64 = 0, checksum: str = "" }
+
+/// Two levels of folders, because one with a million files is slow. Keys can be the app's own, so they're
+/// checked: none may lead out of `root`.
+priv fn path_of(root: str, key: str) -> str fails { Problem } {
+    let parts: Vec<str> = key.split("/")
+    for p in parts { if p.is_empty() || p == "." || p == ".." { fail Problem.Failed { why: "\"$key\" can't be a file's key" } } }
+    for b in std.bytes.of_str(key) { if b < 33 || b == 92 || b == ':' || b >= 127 { fail Problem.Failed { why: "\"$key\" can't be a file's key" } } }
+    let hash = std.enc.hex_str(std.crypto.md5(std.bytes.of_str(key)))
+    "$root/${hash[0..2]}/${hash[2..4]}/$key"
+}
+
+priv fn read_span(path: str, span: Option<Span>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(part) = span else { return std.sys.Fs.read(path)? }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let to = std.num.min(part.to, size)
+    if part.from >= to { return [] }
+    std.sys.Fs.read_exact_at(file, part.from, to - part.from)?
+}
+
+/// Writes a new file that only this user can read.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+priv fn disk_problem(e: std.sys.IoError) -> Problem {
+    if e.kind is .NotFound { .NotFound } else { .Failed { why: "${e.path}: ${std.text.show(e)}" } }
+}
+
+test "no key leads out of the folder" {
+    for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a/./b", "a\\b", "a b", "a\nb", "c:x"] {
+        let path: Option<str> = try path_of("storage", bad)
+        assert path is .None
+    }
+    let good: Option<str> = try path_of("storage", "logos/2026.png")
+    assert good is .Some(p) && p.starts_with("storage/") && p.ends_with("/logos/2026.png")
+}

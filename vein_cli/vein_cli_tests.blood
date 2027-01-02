@@ -14,7 +14,8 @@ fn refusal(line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 fn new_blog() needs { std.sys.Fs } fails { vein_cli.Failed, std.sys.IoError } {
     let _ = vein("new blog")?
     std.sys.Fs.make_dir_all("db")?
-    for file in ["package.blood", "main.blood", "routes.blood", "db/migrations.blood"] {
+    std.sys.Fs.make_dir_all("tests")?
+    for file in ["package.blood", "main.blood", "routes.blood", "db/migrations.blood", "tests/fakes.blood"] {
         std.sys.Fs.rename("blog/$file", file)?
     }
 }
@@ -118,5 +119,64 @@ test "a refused command changes nothing" {
         assert refusal("g scaffold post title:str")?.contains("already exists")
         assert std.sys.Fs.read_text("routes.blood")? == before
         assert !std.sys.Fs.exists("controllers/posts.blood")?
+    }
+}
+
+test "the first job brings Pulse along" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        assert vein("g job send_welcome user_id:int note:str?")?.contains("blood pkg lock")
+        assert std.sys.Fs.read_text("package.blood")?.contains("Dep { name: \"vein_pulse\", source: .Git")
+        assert std.sys.Fs.read_text("package.blood")?.contains("path: \"vein_pulse\"")
+        assert std.sys.Fs.read_text("main.blood")?.contains("Work, vein_pulse.Workers(")
+        assert std.sys.Fs.read_text("db/migrations.blood")?.contains("vein_pulse.migration(20260101000000),")
+        // In the same second, so the next version is one higher.
+        let _ = vein("g model tag name:str")?
+        assert std.sys.Fs.read_text("db/migrations.blood")?.contains("vein.migration(20260101000001, \"create_tags\"")
+        let job = std.sys.Fs.read_text("jobs/send_welcome.blood")?
+        assert job.contains("pub struct SendWelcome {\n    pub user_id: i64,\n") && !job.contains("{{")
+        assert !vein("g job cleanup")?.contains("blood pkg lock")
+        assert std.sys.Fs.read_text("jobs/cleanup.blood")?.contains("pub struct Cleanup { }")
+        let jobs = std.sys.Fs.read_text("jobs.blood")?
+        assert jobs.contains("\"send_welcome\" => send_welcome(run)?,") && jobs.contains("\"cleanup\" => cleanup(run)?,")
+        assert refusal("g jobs")? == "jobs.blood already exists"
+        assert refusal("g job cleanup")? == "jobs/cleanup.blood already exists"
+        assert refusal("g job Bad-Name")? != ""
+        assert refusal("g job paint color:enum(red,blue)")?.contains("give it a str")
+    }
+}
+
+test "a file field brings storage and Pulse along" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        assert vein("g scaffold author name:str avatar:attachment photos:attachments")?.contains("blood pkg lock")
+        let package = std.sys.Fs.read_text("package.blood")?
+        assert package.contains("Dep { name: \"vein_storage\", source: .Git") && package.contains("Dep { name: \"vein_pulse\", source: .Git")
+        let main = std.sys.Fs.read_text("main.blood")?
+        assert main.contains("pub layer App: vein.Application needs { vein_storage.Files,") && main.contains("vein.run(migrations(), max_body:")
+        // The jobs work with files, so those come first.
+        assert main.find("vein_storage.Disk(")? < main.find("Work, vein_pulse.Workers(")?
+        assert std.sys.Fs.read_text("jobs.blood")?.contains("\"storage\" => vein_storage.perform(mut run)?,")
+        let model = std.sys.Fs.read_text("models/author.blood")?
+        assert model.contains("[vein_storage.one(\"avatar\"), vein_storage.many(\"photos\")]") && !model.contains("pub avatar")
+        let schema = std.sys.Fs.read_text("db/migrations.blood")?
+        assert schema.contains("vein_pulse.migration(20260101000000),") && schema.contains("vein_storage.migration(20260101000001),") && !schema.contains("avatar")
+        assert std.sys.Fs.read_text("controllers/authors.blood")?.contains("[\"avatar\", \"photos\"]")
+        assert !vein("g scaffold book title:str cover:attachment")?.contains("blood pkg lock")
+        assert refusal("g storage")? == "storage.blood already exists"
+        assert refusal("g model page scan:attachment?")?.contains("can't have options")
+        assert refusal("g job paint scan:attachment")?.contains("the id of its record")
+        assert refusal("g migration add_scan_to_books scan:attachment")?.contains("needs no migration")
+    }
+}
+
+test "storage is added to an app that has jobs, and to one whose main was changed" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        let _ = vein("g job tidy")?
+        std.sys.write_text("main.blood", std.sys.Fs.read_text("main.blood")?.replace("vein.run(migrations())", "vein.run(migrations(), port: 4000)"))?
+        assert vein("g storage")?.contains("by hand main.blood: vein.run(migrations(), max_body:")
+        let main = std.sys.Fs.read_text("main.blood")?
+        assert main.find("vein_storage.Disk(")? < main.find("Work, vein_pulse.Workers(")?
     }
 }

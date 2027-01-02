@@ -7,10 +7,25 @@ pub struct RequestOptions {
     pub body: str = "",
     /// Extra header lines, such as `"Authorization: Bearer t0ken"`.
     pub headers: str = "",
+    /// A body that isn't text, such as an uploaded image. It wins over `body`.
+    pub bytes: Vec<u8> = [],
 }
 
 pub fn request(method: http.Method, target: str, options: RequestOptions = RequestOptions {}) -> http.Response needs { http.App } {
-    http.call(method, target, options.headers, options.body)
+    if options.bytes.is_empty() { return http.call(method, target, options.headers, options.body) }
+    let router = http.compile_app() catch { e => return http.Response.text(500, std.text.show(e)) }
+    let more: str = if options.headers.is_empty() { "" } else { "${options.headers.trim()}\r\n" }
+    let wire = std.bytes.Bytes.from_vec(std.bytes.of_str("${http.method_name(method)} $target HTTP/1.1\r\nHost: localhost\r\n${more}Content-Length: ${options.bytes.len()}\r\n\r\n"))
+    wire.push_bytes(options.bytes)
+    let seen: u64 = 0
+    match http.next_request(wire.view_of(), mut seen, wire.len()) {
+        .Whole { req } => {
+            let whole = http.Request.from_wire(req, move wire)
+            http.dispatch(router, mut whole)
+        },
+        .Refused { status, .. } => http.Response.status(status),
+        .More => http.Response.status(400),
+    }
 }
 
 /// The body of `res` as text.

@@ -10,6 +10,9 @@
 | `DATABASE_URL` | none | For an app on PostgreSQL: `postgres://user:password@host/name` |
 | `DATABASE_CA` | the system's certificates | For an app on PostgreSQL: a PEM file with the authority that signed the database's certificate |
 | `PROCESSES` | one per 4 CPUs and at least 2 on Linux, 1 elsewhere | How many server processes run. See [Processes and workers](#processes-and-workers) |
+| `JOB_THREADS` | 3 | How many threads of each process run [background jobs](jobs.md). `0` for none |
+| `STORAGE_SECRET` | made up, and kept in `storage/.secret` | Signs the links to [files](storage.md). Several machines need the same one: `openssl rand -hex 32` |
+| `STORAGE_PATH` | `storage` in the current folder | Where the disk service keeps files |
 | `WORKERS` | the CPUs divided by the processes | How many requests each process handles at the same time |
 
 Change the defaults in `main.blood`:
@@ -91,6 +94,12 @@ api.example.com {
 
 The proxy is also the place for rate limits and compression.
 
+## Background jobs and files
+
+- **Jobs** run in the server's processes. To give them their own, start a second service with `shop jobs`, and set `JOB_THREADS=0` for the first. [More about that](jobs.md#in-processes-of-their-own).
+- **Files** on a disk are in the folder `storage`. Back it up together with the database, and keep it between releases. Several machines need a bucket instead: [Where files are kept](storage.md#where-files-are-kept).
+- **Uploads** may be as large as `max_upload` in `storage.blood`. A proxy has a limit of its own, such as nginx's `client_max_body_size`.
+
 ## Health checks
 
 `GET /up` answers 200 while the process runs. It doesn't touch the database.
@@ -120,7 +129,7 @@ Use it when more than one machine serves the app, or when many requests write at
 export DATABASE_URL='postgres://shop:secret@db.example.com/shop'
 ```
 
-- **Connections:** each worker has one, so the app opens up to `PROCESSES` × `WORKERS` per machine, plus one. Keep the total below PostgreSQL's `max_connections`. One per core of your machine is a good start: [more isn't faster](performance.md#vein-and-axum-on-postgresql).
+- **Connections:** each worker has one, so the app opens up to `PROCESSES` × `WORKERS` per machine, plus one. Jobs add `JOB_THREADS` + 2 per process. Keep the total below PostgreSQL's `max_connections`. One per core of your machine is a good start: [more isn't faster](performance.md#vein-and-axum-on-postgresql).
 - **`vein.PatientNet`** in `main.blood` saves four system calls for each question to the database. It doesn't check again whether a connection is alive if that answered in the last tenth of a second. You can remove it.
 - **Encryption:** Vein uses TLS when the server offers it, and then always checks the certificate. For one signed by a private authority, as on Amazon RDS, download the authority's certificate and set `DATABASE_CA` to the file. Add `?sslmode=require` to refuse an unencrypted connection. For a server on the same machine without a valid certificate, use `?sslmode=disable`.
 - **Slow queries:** end them with `?options=-c%20statement_timeout%3D5000`. Leave that out for `db:migrate`, since building an index can take longer.

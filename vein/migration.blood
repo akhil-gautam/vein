@@ -371,3 +371,14 @@ test "the later changes write the same SQL for ever too" {
     assert checksum(m, .Postgres) == "b091ebabd7d8a52c66b39054aedba1061afb9b223f1f7a9888fa631aefa010f0"
     assert checksum(m, .Sqlite) == "cc6f9e8bd195f4873a22454e5e74057668df8054c373abab5eecc06c1d106c0a"
 }
+
+test "a change for one database does nothing on the other, in both directions" {
+    let m = migration(1, "fast", [only(.Sqlite, [add_index(index("books", ["state"]).named("a")), add_index(index("books", ["title"]).named("b"))])])
+    assert up_sql(m, .Sqlite) is .Some(up) && up.len() == 2 && up[0] == r#"CREATE INDEX "a" ON "books" ("state")"#
+    assert down_sql(m, .Sqlite) is .Some(down) && down == [r#"DROP INDEX "b""#, r#"DROP INDEX "a""#]
+    assert up_sql(m, .Postgres) is .Some(none) && none.is_empty()
+    assert down_sql(m, .Postgres) is .Some(nothing) && nothing.is_empty()
+    // What can't be undone only matters where it ran.
+    let hard = migration(2, "hard", [only(.Sqlite, [execute("DELETE FROM books")])])
+    assert down_sql(hard, .Sqlite) is .None && down_sql(hard, .Postgres) is .Some
+}

@@ -30,7 +30,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       # CI runs the others, with a database.
-      - run: blood test --skip-tag postgres
+      - run: blood test --skip-tag postgres --skip-tag services
       - name: Build
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -39,7 +39,9 @@ jobs:
           mkdir -p out dist
           blood build vein_cli.main -o out/vein
           test "$(out/vein version)" = "vein $version" || { echo "the tag is $version but the code says $(out/vein version)"; exit 1; }
-          grep -q "version: \"$version\"" vein/package.blood || { echo "vein/package.blood has another version"; exit 1; }
+          for package in vein vein_pulse vein_storage; do
+            grep -q "version: \"$version\"" $package/package.blood || { echo "$package/package.blood has another version"; exit 1; }
+          done
           file out/vein
           cp LICENSE out/
           tar -czf "dist/vein-$version-$PLATFORM.tar.gz" -C out vein LICENSE

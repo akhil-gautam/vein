@@ -1,0 +1,16 @@
+/// The background jobs. `vein g job` adds them.
+namespace album
+
+/// Sends each job to its function.
+pub layer Work: vein_pulse.Jobs needs { vein_storage.Files, vein_storage.Programs, vein_storage.Settings, std.sys.Fs, sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        match run.name {
+            "storage" => vein_storage.perform(mut run)?,
+            // vein:jobs
+            _ => fail run.unknown(),
+        }
+    }
+
+    /// Jobs that run again and again: `vein_pulse.cron("0 3 * * *", Cleanup {})` is every night at three, in UTC.
+    fn repeats() -> Vec<vein_pulse.Repeat> { [vein_pulse.every(86_400, vein_storage.sweeping())] }
+}

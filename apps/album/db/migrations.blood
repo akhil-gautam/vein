@@ -1,0 +1,18 @@
+/// Schema changes, oldest first. Never edit one that has run: add another.
+namespace album
+
+pub fn migrations() -> Vec<vein.Migration> {
+    [
+        vein_pulse.migration(20270101143456),
+        vein_storage.migration(20270101143457),
+        vein.migration(20270101143458, "create_photos", [
+            vein.create_table("photos", [
+                vein.id(),
+                vein.column("title", .Text),
+                vein.timestamps(),
+            ]),
+            vein.add_index(vein.index("photos", ["created_at"])),
+        ]),
+        // vein:migrations
+    ]
+}

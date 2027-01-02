@@ -19,9 +19,10 @@ blog/
   main.blood           connects the database, controllers and middleware
   routes.blood         the route table
   db/migrations.blood  schema changes, oldest first
+  tests/fakes.blood    what tests use in place of the real clock and log
 ```
 
-`vein g` creates `models/`, `controllers/` and `tests/` when you need them.
+`vein g` creates `models/` and `controllers/` when you need them.
 
 ## 2. Add posts
 
@@ -121,7 +122,7 @@ The test that came with the comments scaffold calls `/comments`, which no longer
 namespace blog.comments
 
 test "comments belong to their post" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
+    provide { blog.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         assert vein.request(.Post, "/posts", body: r#"{"title":"Hello","body":"First"}"#).status == 201
         assert vein.request(.Post, "/posts/1/comments", body: r#"{"author":"Ann","body":"Nice"}"#).status == 201
         assert vein.request(.Get, "/posts/1/comments").header("X-Total-Count") == .Some("1")

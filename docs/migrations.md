@@ -270,7 +270,9 @@ In code: `vein.tables()?`, `vein.table_exists("books")?`, `vein.columns("books")
 
 ## SQLite and PostgreSQL
 
-Tests run on an in-memory SQLite: `sql.sqlite.MemoryWith(migrations: vein.for_sqlite(shop.migrations()))`. Each type becomes the closest one there is, and what only PostgreSQL has, such as extensions, is left out. For SQL that only PostgreSQL understands, use `vein.execute_postgres`.
+Tests run on an in-memory SQLite: `sql.sqlite.MemoryWith(migrations: vein.for_sqlite(shop.migrations()))`. Each type becomes the closest one there is, and what only PostgreSQL has, such as extensions, is left out. For SQL that only PostgreSQL understands, use `vein.execute_postgres`. `vein.only(.Sqlite, [..])` holds changes for one of the two databases.
+
+Blood's SQLite never uses an index with a `where` to answer a query. If an app on SQLite needs a fast query, give it an index without one.
 
 To test on PostgreSQL itself, open it with `sql.pg.Open` in the test, as [`vein_pg`](../vein_pg) does.
 

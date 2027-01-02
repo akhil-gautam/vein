@@ -22,6 +22,9 @@ pub fn main() -> u8 {
             provide {
                 vein.Log(.{}),
                 sql.sqlite.Open(path, readers: vein.workers()),
+                // vein:services
+                vein.Extension.None,
+                // vein:layers
                 App, vein.Rack, vein.RequestLog,
             } {
                 vein.run(migrations())

@@ -1,0 +1,251 @@
+/// Telling what a file is from its first bytes, and sending names safely.
+namespace vein_storage
+
+/// How many of the first bytes `sniff` looks at.
+priv const HEAD: u64 = 4096
+
+/// Every type that `signature_type` can tell, separated by spaces.
+priv const SIGNED: str = "image/png image/jpeg image/gif image/tiff image/vnd.adobe.photoshop image/vnd.microsoft.icon application/pdf application/postscript image/avif image/heic image/heif video/quicktime audio/mp4 video/x-m4v video/mp4 image/webp video/x-msvideo audio/x-wav audio/ogg audio/flac audio/mpeg application/gzip application/x-bzip2 application/x-xz application/x-7z-compressed application/vnd.rar application/x-tar application/x-ole-storage application/x-shockwave-flash font/woff font/woff2 application/wasm image/bmp application/zip video/webm"
+
+/// The type whose mark is at its place in `head`, most specific first.
+priv fn signature_type(head: [u8]) -> Option<str> {
+    let riff = starts_at(head, 0, b"RIFF")
+    if starts_at(head, 0, b"\x89PNG\r\n\x1a\n") { return .Some("image/png") }
+    if starts_at(head, 0, b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if starts_at(head, 0, b"GIF87a") { return .Some("image/gif") }
+    if starts_at(head, 0, b"GIF89a") { return .Some("image/gif") }
+    if starts_at(head, 0, b"II*\x00") { return .Some("image/tiff") }
+    if starts_at(head, 0, b"MM\x00*") { return .Some("image/tiff") }
+    if starts_at(head, 0, b"8BPS") { return .Some("image/vnd.adobe.photoshop") }
+    if starts_at(head, 0, b"\x00\x00\x01\x00") { return .Some("image/vnd.microsoft.icon") }
+    if starts_at(head, 0, b"%PDF-") { return .Some("application/pdf") }
+    if starts_at(head, 0, b"%!PS") { return .Some("application/postscript") }
+    if starts_at(head, 4, b"ftypavif") { return .Some("image/avif") }
+    if starts_at(head, 4, b"ftypavis") { return .Some("image/avif") }
+    if starts_at(head, 4, b"ftypheic") { return .Some("image/heic") }
+    if starts_at(head, 4, b"ftypheix") { return .Some("image/heic") }
+    if starts_at(head, 4, b"ftypmif1") { return .Some("image/heif") }
+    if starts_at(head, 4, b"ftypmsf1") { return .Some("image/heif") }
+    if starts_at(head, 4, b"ftypqt  ") { return .Some("video/quicktime") }
+    if starts_at(head, 4, b"ftypM4A") { return .Some("audio/mp4") }
+    if starts_at(head, 4, b"ftypM4V") { return .Some("video/x-m4v") }
+    if starts_at(head, 4, b"ftyp") { return .Some("video/mp4") }
+    if starts_at(head, 4, b"moov") { return .Some("video/quicktime") }
+    if riff && starts_at(head, 8, b"WEBP") { return .Some("image/webp") }
+    if riff && starts_at(head, 8, b"AVI ") { return .Some("video/x-msvideo") }
+    if riff && starts_at(head, 8, b"WAVE") { return .Some("audio/x-wav") }
+    if starts_at(head, 0, b"OggS") { return .Some("audio/ogg") }
+    if starts_at(head, 0, b"fLaC") { return .Some("audio/flac") }
+    if starts_at(head, 0, b"ID3") { return .Some("audio/mpeg") }
+    if starts_at(head, 0, b"\x1f\x8b") { return .Some("application/gzip") }
+    if starts_at(head, 0, b"BZh") { return .Some("application/x-bzip2") }
+    if starts_at(head, 0, b"\xfd7zXZ\x00") { return .Some("application/x-xz") }
+    if starts_at(head, 0, b"7z\xbc\xaf\x27\x1c") { return .Some("application/x-7z-compressed") }
+    if starts_at(head, 0, b"Rar!\x1a\x07") { return .Some("application/vnd.rar") }
+    if starts_at(head, 257, b"ustar") { return .Some("application/x-tar") }
+    if starts_at(head, 0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") { return .Some("application/x-ole-storage") }
+    if starts_at(head, 0, b"FWS") { return .Some("application/x-shockwave-flash") }
+    if starts_at(head, 0, b"CWS") { return .Some("application/x-shockwave-flash") }
+    if starts_at(head, 0, b"wOFF") { return .Some("font/woff") }
+    if starts_at(head, 0, b"wOF2") { return .Some("font/woff2") }
+    if starts_at(head, 0, b"\x00asm") { return .Some("application/wasm") }
+    .None
+}
+
+/// The types of the file name extensions people upload most.
+priv const EXTENSIONS: str = "png image/png jpg image/jpeg jpeg image/jpeg gif image/gif webp image/webp avif image/avif heic image/heic heif image/heif tif image/tiff tiff image/tiff bmp image/bmp ico image/vnd.microsoft.icon psd image/vnd.adobe.photoshop svg image/svg+xml pdf application/pdf ps application/postscript mp4 video/mp4 m4v video/x-m4v mov video/quicktime webm video/webm mkv video/x-matroska avi video/x-msvideo mp3 audio/mpeg m4a audio/mp4 wav audio/x-wav ogg audio/ogg oga audio/ogg ogv video/ogg opus audio/ogg flac audio/flac txt text/plain md text/markdown csv text/csv html text/html htm text/html xhtml application/xhtml+xml css text/css js text/javascript json application/json xml application/xml zip application/zip gz application/gzip tgz application/gzip tar application/x-tar 7z application/x-7z-compressed rar application/vnd.rar doc application/msword xls application/vnd.ms-excel ppt application/vnd.ms-powerpoint docx application/vnd.openxmlformats-officedocument.wordprocessingml.document xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet pptx application/vnd.openxmlformats-officedocument.presentationml.presentation odt application/vnd.oasis.opendocument.text ods application/vnd.oasis.opendocument.spreadsheet epub application/epub+zip woff font/woff woff2 font/woff2 ttf font/ttf otf font/otf ics text/calendar eml message/rfc822"
+
+/// What `name` ends in, without the dot, in lower case.
+priv fn extension(name: str) -> str {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].lower() }
+}
+
+priv fn type_of_name(name: str) -> Option<str> {
+    let wanted = extension(name)
+    let words: Vec<str> = EXTENSIONS.split(" ")
+    for i in 0..words.len() / 2 { if words[i * 2] == wanted { return .Some(words[i * 2 + 1].clone()) } }
+    .None
+}
+
+/// The usual ending for files of a type.
+priv fn extension_of_type(content_type: str) -> str {
+    let words: Vec<str> = EXTENSIONS.split(" ")
+    for i in 0..words.len() / 2 { if words[i * 2 + 1] == content_type { return words[i * 2].clone() } }
+    "bin"
+}
+
+priv fn starts_at(bytes: [u8], at: u64, with: [u8]) -> bool {
+    if at + with.len() > bytes.len() { return false }
+    for i in 0..with.len() { if bytes[at + i] != with[i] { return false } }
+    true
+}
+
+/// The type a file's first bytes show, if they do.
+pub fn sniff(head: [u8]) -> Option<str> {
+    if signature_type(head) is .Some(found) { return .Some(found) }
+    if starts_at(head, 0, b"BM") && head.len() > 14 && head[6] == 0 && head[7] == 0 && head[8] == 0 && head[9] == 0 { return .Some("image/bmp") }
+    if starts_at(head, 0, b"PK\x03\x04") { return .Some("application/zip") }
+    if starts_at(head, 0, b"\x1a\x45\xdf\xa3") {
+        let to = std.num.min(head.len(), 128)
+        return .Some(if std.bytes.find(head, 0, to, b"webm") < to { "video/webm" } else { "video/x-matroska" })
+    }
+    // Two bytes start an MP3 without tags; the rest of them rules out most other files.
+    if head.len() > 3 && head[0] == 255 && (head[1] == 251 || head[1] == 243 || head[1] == 242) { return .Some("audio/mpeg") }
+    markup(head)
+}
+
+/// HTML, SVG and XML begin with text that a browser would act on, so those have to be recognized whatever
+/// the file is called.
+priv fn markup(head: [u8]) -> Option<str> {
+    let at: u64 = if starts_at(head, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < head.len() && (head[at] == ' ' || head[at] == '\n' || head[at] == '\r' || head[at] == '\t') { at += 1 }
+    if at >= head.len() || head[at] != '<' { return .None }
+    let to = std.num.min(head.len(), 1024)
+    let ascii: Vec<u8> = [head[i] for i in at..std.num.max(to, at) if head[i] < 128]
+    let low: str = std.text.from_utf8_lossy(ascii).lower()
+    if low.contains("<svg") { return .Some("image/svg+xml") }
+    for tag in ["<!doctype html", "<html", "<head", "<body", "<script", "<iframe", "<title", "<a ", "<div", "<img", "<table", "<p>", "<h1", "<style", "<br", "<b>", "<!--"] {
+        if low.starts_with(tag) { return .Some("text/html") }
+    }
+    if low.starts_with("<?xml") { .Some(if low.contains("<html") { "application/xhtml+xml" } else { "application/xml" }) } else { .None }
+}
+
+/// The type of a file: what its bytes show, made more exact by its name, then what its name says, then what
+/// its sender declared.
+priv fn identify(head: [u8], filename: str, declared: str) -> str {
+    let named = type_of_name(filename)
+    match sniff(head) {
+        .Some(seen) => {
+            // A Word file is a ZIP file too, and an .ogv an Ogg one.
+            if named is .Some(n) && is_kind_of(n, seen) { return n }
+            seen
+        },
+        .None => {
+            let simple = media_type(declared)
+            if named is .Some(n) && !looks_binary(n) { return n }
+            if !simple.is_empty() && simple != OCTETS && !looks_binary(simple) { return simple }
+            if is_text(head) { "text/plain" } else { OCTETS.clone() }
+        },
+    }
+}
+
+priv const OCTETS: str = "application/octet-stream"
+
+/// Whether `inner` is a format that uses the container `outer`.
+priv fn is_kind_of(inner: str, outer: str) -> bool {
+    match outer {
+        "application/zip" => inner.starts_with("application/vnd.openxmlformats") || inner.starts_with("application/vnd.oasis") || inner == "application/epub+zip",
+        "application/x-ole-storage" => inner == "application/msword" || inner.starts_with("application/vnd.ms-"),
+        "audio/ogg" => inner == "video/ogg",
+        "video/mp4" => inner == "audio/mp4" || inner == "video/x-m4v",
+        "image/heif" => inner == "image/heic" || inner == "image/avif",
+        "application/xml" => inner == "image/svg+xml",
+        _ => false,
+    }
+}
+
+/// Whether files of this type have a signature. One that doesn't show it isn't what it claims.
+priv fn looks_binary(content_type: str) -> bool {
+    content_type == "video/ogg" || SIGNED.split(" ").contains(content_type) || content_type.starts_with("application/vnd.openxmlformats") || content_type.starts_with("application/vnd.oasis")
+}
+
+/// `text/plain; charset=utf-8` as `text/plain`, or empty if it's no type at all.
+priv fn media_type(text: str) -> str {
+    let simple: str = text.split(";")[0].trim().lower()
+    if simple.split("/").len() != 2 || simple.len() > 127 { return "" }
+    for b in std.bytes.of_str(simple) {
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '/' || b == '.' || b == '+' || b == '-' || b == '_') { return "" }
+    }
+    simple
+}
+
+priv fn is_text(head: [u8]) -> bool {
+    for b in head { if b < 9 || (b > 13 && b < 32 && b != 27) || b == 127 { return false } }
+    head.len() > 0
+}
+
+/// Whether `content_type` is one of `allowed`, such as `image/*`. An empty list allows all.
+priv fn allows(allowed: [str], content_type: str) -> bool {
+    if allowed.len() == 0 { return true }
+    for a in allowed {
+        if a == content_type || (a.ends_with("/*") && content_type.starts_with(a[0..a.len() - 1])) { return true }
+    }
+    false
+}
+
+/// A file name without folders or characters that mean something to a shell, a header or a file system.
+pub fn safe_name(raw: str) -> str {
+    let parts: Vec<str> = raw.replace("\\", "/").split("/")
+    let out: str = ""
+    for c in parts[parts.len() - 1].chars() {
+        let n: u32 = c
+        // Marks that turn the direction of text can make "exe.jpg" of a program.
+        if n < 32 || n == 127 || (n >= 0x202a && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) { continue }
+        if n < 128 && "%$|:;<>\"*?#".contains(letter(c)) { out.push("-") } else { out.push_char(c) }
+    }
+    let name: str = out.trim().clone()
+    if name.len() > 200 {
+        let end = extension(name)
+        let cut: u64 = 180
+        while cut > 0 && name.byte(cut) >= 128 && name.byte(cut) < 192 { cut -= 1 }
+        name = if end.is_empty() || end.len() > 15 { name[0..cut].clone() } else { "${name[0..cut]}.$end" }
+    }
+    if name.is_empty() || name == "." || name == ".." { "file" } else { name }
+}
+
+priv fn letter(c: std.text.Char) -> str {
+    let out: str = ""
+    out.push_char(c)
+    out
+}
+
+/// `Content-Disposition` with the name for old and for current browsers.
+priv fn disposition(filename: str, inline: bool) -> str {
+    let plain: str = ""
+    for c in filename.chars() { if c < 127 && c >= 32 && c != 34 && c != 92 { plain.push_char(c) } else { plain.push("?") } }
+    let coded: str = ""
+    std.url.encode_component(mut coded, filename)
+    "${if inline { "inline" } else { "attachment" }}; filename=\"$plain\"; filename*=UTF-8''$coded"
+}
+
+/// The type to send a file as, and whether a browser may show it.
+priv fn serving(config: Config, content_type: str, download: bool) -> (str, bool) {
+    let given: str = if content_type.is_empty() { OCTETS.clone() } else { content_type.clone() }
+    if config.binary_types.contains(given) { return (OCTETS.clone(), false) }
+    (given, !download && config.inline_types.contains(given))
+}
+
+/// The MD5 of `bytes` in Base64, which S3, GCS and Rails use to notice damaged files.
+pub fn checksum(bytes: [u8]) -> str { std.enc.base64_str(std.crypto.md5(bytes), .Standard) }
+
+test "files are what their bytes say" {
+    assert identify(b"\x89PNG\r\n\x1a\n....", "a.jpg", "image/jpeg") == "image/png"
+    assert identify(b"RIFF1234WEBPVP8 ", "a", "") == "image/webp"
+    assert identify(b"PK\x03\x04....", "a.docx", "").contains("wordprocessingml")
+    assert identify(b"PK\x03\x04....", "a.png", "image/png") == "application/zip"
+    assert identify(b"<script>alert(1)</script>", "cat.png", "image/png") == "text/html"
+    assert identify(b"  <?xml version='1.0'?><svg onload='x'/>", "cat.txt", "text/plain") == "image/svg+xml"
+    assert identify(b"hello", "cat.png", "image/png") == "text/plain"
+    assert identify(b"a,b\n1,2", "a.csv", "application/vnd.ms-excel") == "text/csv"
+    assert identify(b"\x00\x01\x02\x03", "a", "x/y\r\nEvil: 1") == OCTETS
+    assert identify(b"", "", "") == OCTETS
+    assert identify(b"\x00\x00\x00\x20ftypmp42....", "a.mp4", "") == "video/mp4"
+}
+
+test "names are safe to send and to store" {
+    assert safe_name("../../etc/passwd") == "passwd"
+    assert safe_name("C:\\Users\\me\\cat.png") == "cat.png"
+    assert safe_name("a\r\nb\"c.png") == "ab-c.png"
+    assert safe_name("") == "file" && safe_name("..") == "file" && safe_name("a/..") == "file"
+    assert safe_name("Grüße 🐱.png") == "Grüße 🐱.png"
+    assert safe_name("photo\u{202e}gpj.exe") == "photogpj.exe"
+    assert safe_name("${"ä".repeat(300)}.png").len() < 200
+    assert disposition("Grüße.png", false) == "attachment; filename=\"Gr??e.png\"; filename*=UTF-8''Gr%C3%BC%C3%9Fe.png"
+    assert checksum(b"hello") == "XUFAKrxLKna5cZ2REBfFkg=="
+}
+
+test "a playlist isn't a film, whatever it's called" {
+    for name in ["x.ogv", "x.mp4", "x.webm"] { assert !is_film(identify(b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n", name, "video/ogg")) }
+    assert is_film(identify(b"OggS\x00\x02", "x.ogv", ""))
+}

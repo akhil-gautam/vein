@@ -1,6 +1,6 @@
 # Vein
 
-> A Rails-like framework for JSON REST APIs in Blood, a pre-alpha compiled language. Resourceful routes, models with validations, migrations, generators and request tests, on SQLite or PostgreSQL.
+> A Rails-like framework for JSON REST APIs in Blood, a pre-alpha compiled language. Resourceful routes, models with validations, migrations, background jobs, file uploads, generators and request tests, on SQLite or PostgreSQL.
 
 To build an app with Vein, read the API reference below: it is complete and written for agents. To change Vein itself, read AGENTS.md.
 
@@ -20,6 +20,8 @@ To build an app with Vein, read the API reference below: it is complete and writ
 - [Queries](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/queries.md): filters, grouping, batches, scopes, raw SQL
 - [Migrations](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/migrations.md): changing the schema
 - [Column types](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/types.md): dates, decimals, UUIDs, JSON, arrays, ranges, enums
+- [Background jobs](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/jobs.md): Pulse, jobs in the app's database
+- [Files](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/storage.md): uploads, S3, Google Cloud Storage, thumbnails, direct uploads
 - [Encryption and passwords](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/encryption.md): encrypted columns, hashed passwords
 - [Several databases](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/databases.md): replicas, a second database, shards
 - [Errors](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/errors.md): statuses and response bodies
@@ -32,5 +34,6 @@ To build an app with Vein, read the API reference below: it is complete and writ
 
 - [Vein for Rails developers](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/rails.md)
 - [ActiveRecord, section by section](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/activerecord.md): where each feature is, or that it is missing
+- [Active Storage, section by section](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/activestorage.md)
 - [How Vein works](https://raw.githubusercontent.com/akhil-gautam/vein/main/docs/architecture.md)
 - [Working on Vein](https://raw.githubusercontent.com/akhil-gautam/vein/main/AGENTS.md)

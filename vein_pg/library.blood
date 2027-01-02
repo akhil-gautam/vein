@@ -146,11 +146,14 @@ pub fn prepare(schema: str) needs { sql.Db } fails { sql.Error } {
     for q in steps { let _ = q.clone().with_prepare(.Never).exec()? }
 }
 
-pub fn pool(connections: u64 = 1) -> sql.pg.PoolConfig needs { std.sys.Env } fails { pg.Error } {
+/// A test with several connections names its schema here, because `empty_schema` only sets it for one.
+pub fn pool(connections: u64 = 1, schema: str = "") -> sql.pg.PoolConfig needs { std.sys.Env } fails { pg.Error } {
     let url = vein.env("TEST_DATABASE_URL", "")
     // These tests need a PostgreSQL they may fill. Without one, run: blood test --skip-tag postgres
     assert url != ""
-    let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+    let server = pg.Config.from_url(url)?
+    if !schema.is_empty() { server.options = "-c search_path=$schema" }
+    let config = sql.pg.PoolConfig.from_pg(server)
     config.max_size = connections
     config
 }

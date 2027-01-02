@@ -7,7 +7,7 @@ Tests send requests straight to your app, with no server, no sockets and no data
 namespace blog.posts
 
 test "a post needs a title" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
+    provide { blog.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let res = vein.request(.Post, "/posts", body: r#"{"title":"","body":"Hi"}"#)
         assert res.status == 422
         assert vein.body_text(res).contains("can't be blank")
@@ -24,6 +24,7 @@ Each test builds its own world:
 
 | Layer | Why |
 |---|---|
+| `blog.Fakes` | A group of layers in `tests/fakes.blood`, with the next three |
 | `std.sys.Clock.Test` | A clock that doesn't depend on the real time |
 | `std.sys.Random.Fixed` | The same random numbers on every run |
 | `std.Log.Null` | Drops the logs |
@@ -31,6 +32,8 @@ Each test builds its own world:
 | `blog.App, vein.Rack` | Your app |
 
 Every test gets a new database, so tests can't affect each other, and there's nothing to clean up. Add middleware after `vein.Rack` if you're testing it. If your `App` takes parameters, pass test values: `store.App("s3cret")`.
+
+For an app with [jobs](jobs.md#testing), also provide `blog.Work`. With [files](storage.md#testing), the generator adds their stand-ins to `Fakes`.
 
 ## Sending requests
 

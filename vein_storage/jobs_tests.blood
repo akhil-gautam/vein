@@ -1,0 +1,12 @@
+/// Deleting, tested from the inside.
+namespace vein_storage
+
+test "a process that ends in the middle of a purge leaves a job behind" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Settings.Fake, Files.Memory, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([vein_pulse.migration(1), migration(2)])) } {
+        let b = store(file("b.txt", [98]))?
+        // The process died before it deleted the file.
+        let _ = drop_rows(b.id)?
+        assert vein.from<Blob>().count()? == 0 && Files.exists(b.service, b.key)?
+        assert vein_pulse.waiting<Work>()? == [Work { task: "remove", service: b.service.clone(), key: b.key.clone() }]
+    }
+}

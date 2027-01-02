@@ -10,6 +10,7 @@ Blood code says which services it uses (`needs { sql.Db }`), and `provide { ... 
 provide {
     vein.Log(.{}),                                    // std.Log
     sql.sqlite.Open(path, readers: vein.workers()),   // sql.Db
+    vein.Extension.None,                              // vein.Extension: background work
     App,                                              // vein.Application: your routes and dispatch
     vein.Rack,                                        // http.App: turns requests into actions
     vein.RequestLog,                                  // http.App: wraps the one above
@@ -17,6 +18,8 @@ provide {
     vein.run(migrations())
 }
 ```
+
+`vein.Extension` is where packages add background work and commands. An app without any provides `vein.Extension.None`. [Jobs](jobs.md) replace it with `vein_pulse.Workers`.
 
 Each layer can use the ones listed before it. That's why tests are cheap: they swap the database, clock and log for test versions, and everything above stays the same.
 
@@ -76,6 +79,15 @@ Only a model with callbacks, dependents or counters needs more than one statemen
 | `vein/supervisor.blood` | Starting, replacing and stopping server processes |
 | `vein/log.blood` | `Log`, which writes in batches |
 | `vein/testing.blood` | `request` and `body_text` |
+| `vein_pulse/job.blood`, `vein_pulse/store.blood` | What a job is, and storing one |
+| `vein_pulse/worker.blood`, `vein_pulse/repeat.blood` | The threads that run jobs, and repeating ones |
+| `vein_pulse/manage.blood` | The `jobs:` commands, and `work_off` for tests |
+| `vein_storage/files.blood` | The settings, and `Files`: the service behind every place that keeps files |
+| `vein_storage/disk.blood`, `s3.blood`, `gcs.blood` | Those places |
+| `vein_storage/blob.blood`, `attach.blood` | Files and what ties them to records |
+| `vein_storage/links.blood`, `form.blood`, `token.blood` | Links, uploads, and the signatures that protect them |
+| `vein_storage/transform.blood`, `media.blood`, `heif.blood` | Images, previews through `ffmpeg` and `pdftoppm`, and the size of HEIC and AVIF files |
+| `vein_storage/types.blood` | Recognizing a file's type from its content |
 | `vein_pg/` | Tests of everything above on a real PostgreSQL |
 | `vein_cli/` | The `vein` command: names, templates, and a plan of file changes that is written only if all of it can be |
 
@@ -90,6 +102,12 @@ Only a model with callbacks, dependents or counters needs more than one statemen
 **Nothing loads by itself.** In Rails, `book.author` may run a query. Here, each query is a call you can see, and it can fail, so the compiler makes you say what happens then.
 
 **Callbacks return SQL.** One that runs with a write can't do anything else, such as calling another service while the transaction holds its locks.
+
+**Jobs are rows in your database.** A queue of its own would be faster, but then a job could run for a record that was rolled back, or get lost when the queue is down.
+
+**A file is uploaded before its record is saved.** The other way round, a saved record could lack its file. If saving fails, the file is deleted, and if the process dies in between, the daily job finds it.
+
+**Programs never see a file that only claims to be a video.** `ffmpeg` also reads playlists, which can name other files, so the content has to show the type.
 
 **Database causes stay in the log.** An error message can reveal table names or data.
 

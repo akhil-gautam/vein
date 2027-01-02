@@ -1,0 +1,272 @@
+/// Pulse on in-memory SQLite. `vein_pg/pulse_tests.blood` runs the same on PostgreSQL, with real threads.
+namespace vein_pulse.tests
+
+/// What a job does here is add its word to `said`.
+@derive(std.Json, Eq, Show)
+struct Say { word: str, after: str = "", queue: str = "default", priority: i64 = 0 }
+
+impl vein_pulse.Job for Say {
+    fn name() -> str { "say" }
+    fn settings(s: Say) -> vein_pulse.Settings { vein_pulse.Settings { queue: s.queue.clone(), priority: s.priority } }
+    fn before_enqueue(mut s: Say) -> bool {
+        s.word = s.word.trim().clone()
+        !s.word.is_empty()
+    }
+}
+
+/// Fails as it's told until its last attempt.
+@derive(std.Json, Eq, Show)
+struct Shaky { how: str, good_at: i64 = 3 }
+
+impl vein_pulse.Job for Shaky {
+    fn name() -> str { "shaky" }
+    fn settings(_s: Shaky) -> vein_pulse.Settings { vein_pulse.Settings { attempts: 3, wait: .Seconds(60) } }
+}
+
+@derive(std.Json, Eq, Show)
+struct Limited { word: str, key: str, drop: bool = false }
+
+impl vein_pulse.Job for Limited {
+    fn name() -> str { "limited" }
+    fn settings(l: Limited) -> vein_pulse.Settings {
+        vein_pulse.Settings { limit: .Some(vein_pulse.Limit { key: l.key.clone(), to: 1, otherwise: if l.drop { .Drop } else { .Wait } }) }
+    }
+}
+
+/// Three rows in a step, then one more step. It fails once at the row `bad`.
+@derive(std.Json, Copy, Eq, Show)
+struct Stepped { bad: i64 }
+
+impl vein_pulse.Job for Stepped { fn name() -> str { "stepped" } }
+
+fn say(word: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO said (word) VALUES ($word)".exec()? }
+
+fn said() -> str needs { sql.Db } fails { sql.Error } {
+    let words: str = sql"SELECT coalesce(group_concat(word, ' '), '') FROM (SELECT word FROM said ORDER BY id) AS w".scalar<str>()?
+    words
+}
+
+layer Work: vein_pulse.Jobs needs { sql.Db, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        match run.name {
+            "say" => {
+                let job = run.job<Say>()?
+                say(job.word)?
+                if !job.after.is_empty() { let _ = vein_pulse.later(Say { word: job.after.clone() })? }
+            },
+            "shaky" => shaky(run)?,
+            "limited" => say(run.job<Limited>()?.word)?,
+            "stepped" => stepped(mut run)?,
+            _ => fail run.unknown(),
+        }
+    }
+    fn repeats() -> Vec<vein_pulse.Repeat> { [vein_pulse.every(3600, Say { word: "tick" }), vein_pulse.cron("0 3 * * *", Say { word: "night" }), vein_pulse.cron("nonsense", Say { word: "x" })] }
+    fn failed(run: vein_pulse.Run, why: str) fails { vein.Error, sql.Error } { say("failed:${run.name}:$why")? }
+    fn discarded(run: vein_pulse.Run, why: str) fails { vein.Error, sql.Error } { say("discarded:${run.name}:$why")? }
+}
+
+fn shaky(run: vein_pulse.Run) needs { sql.Db } fails { vein_pulse.Failure, vein.Error, sql.Error } {
+    let job = run.job<Shaky>()?
+    say("${job.how}${run.attempt}")?
+    if run.attempt.to_i64() >= job.good_at { return }
+    match job.how {
+        "again" => fail vein_pulse.again("not yet"),
+        "twice" => fail vein_pulse.Failure.Retry { why: "not yet", attempts: .Some(2), seconds: .Some(0) },
+        "stop" => fail vein_pulse.Failure.Stop { why: "broken" },
+        "discard" => fail vein_pulse.Failure.Discard { why: "gone" },
+        "missing" => fail vein.Error.NotFound { detail: "no such user" },
+        _ => { let _ = sql"SELECT * FROM nowhere".exec()? },
+    }
+}
+
+fn stepped(mut run: vein_pulse.Run) needs { sql.Db } fails { vein_pulse.Failure, sql.Error } {
+    let bad = run.job<Stepped>()?.bad
+    run.step("rows") { mut step =>
+        let done: i64 = std.num.parse_i64(step.cursor()) ?? 0
+        for row in done + 1..4 {
+            let before = sql"SELECT count(*) FROM said WHERE word = ${"row$row"}".scalar<i64>()?
+            say("row$row")?
+            if row == bad && before == 0 { fail vein_pulse.again("row $row") }
+            step.advance("$row")?
+        }
+    }?
+    run.step("end") { mut _run => say("end")? }?
+}
+
+fn migrations() -> Vec<sql.Migration> {
+    vein.for_sqlite([
+        vein_pulse.migration(1),
+        vein.migration(2, "said", [vein.create_table("said", [vein.id(), vein.column("word", .Text)])]),
+    ])
+}
+
+fn skip(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+
+fn states() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${e.name}:${e.state}:${e.attempt}" for e in vein.from<vein_pulse.Entry>().order("id").all()?]
+}
+
+test "jobs run in order of priority, and can add others" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        assert vein_pulse.later(Say { word: " one ", after: "three" })? is .Some(_)
+        assert vein_pulse.later(Say { word: "   " })? is .None
+        assert vein_pulse.later(Say { word: "two" })? is .Some(_)
+        assert vein_pulse.later(Say { word: "first", priority: -1 })? is .Some(_)
+        assert vein_pulse.later(Say { word: "last" }, priority: .Some(9))? is .Some(_)
+        assert vein_pulse.waiting<Say>()?.len() == 4
+        assert vein_pulse.work_off()? == 5
+        assert said()? == "first one two three last"
+        assert states()? == []
+        vein_pulse.now(Say { word: "now" })?
+        assert said()? == "first one two three last now"
+    }
+}
+
+test "jobs wait for their time" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        skip(1000)
+        let _ = vein_pulse.later(Say { word: "minute" }, after: 60)?
+        let _ = vein_pulse.later(Say { word: "hour" }, at: .Some(vein.DateTime { micros: 4_600_000_000 }))?
+        assert vein_pulse.work_off()? == 0
+        skip(61)
+        assert vein_pulse.work_off()? == 1
+        skip(3600)
+        assert vein_pulse.work_off()? == 1
+        assert said()? == "minute hour"
+        let .Some(id) = vein_pulse.later(Say { word: "early" }, after: 999)? else { assert false; return }
+        assert vein_pulse.retry(id)? && vein_pulse.work_off()? == 1
+    }
+}
+
+test "many jobs at once, and in a transaction" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        let jobs: Vec<Say> = [Say { word: "w$n" } for n in 0..1203]
+        assert vein_pulse.later_all(jobs)? == 1203
+        assert sql"SELECT count(*) FROM pulse_jobs".scalar<i64>()? == 1203
+        let _ = sql"DELETE FROM pulse_jobs".exec()?
+        let plans: Vec<vein_pulse.Planned> = []
+        if vein_pulse.plan(Say { word: "a" }) is .Some(p) { plans.push(p) }
+        if vein_pulse.plan(Shaky { how: "stop" }) is .Some(p) { plans.push(p) }
+        assert vein_pulse.enqueue(plans)? == 2
+        assert states()? == ["say:ready:0", "shaky:ready:0"]
+        let _ = sql"DELETE FROM pulse_jobs".exec()?
+        let undone: Option<()> = try {
+            sql.tx_write { mut tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let _ = vein_pulse.later(Say { word: "never" })?
+                    fail sql.Error.Usage
+                }
+            }?
+        }
+        assert undone is .None && states()? == []
+        for q in vein_pulse.queries(Say { word: "callback" }) { let _ = q.exec()? }
+        assert vein_pulse.queries(Say { word: "" }).is_empty()
+        assert vein_pulse.work_off()? == 1 && said()? == "callback"
+    }
+}
+
+test "failed jobs run again, or not" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        for how in ["again", "twice", "stop", "discard", "missing", "sql"] { let _ = vein_pulse.later(Shaky { how: how.clone() })? }
+        assert vein_pulse.work_off()? == 7
+        assert said()? == "again1 twice1 twice2 failed:shaky:not yet stop1 failed:shaky:broken discard1 discarded:shaky:gone missing1 sql1"
+        assert states()? == ["shaky:scheduled:1", "shaky:failed:2", "shaky:failed:1", "shaky:scheduled:1", "shaky:scheduled:1"]
+        skip(70)
+        assert vein_pulse.work_off()? == 3
+        skip(70)
+        assert vein_pulse.work_off()? == 3
+        assert states()? == ["shaky:failed:2", "shaky:failed:1"]
+        assert vein_pulse.retry_failed()? == 2
+        assert vein_pulse.work_off()? == 3
+        assert vein_pulse.discard_failed()? == 2
+        let _ = sql"INSERT INTO pulse_jobs (name, args, queue, priority, state, run_at, enqueued_at, attempt, attempts, wait, limit_to, progress, error) VALUES ('old', '{}', 'default', 0, 'ready', ${vein.DateTime.now()}, ${vein.DateTime.now()}, 0, 5, 3, 1, '', '')".exec()?
+        let _ = vein_pulse.work_off()?
+        assert vein.from<vein_pulse.Entry>().first()? is .Some(e) && e.state == "failed" && e.error == "no job is called old"
+    }
+}
+
+test "limits hold jobs back, or drop them" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        let _ = vein_pulse.later(Limited { word: "a", key: "k" })?
+        let _ = vein_pulse.later(Limited { word: "b", key: "k" })?
+        // Another process runs the first one.
+        let _ = sql"INSERT INTO pulse_workers (id, beat_at, ending) VALUES ('other', ${vein.DateTime.now()}, false)".exec()?
+        let _ = sql"UPDATE pulse_jobs SET state = 'running', worker = 'other', attempt = 1 WHERE id = 1".exec()?
+        assert vein_pulse.work_off()? == 0
+        assert states()? == ["limited:running:1", "limited:blocked:0"]
+        assert vein_pulse.later(Limited { word: "c", key: "k", drop: true })? is .None
+        assert vein_pulse.later(Limited { word: "d", key: "other", drop: true })? is .Some(_)
+        assert vein_pulse.work_off()? == 1
+        assert !vein_pulse.discard(1)?
+        // That process dies. Its job fails, and the next one may run.
+        skip(61)
+        vein_pulse.look_after_once()?
+        assert vein_pulse.work_off()? == 1
+        assert states()? == ["limited:failed:1"]
+        assert said()? == "d failed:limited:the process that ran it ended b"
+        assert vein_pulse.discard(1)? && !vein_pulse.discard(1)?
+    }
+}
+
+test "a job goes on with the step it was in" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        let _ = vein_pulse.later(Stepped { bad: 3 })?
+        assert vein_pulse.work_off()? == 1
+        // It got further, so this attempt doesn't count, although it has only one.
+        assert states()? == ["stepped:scheduled:0"]
+        assert std.text.join([e.error.clone() for e in vein.from<vein_pulse.Entry>().all()?], ",") == "row 3"
+        skip(10)
+        assert vein_pulse.work_off()? == 1
+        assert said()? == "row1 row2 row3 row3 end"
+        assert states()? == []
+        let _ = vein_pulse.later(Stepped { bad: 1 })?
+        let _ = sql"DELETE FROM said".exec()?
+        assert vein_pulse.work_off()? == 1
+        assert states()? == ["stepped:failed:1"]
+        // A process that is about to stop hands the job on after each row.
+        let _ = sql"DELETE FROM pulse_jobs".exec()?
+        let _ = sql"DELETE FROM said".exec()?
+        let _ = vein_pulse.later(Stepped { bad: 9 })?
+        let _ = sql"INSERT INTO pulse_workers (id, beat_at, ending) VALUES ('work_off', ${vein.DateTime.now()}, true)".exec()?
+        assert vein_pulse.work_off(2)? == 2
+        assert said()? == "row1 row2"
+        assert states()? == ["stepped:ready:0"]
+        let _ = sql"UPDATE pulse_workers SET ending = false".exec()?
+        assert vein_pulse.work_off()? == 1
+        assert said()? == "row1 row2 row3 end"
+    }
+}
+
+test "queues can be paused, counted and listed" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        let _ = vein_pulse.later(Say { word: "a", queue: "mail" })?
+        let _ = vein_pulse.later(Say { word: "b" })?
+        let _ = vein_pulse.later(Say { word: "c" }, queue: "mail")?
+        vein_pulse.pause("mail")?
+        vein_pulse.pause("mail")?
+        assert vein_pulse.paused()? == ["mail"]
+        assert vein_pulse.work_off()? == 1
+        assert vein_pulse.counts()? == [vein_pulse.Count { queue: "mail", state: "ready", jobs: 2 }]
+        vein_pulse.resume("mail")?
+        assert vein_pulse.work_off()? == 2 && said()? == "b a c"
+    }
+}
+
+test "repeating jobs run once for each time" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Work } {
+        skip(1_000_000)
+        vein_pulse.look_after_once()?
+        assert states()? == []
+        // 999,998,800 is the next full hour. Two processes look at the same moment.
+        skip(3600)
+        vein_pulse.look_after_once()?
+        vein_pulse.look_after_once()?
+        assert vein_pulse.waiting<Say>()? == [Say { word: "tick" }]
+        let _ = vein_pulse.work_off()?
+        // After a long break, each runs once.
+        skip(1_000_000)
+        vein_pulse.look_after_once()?
+        assert vein_pulse.work_off()? == 2
+        assert said()? == "tick tick night"
+    }
+}

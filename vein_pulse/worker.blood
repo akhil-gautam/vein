@@ -1,0 +1,581 @@
+/// Running jobs: the threads that take them, and the one that looks after the rest.
+namespace vein_pulse
+
+/// Threads that run jobs, and the queues they take them from.
+pub struct Pool {
+    /// The first queue with a job goes first: `["urgent", "default"]`. `"*"` is every queue and `"mail*"`
+    /// every one that starts with `mail`.
+    pub queues: Vec<str> = ["*"],
+    /// In each process, or 0 for as many as the `Config` says.
+    pub threads: u64 = 0,
+    /// How often an idle pool looks for work.
+    pub poll_ms: u64 = 100,
+}
+
+pub struct Config {
+    pub pools: Vec<Pool> = [Pool {}],
+    /// For a pool that doesn't say. Give it `vein_pulse.threads()`, so that `JOB_THREADS` can change it.
+    /// With 0, this process runs no jobs at all.
+    pub threads: u64 = 3,
+    /// Runs jobs in the server's processes too. With false, only `blood run app.main -- jobs` does.
+    pub in_server: bool = true,
+}
+
+/// How many threads of each process run jobs: the `JOB_THREADS` environment variable, or 3. With 0 a
+/// process runs none.
+pub fn threads() -> u64 needs { std.sys.Env } {
+    let n: Option<u64> = try std.num.parse_u64(vein.env("JOB_THREADS", "3"))
+    std.num.min(n ?? 3, 200)
+}
+
+/// The database connections that jobs need on top of those for requests: `pool.max_size += vein_pulse.connections()`.
+/// It's one for each thread, and two that look after the rest. Pass the pools of your [[Config]], if it has any.
+pub fn connections(pools: [Pool] = []) -> u64 needs { std.sys.Env } {
+    let usual = threads()
+    if usual == 0 { return 0 }
+    let n: u64 = if pools.len() == 0 { usual } else { 0 }
+    for p in pools { n += if p.threads == 0 { usual } else { p.threads } }
+    n + 2
+}
+
+/// Seconds between two signs of life of a process.
+priv const BEAT: i64 = 10
+
+/// Seconds without one after which a process counts as gone, and its jobs as failed.
+priv const GONE: i64 = 60
+
+/// A thread that waited longer than this many seconds for its job doesn't run it. It may be given back soon.
+priv const LATE: u64 = 30
+
+/// What the threads of one process share.
+priv struct Floor {
+    worker: str,
+    /// When this process last gave a sign of life, in nanoseconds of its own clock, or 0.
+    beat: std.sync.Atomic<u64>,
+    /// Jobs that run at the moment.
+    busy: std.sync.Atomic<u64>,
+    /// For each pool, when an idle thread may look for work again.
+    next_look: Vec<std.sync.Atomic<u64>>,
+    /// For each thread, the id of the job it's busy with, or 0.
+    held: Vec<std.sync.Atomic<i64>>,
+    /// Whether a queue is paused, as of a second ago.
+    paused: std.sync.Atomic<bool>,
+    /// Whether the signs of life may end.
+    over: std.sync.Atomic<bool>,
+}
+
+/// Runs the app's jobs, and adds the `jobs:` commands. List it after the database and the app's
+/// `vein_pulse.Jobs`:
+///
+///     provide { .., vein.Extension.None, Work, vein_pulse.Workers(.{ threads: vein_pulse.threads() }), App, .. }
+pub layer Workers(move config: Config): vein.Extension
+    needs { vein.Extension, Jobs, sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    fn has_background() -> bool { true }
+
+    fn background(stop: std.sync.Atomic<bool>, alone: bool, drain_ms: Option<u64>) {
+        scope {
+            let others: std.tasks.Task<(), std.tasks.NoError> = fork { vein.Extension.background(stop, alone, drain_ms) }
+            if alone || config.in_server { work(config, stop, drain_ms) }
+            others.join_ok()
+        }
+    }
+
+    fn command(words: [str]) -> Option<u8> {
+        let done: Option<u8> = run_command(words)
+        if done is .Some(_) { done } else { vein.Extension.command(words) }
+    }
+
+    fn usage() -> str { "${vein.Extension.usage()}$USAGE" }
+}
+
+priv fn work(config: Config, stop: std.sync.Atomic<bool>, drain_ms: Option<u64>)
+    needs { Jobs, sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+{
+    if config.threads == 0 { return }
+    for r in Jobs.repeats() {
+        if r.times is .Bad(why) { std.Log.error("a repeating job never runs", [.Str("cause", why)]) }
+    }
+    let sizes: Vec<u64> = [if p.threads == 0 { config.threads } else { p.threads } for p in config.pools]
+    let all: u64 = 0
+    for n in sizes { all += n }
+    let floor = Floor {
+        worker: new_worker(), beat: std.sync.Atomic.new<u64>(0), busy: std.sync.Atomic.new<u64>(0),
+        next_look: [std.sync.Atomic.new<u64>(0) for _ in config.pools],
+        held: [std.sync.Atomic.new<i64>(0) for _ in 0..all], paused: std.sync.Atomic.new<bool>(true), over: std.sync.Atomic.new<bool>(false),
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // On a thread of its own, so that nothing slow makes this process look dead.
+        let pulse: std.tasks.Task<(), std.tasks.NoError> = fork { keep_beating(floor) }
+        let next: u64 = 0
+        for i in 0..config.pools.len() {
+            for _ in 0..sizes[i] {
+                let at = next
+                let one: std.tasks.Task<(), std.tasks.NoError> = fork { take_jobs(floor, config.pools[i], floor.next_look[i], floor.held[at], stop) }
+                tasks.push_linear(move one)
+                next += 1
+            }
+        }
+        look_after(floor, stop, drain_ms)
+        floor.over.store(true, .Release)
+        pulse.join_ok()
+        try { say_goodbye(floor.worker)? } catch {
+            e => std.Log.warn("can't hand back jobs", [.Str("cause", std.text.show(e))]),
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn new_worker() -> str needs { std.sys.Random, std.sys.Clock } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(12)
+    match bytes {
+        .Some(b) => std.enc.hex_str(b),
+        // Without random numbers, the time in nanoseconds has to do.
+        .None => "${std.time.wall_ns()}-${std.sys.Clock.now()}",
+    }
+}
+
+priv fn nap(ms: u64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
+
+/// One thread: takes a job, runs it, and so on until `stop`.
+priv fn take_jobs(floor: Floor, pool: Pool, next_look: std.sync.Atomic<u64>, held: std.sync.Atomic<i64>, stop: std.sync.Atomic<bool>)
+    needs { Jobs, sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock }
+{
+    let pause = std.num.max(pool.poll_ms, 1)
+    // Whether it just had a job. Then there may be another, and it doesn't wait for its turn to look.
+    let working = false
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        // Others would take the jobs of a process that can't show it's alive.
+        let beat = floor.beat.load(.Acquire)
+        let alive = beat > 0 && now.saturating_sub(beat) < (GONE / 2).to_u64() * 1_000_000_000
+        // Of a pool's idle threads, one looks each time.
+        let due = next_look.load(.Acquire)
+        let (_, mine): (u64, bool) = if alive && working { (0, true) } else if alive && due <= now { next_look.compare_exchange(due, now + pause * 1_000_000, .AcqRel, .Acquire) } else { (0, false) }
+        if !mine {
+            nap(std.num.min(pause, 50))
+            continue
+        }
+        let _ = floor.busy.fetch_add(1, .AcqRel)
+        let found: Option<Option<Entry>> = .Some(.None)
+        try { found = .Some(claim(floor.worker, pool.queues, floor.paused.load(.Acquire))?) } catch {
+            e => {
+                std.Log.warn("can't look for jobs", [.Str("cause", std.text.show(e))])
+                found = .None
+            },
+        }
+        match found {
+            .Some(.Some(entry)) => {
+                // There may be more, for the others.
+                next_look.store(0, .Release)
+                held.store(entry.id, .Release)
+                if std.sys.Clock.now() - now > LATE * 1_000_000_000 {
+                    std.Log.warn("job ${entry.name} arrived too late to run now", [.Int("id", entry.id)])
+                } else { run_entry(entry, stop) }
+                held.store(0, .Release)
+                working = true
+            },
+            .Some(.None) => working = false,
+            .None => { working = false; nap(1000) },
+        }
+        let _ = floor.busy.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// Takes the next job from the first of `queues` that has one. `some_paused` says whether a queue is paused: it
+/// only decides how to look, because a paused queue may have very many jobs to read past.
+priv fn claim(worker: str, queues: [str], some_paused: bool) -> Option<Entry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // On PostgreSQL, the query that takes a job looks at the pauses by itself.
+    let held: Vec<str> = if sql.Db.dialect() == .Postgres { [] } else { paused()? }
+    for pattern in queues {
+        let names: Vec<str> = if pattern == "*" && !some_paused && held.is_empty() { ["*"] } else if pattern.ends_with("*") { waiting_queues(pattern[0..pattern.len() - 1])? } else { [pattern.clone()] }
+        for queue in names {
+            if held.contains(queue) { continue }
+            loop {
+                let got: Option<Entry> = take(worker, queue)?
+                let .Some(entry) = got else { break }
+                if entry.limit_key is .None { return .Some(entry) }
+                if admit(entry)? { return .Some(entry) }
+            }
+        }
+    }
+    .None
+}
+
+@derive(sql.Row)
+priv struct Name { name: str }
+
+@derive(Copy, sql.Row)
+priv struct Head { priority: i64, id: i64 }
+
+/// The queues with a job to do whose names start with `prefix`, the one with the most urgent job first. It goes
+/// from name to name in the index, and doesn't read the jobs.
+priv fn waiting_queues(prefix: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return waiting_queues_one_by_one(prefix)? }
+    // In characters, as the database counts them.
+    let length: i64 = 0
+    for _ in prefix.chars() { length += 1 }
+    let first = sql"FROM pulse_jobs WHERE state = 'ready' AND queue = names.name ORDER BY priority, id LIMIT 1"
+    sql"WITH RECURSIVE names(name) AS (SELECT min(queue) FROM pulse_jobs WHERE state = 'ready' UNION ALL SELECT (SELECT min(queue) FROM pulse_jobs WHERE state = 'ready' AND queue > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name IS NOT NULL AND substr(name, 1, CAST($length AS integer)) = $prefix AND name NOT IN (SELECT queue FROM pulse_pauses) ORDER BY (SELECT priority $first), (SELECT id $first)".query_as<Name>()?.map { n => n.name.clone() }
+}
+
+/// For SQLite, where Blood has no `WITH RECURSIVE`, and a query costs no trip to a server.
+priv fn waiting_queues_one_by_one(prefix: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<(i64, i64, str)> = []
+    let last: str = ""
+    while sql"SELECT queue AS name FROM pulse_jobs WHERE state = 'ready' AND queue > $last ORDER BY queue LIMIT 1".query_opt<Name>()? is .Some(next) {
+        last = next.name.clone()
+        if !last.starts_with(prefix) { continue }
+        if sql"SELECT priority, id FROM pulse_jobs WHERE state = 'ready' AND queue = $last ORDER BY priority, id LIMIT 1".query_opt<Head>()? is .Some(head) {
+            found.push((head.priority, head.id, last.clone()))
+        }
+    }
+    found.sort()
+    [f.2.clone() for f in found]
+}
+
+/// Finds the job that's next, without reading past others: a queue may have a million. `"*"` is any queue.
+priv fn next_in(queue: str) -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() != .Postgres {
+        // With anything more in it, Blood's SQLite reads and sorts all jobs. So `claim` looks at the pauses.
+        let of: sql.Query = if queue == "*" { sql"" } else { sql" AND queue = $queue" }
+        return sql"SELECT id FROM pulse_jobs WHERE state = 'ready'$of ORDER BY priority, id LIMIT 1"
+    }
+    // "id > 0" chooses the index: see `migration`.
+    let of: sql.Query = if queue == "*" { sql"id > 0" } else { sql"queue = $queue" }
+    sql"SELECT id FROM pulse_jobs WHERE state = 'ready' AND $of AND queue NOT IN (SELECT queue FROM pulse_pauses) ORDER BY priority, id LIMIT 1"
+}
+
+/// Takes the next job of `queue`, or of all of them for `"*"`.
+priv fn take(worker: str, queue: str) -> Option<Entry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if sql.Db.dialect() == .Postgres { return mark(worker, sql"id = (${next_in(queue)} FOR UPDATE SKIP LOCKED)")? }
+    // Reading first keeps an idle worker from stopping others that want to write. And with the query inside the
+    // `UPDATE`, Blood's SQLite reads the whole table.
+    while next_in(queue).scalar_opt<i64>()? is .Some(id) {
+        let got: Option<Entry> = mark(worker, sql"id = $id AND state = 'ready'")?
+        // If not, somebody else was faster.
+        if got is .Some(_) { return got }
+    }
+    .None
+}
+
+/// Writes down that `worker` has the job that `which` finds.
+priv fn mark(worker: str, which: sql.Query) -> Option<Entry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = vein.DateTime.now()
+    let all: sql.Query = sql.Table.cols<Entry>()
+    sql"UPDATE pulse_jobs SET state = CASE WHEN limit_key IS NULL THEN 'running' ELSE 'checking' END, worker = $worker, attempt = attempt + 1, started_at = $now WHERE $which RETURNING $all".returning_opt<Entry>()?
+}
+
+/// Whether a job with a limit may run now. If not, it waits until another one has finished.
+priv fn admit(entry: Entry) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(key) = entry.limit_key else { return true }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            lock_key(key)?
+            let running = sql"SELECT count(*) FROM pulse_jobs WHERE limit_key = $key AND state = 'running'".scalar<i64>()?
+            if running < entry.limit_to {
+                sql"UPDATE pulse_jobs SET state = 'running' WHERE id = ${entry.id} AND state = 'checking' AND worker = ${entry.worker}".exec()? == 1
+            } else {
+                let _ = sql"UPDATE pulse_jobs SET state = 'blocked', worker = NULL, attempt = attempt - 1, started_at = NULL WHERE id = ${entry.id} AND state = 'checking' AND worker = ${entry.worker}".exec()?
+                false
+            }
+        }
+    }?
+}
+
+/// How a run ended.
+priv enum End {
+    Done,
+    Again { why: str, attempts: Option<u64>, seconds: Option<u64> },
+    Discarded { why: str },
+    Stopped { why: str },
+    Interrupted,
+}
+
+/// Runs a job that this process has taken, and deals with how it ended.
+priv fn run_entry(entry: Entry, stop: std.sync.Atomic<bool>) needs { Jobs, sql.Db, std.Log, std.sys.Clock } {
+    let run = run_of(entry)
+    let began = std.sys.Clock.now()
+    let end = perform(mut run)
+    let ms: f64 = (std.sys.Clock.now() - began).to_f64() / 1_000_000.0
+    if end is .Done { std.Log.info("job ${entry.name} done", [.Int("id", entry.id), .Int("attempt", entry.attempt), .Float("ms", ms)]) }
+    // The job did its work. Forgetting to note that would run it again, so keep trying: for about ten minutes,
+    // or one while the process ends.
+    for tried in 0..300 {
+        if tried >= 30 && stop.load(.Acquire) { return }
+        try {
+            settle(entry, run, end)?
+            return
+        } catch {
+            e => std.Log.warn("can't note how job ${entry.name} ended", [.Int("id", entry.id), .Str("cause", std.text.show(e))]),
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(100 * (tried + 1), 2000).to_i64()))
+    }
+}
+
+priv fn run_of(entry: Entry) -> Run {
+    let progress: Option<Progress> = try std.json.decode<Progress>(entry.progress)
+    Run {
+        name: entry.name.clone(), id: entry.id, attempt: entry.attempt.to_u64(), queue: entry.queue.clone(), args: entry.args.clone(),
+        progress: progress ?? Progress {}, worker: entry.worker.clone() ?? "", advanced: false, ending: false,
+    }
+}
+
+priv fn perform(mut run: Run) -> End needs { Jobs } {
+    try {
+        Jobs.perform(mut run)?
+        .Done
+    } catch {
+        Failure.Retry { why, attempts, seconds } => .Again { why, attempts, seconds },
+        Failure.Discard { why } => .Discarded { why },
+        Failure.Stop { why } => .Stopped { why },
+        Failure.Interrupted => .Interrupted,
+        vein.Error.Invalid { errors } => .Again { why: std.text.join(errors.full_messages(), ", "), attempts: .None, seconds: .None },
+        vein.Error.BadRequest { detail } | vein.Error.Unauthorized { detail } | vein.Error.Forbidden { detail } | vein.Error.NotFound { detail } | vein.Error.Conflict { detail } | vein.Error.Unavailable { detail } => .Again { why: detail, attempts: .None, seconds: .None },
+        vein.Error.NoAction { name } => .Again { why: "no action $name", attempts: .None, seconds: .None },
+        sql.Error.Connection => database_end(.Connection),
+        sql.Error.Busy => database_end(.Busy),
+        sql.Error.Timeout => database_end(.Timeout),
+        sql.Error.UniqueViolation => database_end(.UniqueViolation),
+        sql.Error.ForeignKeyViolation => database_end(.ForeignKeyViolation),
+        sql.Error.Constraint => database_end(.Constraint),
+        sql.Error.Syntax { at } => database_end(.Syntax { at }),
+        sql.Error.NotFound => database_end(.NotFound),
+        sql.Error.Decode => database_end(.Decode),
+        sql.Error.Transaction => database_end(.Transaction),
+        sql.Error.MigrationMismatch { version } => database_end(.MigrationMismatch { version }),
+        sql.Error.Usage => database_end(.Usage),
+        sql.Error.Internal => database_end(.Internal),
+    }
+}
+
+priv fn database_end(e: sql.Error) -> End { .Again { why: "database: ${std.text.show(e)}", attempts: .None, seconds: .None } }
+
+/// Seconds until the next attempt of a job that has run `attempt` times.
+priv fn wait_seconds(entry: Entry, seconds: Option<u64>) -> f64 {
+    let base: i64 = match seconds {
+        .Some(s) => std.num.min(s, 1_000_000_000).to_i64(),
+        .None => if entry.wait >= 0 { entry.wait } else {
+            let n = std.num.min(entry.attempt, 100)
+            n * n * n * n + 2
+        },
+    }
+    // Spread by the id, which needs no random numbers.
+    base.to_f64() * (1.0 + (entry.id.rem_floor(1000) * 379 % 1000).to_f64() * 0.00015)
+}
+
+/// PostgreSQL has no zero bytes in a text.
+priv fn clean(why: str) -> str { why.replace("\u{0}", "") }
+
+/// Writes down how `entry` ended. Nothing happens if another process has taken it over since.
+priv fn settle(entry: Entry, run: Run, end: End) needs { Jobs, sql.Db, std.Log, std.sys.Clock } fails { sql.Error } {
+    let since: sql.Query = match entry.started_at { .Some(at) => sql"started_at = $at", .None => sql"started_at IS NULL" }
+    let mine = sql"WHERE id = ${entry.id} AND worker = ${entry.worker} AND attempt = ${entry.attempt} AND $since AND state IN ('running', 'checking')"
+    match end {
+        .Done => { let _ = leave(entry, sql"DELETE FROM pulse_jobs $mine")? },
+        .Interrupted => { let _ = leave(entry, sql"UPDATE pulse_jobs SET state = 'ready', worker = NULL, started_at = NULL, attempt = attempt - 1 $mine")? },
+        .Discarded { why } => {
+            if !leave(entry, sql"DELETE FROM pulse_jobs $mine")? { return }
+            std.Log.info("job ${entry.name} discarded", [.Int("id", entry.id), .Str("cause", why)])
+            tell(entry, run, why, true)
+        },
+        .Again { why, attempts, seconds } => {
+            let allowed: i64 = match attempts {
+                .Some(n) => std.num.min(n, 1_000_000).to_i64(),
+                .None => entry.attempts,
+            }
+            // A run that got further doesn't count, or a long job would use up its attempts.
+            if entry.attempt >= allowed && !run.advanced { return give_up(entry, run, why, mine)? }
+            let seconds = wait_seconds(entry, seconds)
+            let at = vein.DateTime { micros: vein.DateTime.now().micros + (seconds * 1_000_000.0).to_i64() }
+            let count: i64 = if run.advanced { entry.attempt - 1 } else { entry.attempt }
+            if leave(entry, sql"UPDATE pulse_jobs SET state = 'scheduled', run_at = $at, worker = NULL, started_at = NULL, attempt = $count, error = ${clean(why)} $mine")? {
+                std.Log.warn("job ${entry.name} failed, trying again", [.Int("id", entry.id), .Int("attempt", entry.attempt), .Float("seconds", seconds), .Str("cause", why)])
+            }
+        },
+        .Stopped { why } => give_up(entry, run, why, mine)?,
+    }
+}
+
+priv fn give_up(entry: Entry, run: Run, why: str, mine: sql.Query) needs { Jobs, sql.Db, std.Log } fails { sql.Error } {
+    if !leave(entry, sql"UPDATE pulse_jobs SET state = 'failed', worker = NULL, error = ${clean(why)} $mine")? { return }
+    std.Log.error("job ${entry.name} failed", [.Int("id", entry.id), .Int("attempt", entry.attempt), .Str("cause", why)])
+    tell(entry, run, why, false)
+}
+
+/// Lets the app know. The job is settled already, so what goes wrong here only goes to the log.
+priv fn tell(entry: Entry, run: Run, why: str, discarded: bool) needs { Jobs, std.Log } {
+    let told: Option<()> = try { if discarded { Jobs.discarded(run, why)? } else { Jobs.failed(run, why)? } }
+    if told is .None { std.Log.error("the callback for job ${entry.name} failed", [.Int("id", entry.id)]) }
+}
+
+/// Runs `change`, which ends the running of `entry`, and lets a job go that waited for its limit.
+/// Returns whether `change` found the row.
+priv fn leave(entry: Entry, change: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(key) = entry.limit_key else { return change.exec()? == 1 }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            lock_key(key)?
+            let found = change.exec()? == 1
+            if found { let _ = unblock(key)? }
+            found
+        }
+    }?
+}
+
+/// Lets the next job go that waits for the limit `key`, and returns how many that were.
+priv fn unblock(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let waiting = sql"SELECT id FROM pulse_jobs WHERE limit_key = $key AND state = 'blocked'"
+    if sql.Db.dialect() == .Postgres {
+        return sql"UPDATE pulse_jobs SET state = 'ready' WHERE id = ($waiting AND queue NOT IN (SELECT queue FROM pulse_pauses) ORDER BY priority, id LIMIT 1 FOR UPDATE SKIP LOCKED)".exec()?
+    }
+    // In two steps, and with the pauses only if there are any: see `take`.
+    let held: sql.Query = if paused()?.is_empty() { sql"" } else { sql" AND queue NOT IN (SELECT queue FROM pulse_pauses)" }
+    let .Some(id) = sql"$waiting$held ORDER BY priority, id LIMIT 1".scalar_opt<i64>()? else { return 0 }
+    sql"UPDATE pulse_jobs SET state = 'ready' WHERE id = $id AND state = 'blocked'".exec()?
+}
+
+@derive(Copy, sql.Row)
+priv struct Due { id: i64 }
+
+/// Makes jobs ready whose time has come, and returns how many.
+priv fn wake_scheduled() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = vein.DateTime.now()
+    let due = sql"SELECT id FROM pulse_jobs WHERE state = 'scheduled' AND run_at <= $now ORDER BY run_at LIMIT 500"
+    let ready = sql"UPDATE pulse_jobs SET state = 'ready', enqueued_at = CASE WHEN enqueued_at > ${vein.DateTime.blank()} THEN enqueued_at ELSE $now END"
+    if sql.Db.dialect() == .Postgres { return sql"$ready WHERE id IN ($due FOR UPDATE SKIP LOCKED)".exec()? }
+    // In two steps: see `take`.
+    let ids = due.query_as<Due>()?
+    if ids.is_empty() { return 0 }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let n: i64 = 0
+            for d in ids { n += sql"$ready WHERE id = ${d.id} AND state = 'scheduled'".exec()? }
+            n
+        }
+    }?
+}
+
+/// Gives signs of life until no job of this process runs any more.
+priv fn keep_beating(floor: Floor) needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock } {
+    let next: u64 = 0
+    while !floor.over.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            try {
+                beat(floor.worker)?
+                floor.beat.store(now, .Release)
+                next = now + BEAT.to_u64() * 1_000_000_000
+            } catch {
+                e => {
+                    std.Log.warn("can't show that this process is alive", [.Str("cause", std.text.show(e))])
+                    nap(1000)
+                },
+            }
+        }
+        nap(50)
+    }
+}
+
+/// Wakes scheduled jobs, starts repeating ones and takes back lost ones. After `stop` it waits for the jobs
+/// that still run: for `drain_ms`, or until they're done if nobody would end this process after that.
+priv fn look_after(floor: Floor, stop: std.sync.Atomic<bool>, drain_ms: Option<u64>) needs { Jobs, sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock } {
+    let (next_second, next_round): (u64, u64) = (0, 0)
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        try {
+            if now >= next_round {
+                take_back()?
+                reclaim(floor.worker, floor.held)?
+                next_round = now + BEAT.to_u64() * 1_000_000_000
+            }
+            let _ = wake_scheduled()?
+            if now >= next_second {
+                floor.paused.store(sql"SELECT count(*) FROM pulse_pauses".scalar<i64>()? > 0, .Release)
+                run_repeats()?
+                next_second = now + 1_000_000_000
+            }
+            nap(100)
+        } catch {
+            e => {
+                std.Log.warn("can't look after jobs", [.Str("cause", std.text.show(e))])
+                nap(1000)
+            },
+        }
+    }
+    try { let _ = sql"UPDATE pulse_workers SET ending = true WHERE id = ${floor.worker}".exec()? } catch {
+        e => std.Log.warn("can't tell jobs to stop", [.Str("cause", std.text.show(e))]),
+    }
+    let began = std.sys.Clock.now()
+    while floor.busy.load(.Acquire) > 0 {
+        if drain_ms is .Some(ms) && std.sys.Clock.now() - began > (ms + 1000) * 1_000_000 { return }
+        nap(20)
+    }
+}
+
+/// What [[look_after]] does besides giving signs of life, for a test that moves the clock itself.
+pub fn look_after_once() needs { Jobs, sql.Db, std.Log, std.sys.Clock } fails { sql.Error } {
+    take_back()?
+    let _ = wake_scheduled()?
+    run_repeats()?
+}
+
+/// The time to compare signs of life by. On PostgreSQL it's the database's, because the clocks of several
+/// machines differ.
+priv fn common_time() -> vein.DateTime needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { return vein.DateTime.now() }
+    sql"SELECT clock_timestamp()".scalar<vein.DateTime>()?
+}
+
+priv fn beat(worker: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = common_time()?
+    let _ = sql"INSERT INTO pulse_workers (id, beat_at, ending) VALUES ($worker, $now, false) ON CONFLICT (id) DO UPDATE SET beat_at = excluded.beat_at".exec()?
+}
+
+/// Settles the jobs of processes that are gone: killed, crashed, or cut off from the database. One with
+/// attempts left runs again. Also wakes what waits for a limit that nobody uses.
+priv fn take_back() needs { Jobs, sql.Db, std.Log, std.sys.Clock } fails { sql.Error } {
+    let since = common_time()?.plus(-GONE)
+    let all: sql.Query = sql.Table.cols<Entry>()
+    let lost = sql"SELECT $all FROM pulse_jobs WHERE state IN ('running', 'checking') AND worker IS NOT NULL AND worker NOT IN (SELECT id FROM pulse_workers WHERE beat_at >= $since) ORDER BY id LIMIT 500".query_as<Entry>()?
+    for entry in lost {
+        let run = run_of(entry)
+        if entry.state == "checking" { settle(entry, run, .Interrupted)? } else {
+            settle(entry, run, .Again { why: "the process that ran it ended", attempts: .None, seconds: .Some(0) })?
+        }
+    }
+    let _ = sql"DELETE FROM pulse_workers WHERE beat_at < $since".exec()?
+    // One that's ready in a paused queue may stay there for long, and holds up nobody.
+    let open = sql"queue NOT IN (SELECT queue FROM pulse_pauses)"
+    let stuck = sql"SELECT DISTINCT limit_key FROM pulse_jobs AS b WHERE state = 'blocked' AND b.$open AND NOT EXISTS (SELECT 1 FROM pulse_jobs AS o WHERE o.limit_key = b.limit_key AND (o.state IN ('checking', 'running') OR (o.state = 'ready' AND o.$open)))".query_as<Waiting>()?
+    for w in stuck { let _ = unblock(w.limit_key)? }
+}
+
+/// Settles jobs that the database gave to this process, but no thread is busy with: the connection broke
+/// before the answer came, or before it could be noted how the job ended.
+priv fn reclaim(worker: str, held: [std.sync.Atomic<i64>]) needs { Jobs, sql.Db, std.Log, std.sys.Clock } fails { sql.Error } {
+    // A thread needs a moment to say what it's busy with.
+    let before = vein.DateTime.now().plus(-GONE)
+    let all: sql.Query = sql.Table.cols<Entry>()
+    for entry in sql"SELECT $all FROM pulse_jobs WHERE worker = $worker AND state IN ('running', 'checking') AND started_at < $before ORDER BY id".query_as<Entry>()? {
+        if (held.any { h => h.load(.Acquire) == entry.id }) { continue }
+        let run = run_of(entry)
+        if entry.state == "checking" { settle(entry, run, .Interrupted)? } else {
+            settle(entry, run, .Again { why: "the connection to the database broke while it ran", attempts: .None, seconds: .Some(0) })?
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Waiting { limit_key: str }
+
+/// Hands back what this process still runs. It's about to be killed, so the jobs wait until it has been.
+priv fn say_goodbye(worker: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let all: sql.Query = sql.Table.cols<Entry>()
+    let at = vein.DateTime.now().plus(3)
+    for entry in sql"SELECT $all FROM pulse_jobs WHERE worker = $worker".query_as<Entry>()? {
+        let _ = leave(entry, sql"UPDATE pulse_jobs SET state = 'scheduled', run_at = $at, worker = NULL, started_at = NULL, attempt = attempt - 1 WHERE id = ${entry.id} AND worker = $worker")?
+    }
+    let _ = sql"DELETE FROM pulse_workers WHERE id = $worker".exec()?
+}

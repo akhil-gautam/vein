@@ -1,0 +1,51 @@
+/// Signed texts: what a link carries, so that nobody can make or change one.
+namespace vein_storage
+
+@derive(std.Json)
+priv struct Signed { v: str, p: str, e: i64 = 0 }
+
+/// `value` with a signature, for one purpose only. `expires` is in seconds since 1970, or 0 for never.
+priv fn seal(secret: str, purpose: str, value: str, expires: i64) -> str {
+    let body = std.enc.base64_str(std.bytes.of_str(std.json.encode(Signed { v: value.clone(), p: purpose.clone(), e: expires })), .Url)
+    "$body.${signature(secret, body)}"
+}
+
+priv fn signature(secret: str, body: str) -> str {
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    mac.update(std.bytes.of_str(body))
+    std.enc.hex_str(mac.finish())
+}
+
+/// The value in `token`, if it's ours, for this purpose and not too old. `now` is in seconds.
+priv fn unseal(secret: str, purpose: str, token: str, now: i64) -> Option<str> {
+    match opened(secret, purpose, token, now) { .Some(t) => .Some(t.0), .None => .None }
+}
+
+/// The same, with the second it ends, or 0 for never.
+priv fn opened(secret: str, purpose: str, token: str, now: i64) -> Option<(str, i64)> {
+    let parts: Vec<str> = token.split(".")
+    // Without a secret, everyone could sign.
+    if parts.len() != 2 || secret.is_empty() { return .None }
+    if !std.crypto.ct_eq(std.bytes.of_str(signature(secret, parts[0])), std.bytes.of_str(parts[1])) { return .None }
+    let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .Url)
+    let .Some(bytes) = raw else { return .None }
+    let read: Option<Signed> = try std.json.decode_bytes<Signed>(bytes)
+    let .Some(signed) = read else { return .None }
+    if signed.p != purpose || (signed.e != 0 && signed.e < now) { return .None }
+    .Some((signed.v.clone(), signed.e))
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { vein.DateTime.now().micros.div_floor(1_000_000) }
+
+test "a token is good for one purpose, one secret and its time" {
+    let token = seal("s", "blob", "7", 100)
+    assert unseal("s", "blob", token, 100) == .Some("7")
+    assert unseal("s", "blob", token, 101) is .None
+    assert unseal("s", "attach", token, 1) is .None
+    assert unseal("t", "blob", token, 1) is .None
+    assert unseal("s", "blob", "${token}0", 1) is .None
+    assert unseal("s", "blob", "x$token", 1) is .None
+    assert unseal("", "blob", seal("", "blob", "7", 0), 1) is .None
+    assert unseal("s", "blob", seal("s", "blob", "ü/?\"", 0), 1) == .Some("ü/?\"")
+    for bad in ["", ".", "a.b", "a.b.c"] { assert unseal("s", "blob", bad, 1) is .None }
+}

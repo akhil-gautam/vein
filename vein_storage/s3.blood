@@ -1,0 +1,260 @@
+/// Amazon S3, and the services that speak its language: Cloudflare R2, MinIO, DigitalOcean Spaces, Backblaze B2.
+namespace vein_storage
+
+/// A bucket and the key to it.
+pub struct Bucket {
+    pub name: str,
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    /// Of temporary credentials.
+    pub session_token: str = "",
+    pub region_name: str = "us-east-1",
+    /// Where the service is, such as `https://<account>.r2.cloudflarestorage.com`. Empty for Amazon.
+    pub endpoint: str = "",
+    /// Whether the bucket's name is in the path and not in the host's name. That's so with an `endpoint`,
+    /// unless you say otherwise.
+    pub path_style: Option<bool> = .None,
+    /// Links never end, and need no signature. The bucket's policy has to let everyone read.
+    pub public: bool = false,
+    /// What browsers and CDNs are told for each new file, such as `public, max-age=31536000`.
+    pub cache_control: str = "",
+    /// Encrypts new files: `AES256` or `aws:kms`.
+    pub encryption: str = "",
+    /// How long one request may take.
+    pub timeout_seconds: u64 = 60,
+    /// How often a request that failed for no fault of ours is sent again.
+    pub retries: u64 = 2,
+}
+
+/// A bucket from the environment variables that Amazon's own tools use: `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` and `AWS_ENDPOINT_URL`.
+pub fn bucket(name: str) -> Bucket needs { std.sys.Env } {
+    Bucket {
+        name: name.clone(), access_key_id: vein.env("AWS_ACCESS_KEY_ID", ""), secret_access_key: vein.env("AWS_SECRET_ACCESS_KEY", ""),
+        session_token: vein.env("AWS_SESSION_TOKEN", ""), region_name: vein.env("AWS_REGION", "us-east-1"), endpoint: vein.env("AWS_ENDPOINT_URL", ""),
+    }
+}
+
+/// Keeps the files of the service `name` in a bucket. It needs a key that may get, put and delete objects.
+pub layer S3(name: str, move bucket: Bucket): Files needs { Files, http.Client, crypto.Crypto, std.sys.Clock } {
+    fn has(service: str) -> bool { service == name || Files.has(service) }
+    fn put(service: str, key: str, bytes: [u8], about: About) fails { Problem } {
+        if service != name { return Files.put(service, key, bytes, about)? }
+        let headers = headers_of(about, bucket.cache_control)
+        if !bucket.encryption.is_empty() { headers.push(("x-amz-server-side-encryption", bucket.encryption.clone())) }
+        let r = ask(bucket, .Put, key, headers, bytes, 0)?
+        if r.status >= 300 { fail refused("PUT", key, r) }
+    }
+    fn get(service: str, key: str, span: Option<Span>) -> Vec<u8> fails { Problem } {
+        if service != name { return Files.get(service, key, span)? }
+        if empty(span) { return [] }
+        received(ask(bucket, .Get, key, range_header(span), [], most_bytes(span))?, key, span)?
+    }
+    fn remove(service: str, key: str) fails { Problem } {
+        if service != name { return Files.remove(service, key)? }
+        let r = ask(bucket, .Delete, key, [], [], 0)?
+        if r.status >= 300 && r.status != 404 { fail refused("DELETE", key, r) }
+    }
+    fn exists(service: str, key: str) -> bool fails { Problem } {
+        if service != name { return Files.exists(service, key)? }
+        let r = ask(bucket, .Head, key, [], [], 0)?
+        if r.status >= 300 && r.status != 404 { fail refused("HEAD", key, r) }
+        r.status < 300
+    }
+    fn link(service: str, key: str, served: Served) -> str fails { Problem } {
+        if service != name { return Files.link(service, key, served)? }
+        if bucket.public { return "${bucket.origin()}${encoded(bucket.path(key))}" }
+        let query = [("response-content-disposition", disposition(served.filename, served.inline)), ("response-content-type", served.content_type.clone())]
+        bucket.presigned("GET", key, query, [], served.seconds)?
+    }
+    fn upload_link(service: str, key: str, expected: Expected) -> Direct fails { Problem } {
+        if service != name { return Files.upload_link(service, key, expected)? }
+        // All of it is signed, so the client can send this file and no other.
+        let headers: Vec<(str, str)> = [("Content-Type", expected.content_type.clone()), ("Content-MD5", expected.checksum.clone())]
+        if !expected.filename.is_empty() { headers.push(("Content-Disposition", disposition(expected.filename, expected.inline))) }
+        if !bucket.cache_control.is_empty() { headers.push(("Cache-Control", bucket.cache_control.clone())) }
+        if !bucket.encryption.is_empty() { headers.push(("x-amz-server-side-encryption", bucket.encryption.clone())) }
+        let signed = headers.clone()
+        // The browser sends this one by itself, and doesn't let a script set it.
+        signed.push(("Content-Length", "${expected.size}"))
+        Direct { url: bucket.presigned("PUT", key, [], signed, expected.seconds)?, headers }
+    }
+    fn copies(service: str) -> Vec<str> { Files.copies(service) }
+}
+
+priv fn headers_of(a: About, cache_control: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Content-Type", if a.content_type.is_empty() { OCTETS.clone() } else { a.content_type.clone() })]
+    if !a.checksum.is_empty() { out.push(("Content-MD5", a.checksum.clone())) }
+    if !a.filename.is_empty() { out.push(("Content-Disposition", disposition(a.filename, a.inline))) }
+    if !cache_control.is_empty() { out.push(("Cache-Control", cache_control.clone())) }
+    out
+}
+
+priv fn empty(span: Option<Span>) -> bool { match span { .Some(s) => s.from >= s.to, .None => false } }
+
+priv fn range_header(span: Option<Span>) -> Vec<(str, str)> {
+    match span { .Some(s) => [("Range", "bytes=${s.from}-${s.to - 1}")], .None => [] }
+}
+
+/// The most an answer may have: S3 keeps files of up to 5 GB that were sent in one piece.
+priv fn most_bytes(span: Option<Span>) -> u64 { match span { .Some(s) => s.to - s.from, .None => 5_368_709_120 } }
+
+priv fn received(r: Answer, key: str, span: Option<Span>) -> Vec<u8> fails { Problem } {
+    // A span that begins after the end.
+    if r.status == 416 { return [] }
+    if r.status >= 300 { fail refused("GET", key, r) }
+    r.body.clone()
+}
+
+priv struct Answer { status: u16, body: Vec<u8> }
+
+priv fn refused(method: str, key: str, r: Answer) -> Problem {
+    if r.status == 404 { return .NotFound }
+    let text = std.text.from_utf8_lossy(r.body.slice(0, std.num.min(r.body.len(), 500)))
+    .Failed { why: "$method $key: ${r.status} $text" }
+}
+
+/// Sends `req` until there's an answer that isn't the service's own fault.
+priv fn exchange(req: http.ClientRequest, retries: u64) -> Answer needs { http.Client, std.sys.Clock } fails { Problem } {
+    let tried: u64 = 0
+    loop {
+        let why: str = ""
+        let answer: Option<Answer> = try {
+            let r = http.Client.execute(req)?
+            Option<Answer>.Some(Answer { status: r.status, body: r.body.clone() })
+        } catch {
+            http.ClientError.Request { kind, .. } => { why = std.text.show(kind); Option<Answer>.None },
+            http.ClientError.Response { kind, .. } => { why = std.text.show(kind); Option<Answer>.None },
+        }
+        if answer is .Some(a) {
+            let busy = a.status >= 500 || a.status == 429 || a.status == 408
+            if !busy || tried >= retries { return a }
+        } else if tried >= retries {
+            // Without the address, which may have a signature in it.
+            fail Problem.Failed { why: "no answer: $why" }
+        }
+        tried += 1
+        std.sys.Clock.sleep(std.time.millis((200 << tried).to_i64()))
+    }
+}
+
+priv fn Bucket.in_path(b: Bucket) -> bool { b.path_style ?? (!b.endpoint.is_empty() || b.name.contains(".")) }
+
+/// Such as `https://photos.s3.eu-west-1.amazonaws.com`, without a slash at the end.
+priv fn Bucket.origin(b: Bucket) -> str {
+    let base: str = if b.endpoint.is_empty() { "https://s3.${b.region_name}.amazonaws.com" } else { b.endpoint.clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if b.in_path() { return base }
+    base.replace("://", "://${b.name}.")
+}
+
+priv fn Bucket.path(b: Bucket, key: str) -> str { if b.in_path() { "/${b.name}/$key" } else { "/$key" } }
+
+/// The host as the client sends it: without the port that goes with the scheme.
+priv fn host_of(origin: str) -> str {
+    let parts: Vec<str> = origin.split("://")
+    let host: str = parts[parts.len() - 1].split("/")[0].lower()
+    if origin.starts_with("https://") && host.ends_with(":443") { return host[0..host.len() - 4].clone() }
+    if origin.starts_with("http://") && host.ends_with(":80") { return host[0..host.len() - 3].clone() }
+    host
+}
+
+/// Percent-encodes all but letters, digits, `-._~` and, in a path, `/`. Signatures need exactly this.
+priv fn escaped(text: str, slash: bool) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(text) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' || (slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push("%${std.enc.hex_str([b]).upper()}")
+        }
+    }
+    out
+}
+priv fn encoded(path: str) -> str { escaped(path, true) }
+
+priv fn Bucket.credentials(b: Bucket) -> s3.sigv4.Credentials {
+    s3.sigv4.Credentials {
+        access_key_id: b.access_key_id.clone(), secret_access_key: std.Redacted.new(b.secret_access_key.clone()),
+        session_token: if b.session_token.is_empty() { .None } else { .Some(std.Redacted.new(b.session_token.clone())) },
+    }
+}
+
+priv fn unsigned(e: s3.sigv4.Error) -> Problem { .Failed { why: "can't sign the request to S3: ${e.message}" } }
+
+priv fn now_time() -> std.time.Timestamp needs { std.sys.Clock } { std.time.Timestamp { ns: now_seconds() * 1_000_000_000 } }
+
+priv fn ask(b: Bucket, method: http.Method, key: str, headers: [(str, str)], body: [u8], most: u64) -> Answer needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let origin = b.origin()
+    let path = b.path(key)
+    let all: Vec<(str, str)> = [("host", host_of(origin))]
+    for h in headers { all.push(h.clone()) }
+    let hash = s3.sigv4.hash_payload(body)
+    let input = s3.sigv4.SignInput { method: http.method_name(method), path: path.clone(), headers: all, payload: hash, timestamp: now_time() }
+    let signed = s3.sigv4.sign(b.credentials(), s3.sigv4.Scope { region_name: b.region_name.clone() }, input) catch { e => fail unsigned(e) }
+    let more: Vec<(str, str)> = [h.clone() for h in headers]
+    more.push(("Authorization", signed.authorization.clone()))
+    more.push(("x-amz-date", signed.amz_date.clone()))
+    more.push(("x-amz-content-sha256", signed.content_sha256.clone()))
+    if !b.session_token.is_empty() { more.push(("x-amz-security-token", b.session_token.clone())) }
+    exchange(request(method, "$origin${encoded(path)}", more, body, b.timeout_seconds, most)?, b.retries)?
+}
+
+priv fn request(method: http.Method, url: str, headers: [(str, str)], body: [u8], seconds: u64, most: u64) -> http.ClientRequest fails { Problem } {
+    let ms = seconds * 1000
+    let out = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 10_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+        .with_max_response_bytes(std.num.max(most, 65_536))
+    if method == .Put { out = out.with_bytes_body(body.to_vec()) }
+    for h in headers { out = out.with_header(h.0, h.1) catch { _ => fail Problem.Failed { why: "the header ${h.0} can't be sent" } } }
+    out
+}
+
+priv fn Bucket.presigned(b: Bucket, method: str, key: str, query: [(str, str)], headers: [(str, str)], seconds: u64) -> str needs { crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let origin = b.origin()
+    let all: Vec<(str, str)> = [("host", host_of(origin))]
+    for h in headers { all.push(h.clone()) }
+    let input = s3.sigv4.SignInput { method: method.clone(), path: b.path(key), query: [q.clone() for q in query], headers: all, payload: .Unsigned, timestamp: now_time() }
+    // A week is the most S3 allows.
+    let life = std.time.seconds(std.num.min(std.num.max(seconds, 1), 604_800).to_i64())
+    s3.sigv4.presign_url(b.credentials(), s3.sigv4.Scope { region_name: b.region_name.clone() }, origin, input, life) catch { e => fail unsigned(e) }
+}
+
+test "a link to S3 is the one in Amazon's documentation" {
+    let b = Bucket { name: "examplebucket", access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", endpoint: "https://s3.amazonaws.com/", path_style: .Some(false) }
+    provide { crypto.Unaudited, std.sys.Clock.Test } {
+        // 2013-05-24T00:00:00Z
+        std.sys.Clock.sleep(std.time.seconds(1_369_353_600 - now_seconds()))
+        let link = b.presigned("GET", "test.txt", [], [], 86_400)?
+        assert link.starts_with("https://examplebucket.s3.amazonaws.com/test.txt?") && link.contains("X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+    }
+}
+
+test "where a bucket is" {
+    let b = Bucket { name: "photos", access_key_id: "", secret_access_key: "", region_name: "eu-west-1" }
+    assert "${b.origin()}${b.path("a")}" == "https://photos.s3.eu-west-1.amazonaws.com/a"
+    // No certificate covers a name with dots in front of Amazon's.
+    assert Bucket { name: "my.photos", ..b.clone() }.origin() == "https://s3.eu-west-1.amazonaws.com"
+    let r2 = Bucket { endpoint: "https://x.r2.cloudflarestorage.com/", ..b.clone() }
+    assert "${r2.origin()}${r2.path("a")}" == "https://x.r2.cloudflarestorage.com/photos/a"
+    assert host_of("http://127.0.0.1:9000") == "127.0.0.1:9000" && host_of("https://A.com:443") == "a.com" && host_of("http://a.com:80") == "a.com"
+    assert encoded("/a b/ü+(1).png") == "/a%20b/%C3%BC%2B%281%29.png"
+}
+
+test "a busy service is asked again, and a refusal isn't" {
+    for (status, tries) in [(503u16, 3u64), (403u16, 1u64), (404u16, 1u64)] {
+        let reply = http.StubReply.Ok { status, body: std.bytes.of_str("<Error>why</Error>") }
+        let b = Bucket { name: "photos", access_key_id: "k", secret_access_key: "s" }
+        provide { crypto.Unaudited, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply) }), Files.None, S3("s3", b) } {
+            let none: Vec<u8> = []
+            let got: Vec<u8> = Files.get("s3", "a", .Some(Span { from: 0, to: 5 })) catch {
+                Problem.NotFound => { assert status == 404; none },
+                Problem.Failed { why } => { assert why == "GET a: $status <Error>why</Error>"; none },
+            }
+            assert got.is_empty()
+            assert http.ClientStubCtrl.request_count() == tries
+            let sent = http.ClientStubCtrl.requests()[0]
+            assert sent.headers.get("Range") == .Some("bytes=0-4") && sent.url == "https://photos.s3.us-east-1.amazonaws.com/a"
+        }
+    }
+}

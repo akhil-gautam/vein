@@ -1,0 +1,12 @@
+/// File storage: how large files may be, and where new ones go.
+namespace album
+
+pub fn storage() -> vein_storage.Config needs { std.sys.Env } {
+    vein_storage.Config {
+        // Signs the links. Without one, Vein keeps its own in storage/.secret, which does for one machine.
+        secret: vein.env("STORAGE_SECRET", ""),
+        // One of the services in main.blood.
+        service: vein.env("STORAGE_SERVICE", "local"),
+        max_upload: 10_485_760,
+    }
+}

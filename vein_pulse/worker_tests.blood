@@ -1,0 +1,97 @@
+/// What only happens when a connection breaks or a queue is paused, tested from the inside.
+namespace vein_pulse
+
+@derive(std.Json, Eq, Show)
+struct Held { key: str = "", queue: str = "default", drop: bool = false }
+
+impl Job for Held {
+    fn name() -> str { "held" }
+    fn settings(h: Held) -> Settings {
+        let limit: Option<Limit> = if h.key.is_empty() { .None } else { .Some(Limit { key: h.key.clone(), to: 1, otherwise: if h.drop { .Drop } else { .Wait } }) }
+        Settings { queue: h.queue.clone(), attempts: 3, wait: .Seconds(60), limit }
+    }
+}
+
+layer Nothing: Jobs { fn perform(mut _run: Run) fails { Failure, vein.Error, sql.Error } { } }
+
+fn states() -> str needs { sql.Db } fails { sql.Error } { std.text.join(["${e.id}:${e.state}" for e in vein.from<Entry>().order("id").all()?], " ") }
+
+test "a job the database gave to nobody is given back" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        let _ = later(Held { key: "k" })?
+        let _ = later(Held {})?
+        let _ = later(Held {})?
+        // The connection broke after each of these, except that a thread knows of the last.
+        for _ in 0..3 { let _ = take("me", "*")? }
+        let held = [std.sync.Atomic.new<i64>(0), std.sync.Atomic.new<i64>(3)]
+        reclaim("me", held)?
+        assert states()? == "1:checking 2:running 3:running"
+        std.sys.Clock.sleep(std.time.seconds(61))
+        reclaim("you", held)?
+        assert states()? == "1:checking 2:running 3:running"
+        reclaim("me", held)?
+        assert states()? == "1:ready 2:scheduled 3:running"
+        // The first one never ran, so that wasn't an attempt.
+        assert [e.attempt for e in vein.from<Entry>().order("id").all()?] == [0, 1, 1]
+    }
+}
+
+test "how an older run ended doesn't change a newer one" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        let _ = later(Held {})?
+        let .Some(old) = take("me", "*")? else { assert false; return }
+        settle(old, run_of(old), .Interrupted)?
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let .Some(new) = take("me", "*")? else { assert false; return }
+        assert new.attempt == old.attempt
+        settle(old, run_of(old), .Done)?
+        assert states()? == "1:running"
+    }
+}
+
+test "a paused queue doesn't hold up others with the same limit" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        for queue in ["a", "b", "c", "b"] { let _ = later(Held { key: "k", queue: queue.clone() })? }
+        let .Some(first) = claim("me", ["*"], false)? else { assert false; return }
+        assert claim("me", ["*"], false)? is .None && states()? == "1:running 2:blocked 3:blocked 4:blocked"
+        pause("b")?
+        settle(first, run_of(first), .Done)?
+        assert states()? == "2:blocked 3:ready 4:blocked"
+        // Paused only after its job became ready.
+        pause("c")?
+        resume("b")?
+        look_after_once()?
+        assert states()? == "2:ready 3:ready 4:blocked"
+    }
+}
+
+test "drop counts jobs that wait for their time" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        assert later(Held { key: "k", drop: true }, after: 60)? is .Some(_)
+        assert later(Held { key: "k", drop: true })? is .None
+        let _ = sql"UPDATE pulse_jobs SET state = 'failed'".exec()?
+        assert later(Held { key: "k", drop: true })? is .Some(_)
+    }
+}
+
+test "the start of a queue's name may have any letters" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        let _ = later(Held { queue: "für-mail" })?
+        assert claim("me", ["fur*"], false)? is .None && claim("me", ["für*"], false)? is .Some(_)
+    }
+}
+
+test "a pattern takes the most urgent job of its queues, and none of a paused one" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([migration(1)])), Nothing } {
+        for (queue, priority) in [("other", 0i64), ("mail-b", 5i64), ("mail-a", 7i64), ("mail-b", 1i64), ("mail-c", 0i64), ("mail-a", 1i64)] {
+            let _ = later(Held { queue: queue.clone() }, priority: .Some(priority))?
+        }
+        pause("mail-c")?
+        let taken: Vec<i64> = []
+        while claim("me", ["mail*"], true)? is .Some(job) { taken.push(job.id) }
+        assert taken == [4, 6, 2, 3]
+        assert claim("me", ["*"], true)?.map { move job => job.id } == .Some(1) && claim("me", ["*"], true)? is .None
+        resume("mail-c")?
+        assert claim("me", ["nothing", "*"], false)?.map { move job => job.id } == .Some(5)
+    }
+}

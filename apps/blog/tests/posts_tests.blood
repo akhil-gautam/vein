@@ -2,7 +2,7 @@
 namespace blog.posts
 
 test "posts can be created, read, updated and destroyed" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
+    provide { blog.Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(blog.migrations())), blog.App, vein.Rack } {
         let body = r#"{"post":{"title":"example","body":"example","subtitle":"example","published":true}}"#
         let created = vein.request(.Post, "/posts", body: body.clone())
         assert created.status == 201

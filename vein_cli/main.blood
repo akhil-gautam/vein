@@ -10,6 +10,9 @@ Inside a project:
   g scaffold NAME [FIELD ...] [--uuid]    model, migration, REST controller, routes and test
   g model NAME [FIELD ...] [--uuid]       model and migration
   g controller NAME [ACTION ...]          controller with GET actions
+  g job NAME [FIELD ...]                  background job and its test
+  g jobs                                  add Pulse, which runs jobs. g job does it too, the first time
+  g storage                               add file storage. A field of a file type does it too
   g migration add_X_to_TABLE FIELD ...    one more migration; also remove_X_from_TABLE
   g migration NAME "SQL" ["UNDO SQL"]     one more migration, in SQL
 
@@ -17,11 +20,14 @@ Inside a project:
 
 A FIELD is name:type, such as title:str.
 types:   str, int, float, decimal, bool, date, time, datetime, uuid, json, binary,
-         enum(draft,live), references
+         enum(draft,live), references, attachment (one file), attachments (several)
 after:   ? for an optional field and [] for an array: 'subtitle:str?' 'tags:str[]'
 options: email:str:unique, sku:str:index
 --uuid gives the model a random UUID as its id.
 """
+
+/// What to do after a generator has changed `package.blood`.
+priv fn after_package(app: str) -> str { "\nNext:\n  blood pkg lock\n  blood run $app.main -- db:migrate\n" }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -65,15 +71,30 @@ pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed
         return "$created\nNext:\n  cd $app\n$url  blood pkg lock\n  vein g scaffold post title:str body:str\n  blood run $app.main -- db:migrate\n  blood run $app.main\n"
     }
     if words[0] != "g" && words[0] != "generate" { fail Failed { message: "there is no command \"${words[0]}\": see vein help" } }
-    if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|migration NAME ..." } }
+    if words.len() == 2 && words[1] == "jobs" {
+        let p = Plan.new()
+        let app = current_app()?
+        plan_jobs(mut p, app, now)?
+        return "${p.write()?}${after_package(app)}"
+    }
+    if words.len() == 2 && words[1] == "storage" {
+        let p = Plan.new()
+        let app = current_app()?
+        plan_storage(mut p, app, now)?
+        return "${p.write()?}${after_package(app)}"
+    }
+    if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|job|migration NAME ..." } }
     let target = current_app()?
     let key: KeyKind = if words.contains("--uuid") { .Uuid } else { .Int }
     let rest: Vec<str> = [w.clone() for w in words.slice(3, words.len()) if w != "--uuid"]
     let p = Plan.new()
+    // What brings a package along.
+    let (had_jobs, had_storage) = (p.has("jobs.blood")?, p.has("storage.blood")?)
     match words[1] {
         "scaffold" => plan_scaffold(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
         "model" => plan_model(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
         "controller" => plan_controller(mut p, target, words[2], rest)?,
+        "job" => plan_job(mut p, target, words[2], parse_fields(rest)?, now)?,
         "migration" => {
             // SQL has spaces; a field doesn't.
             if rest.len() > 0 && rest.len() < 3 && rest[0].contains(" ") {
@@ -81,9 +102,11 @@ pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed
                 plan_migration(mut p, words[2], rest[0], undo, now)?
             } else { plan_named_migration(mut p, words[2], parse_fields(rest)?, now)? }
         },
-        _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller or migration" },
+        _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller, job, jobs, storage or migration" },
     }
-    p.write()?
+    let added = (!had_jobs && p.has("jobs.blood")?) || (!had_storage && p.has("storage.blood")?)
+    let news = p.write()?
+    if added { "$news${after_package(target)}" } else { news }
 }
 
 priv fn parse_fields(raw: [str]) -> Vec<Field> fails { Failed } {
