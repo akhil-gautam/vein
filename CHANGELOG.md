@@ -2,7 +2,7 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
-## 0.3.0 - unreleased
+## 0.3.0 - 2027-01-02
 
 Background jobs, and files: what Active Job with Solid Queue and Active Storage do in Rails.
 
