@@ -113,6 +113,7 @@ Blood tracks failures and side effects in types. The signature above says that `
 | [Migrations](docs/migrations.md) | Changing the schema, and undoing it |
 | [Column types](docs/types.md) | Dates, decimals, UUIDs, JSON, arrays, ranges, enums, full-text search |
 | [Background jobs](docs/jobs.md) | Pulse: jobs in your database, retries, queues, repeating jobs |
+| [Mail](docs/mail.md) | Capillary: mails that look right everywhere, previews, SMTP, SES, Resend, SendGrid, Postmark and Mailgun |
 | [Files](docs/storage.md) | Uploads, S3 and Google Cloud Storage, thumbnails, previews, direct uploads |
 | [Encryption and passwords](docs/encryption.md) | Encrypted columns, hashed passwords, tokens |
 | [Several databases](docs/databases.md) | Replicas, a second database, shards |
@@ -124,16 +125,17 @@ Blood tracks failures and side effects in types. The signature above says that `
 | [Vein for Rails developers](docs/rails.md) | A side-by-side reference |
 | [ActiveRecord, section by section](docs/activerecord.md) | Where each feature in the Rails guides is, or that it's missing |
 | [Active Storage, section by section](docs/activestorage.md) | The same for files |
+| [Action Mailer, section by section](docs/actionmailer.md) | The same for mail |
 | [How Vein works](docs/architecture.md) | A request from socket to response |
 
 **For AI agents:** [docs/agents.md](docs/agents.md) is the complete API in one file, and [llms.txt](llms.txt) is the index. Every project from `vein new` has an `AGENTS.md` that points to the reference for its version. If you're working on Vein itself, read [AGENTS.md](AGENTS.md).
 
-There are three example apps: [`apps/blog`](apps/blog) is exactly what the generators write, and [`apps/store`](apps/store) adds a versioned API, access tokens, nested resources, a transaction and middleware. [`apps/album`](apps/album) keeps photos on a disk or in S3, and shows them in several sizes.
+There are three example apps: [`apps/blog`](apps/blog) is exactly what the generators write, and [`apps/store`](apps/store) adds a versioned API, access tokens, nested resources, a transaction, middleware and order mails in two languages. [`apps/album`](apps/album) keeps photos on a disk or in S3, and shows them in several sizes.
 
 ## Limits
 
 - **Pre-alpha language.** Each Vein release works with one Blood version. This one needs 0.0.30.
-- **JSON only.** There are no views, forms, sessions, cookies or assets.
+- **JSON only.** There are no views, forms, sessions, cookies or assets. Only mails have HTML.
 - **A crash costs more than one request.** A mistake such as reading past the end of a list ends the server process. Vein replaces it within milliseconds, but the other requests in that process are lost.
 - **No TLS.** Put Caddy, nginx or a load balancer in front.
 - **Unaudited parts.** Blood's PostgreSQL client and its link to the AWS-LC cryptography library are pre-alpha. Keep the database on a private network.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compiles every Blood example in the guides about records, so that none of them goes stale. With an empty
+"""Compiles every Blood example in the guides about records, jobs, files and mail, so that none of them goes stale. With an empty
 PostgreSQL database in TEST_DATABASE_URL, it also runs them: one that the database refuses fails.
 
     scripts/check_docs.py            # all of them
@@ -12,10 +12,10 @@ has the variables in CONTEXT. A block that starts with a comment containing "not
 import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PAGES = ["models", "validations", "associations", "queries", "migrations", "types", "encryption", "databases", "jobs", "storage"]
+PAGES = ["models", "validations", "associations", "queries", "migrations", "types", "encryption", "databases", "jobs", "storage", "mail"]
 CONTEXT = "ann: Author, ben: Author, ink: Book, pen: Book, people: Vec<Author>, books: Vec<Book>, art: Topic, order: Order, line: Line, person: Person, move cipher: vein.Cipher, mut errors: vein.Errors, user: User, users: Vec<User>, blob: vein_storage.Blob, bytes: Vec<u8>"
-NEEDS = "sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.Log, vein_storage.Files, vein_storage.Programs, vein_storage.Settings, vein_pulse.Jobs"
-FAILS = "vein.Error, sql.Error, std.os.Errno, vein.CipherError, vein.MigrationError, std.Malformed, std.Overflow, vein_pulse.Failure, std.sys.IoError"
+NEEDS = "sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.Log, vein_storage.Files, vein_storage.Programs, vein_storage.Settings, vein_pulse.Jobs, vein_mail.Mails, vein_mail.Post"
+FAILS = "vein.Error, sql.Error, std.os.Errno, vein.CipherError, vein.MigrationError, std.Malformed, std.Overflow, vein_pulse.Failure, std.sys.IoError, vein_mail.Undelivered"
 ARGUMENTS = "ann, ben, ink, pen, people, books, art, order, line, person, move cipher, mut errors, user, users, blob, bytes"
 # What the examples refer to beyond the library's tables.
 TABLES = [
@@ -45,11 +45,11 @@ def main():
     pages = sys.argv[1:] or PAGES
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        for name in ("vein", "vein_pulse", "vein_storage", "vein_pg"):
+        for name in ("vein", "vein_pulse", "vein_storage", "vein_mail", "vein_pg"):
             shutil.copytree(ROOT / name, tmp / name, ignore=shutil.ignore_patterns("*_tests.blood"))
         (tmp / "workspace.blood").write_text((ROOT / "workspace.blood").read_text())
         manifest = tmp / "workspace.blood"
-        manifest.write_text(re.sub(r"members: \[[^\]]*\]", 'members: ["vein", "vein_pulse", "vein_storage", "vein_pg"]', manifest.read_text()))
+        manifest.write_text(re.sub(r"members: \[[^\]]*\]", 'members: ["vein", "vein_pulse", "vein_storage", "vein_mail", "vein_pg"]', manifest.read_text()))
         library = "".join((ROOT / "vein_pg" / f"{name}.blood").read_text() for name in ("library", "members"))
         names = sorted(set(re.findall(r"^pub (?:struct|enum) (\w+)", library, re.M)))
         origin, count, runs = {}, 0, []
@@ -148,7 +148,7 @@ fn all() needs {{ {NEEDS} }} fails {{ {FAILS} }} {{
 @tag("postgres")
 test "the examples run" {{
     provide {{ std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }} {{
-        provide {{ std.Log.Null, sql.pg.Open(vein_pg.pool()?), vein_storage.Fakes, vein_pg.Work }} {{ all()? }}
+        provide {{ std.Log.Null, sql.pg.Open(vein_pg.pool()?), vein_storage.Fakes, vein_pg.Work, vein_mail.Post.Memory, vein_pg.Letters }} {{ all()? }}
     }}
 }}
 """)

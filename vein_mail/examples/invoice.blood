@@ -1,0 +1,34 @@
+/// An invoice that was paid. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn invoice(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("accounts@harbour-coffee.example", name: "Harbour Coffee")],
+        subject: "Invoice INV-2027-0148 is paid",
+        preview: "€ 1,666.00, paid by card on 2 January 2027",
+        body: [
+            .Badge("Paid", .Good),
+            .Heading("Thank you, your payment arrived"),
+            .Text("This is invoice INV-2027-0148 for January 2027. There's nothing left to do."),
+            .Columns([
+                [.Small("Billed to"), .Text("Harbour Coffee Ltd\n14 Quay Street\nDublin D02 X285\nVAT IE0000000A")],
+                [.Small("Payment"), .Text("2 January 2027\nCard ending in 4242\nReference 7F3K-22QD")],
+            ]),
+            .Table(vein_mail.Table {
+                // Two columns, so that it fits on a phone.
+                head: ["Item", "Amount"],
+                rows: [
+                    ["Business plan\n40 seats × € 24.00", "€ 960.00"],
+                    ["Extra storage\n2 TB × € 45.00", "€ 90.00"],
+                    ["Priority support\nA reply within four hours", "€ 350.00"],
+                    ["Subtotal", "€ 1,400.00"],
+                    ["VAT, 19%", "€ 266.00"],
+                ],
+                total: ["Total", "€ 1,666.00"],
+                numbers: [1],
+            }),
+            .Buttons([("Download the PDF", "$host/invoices/INV-2027-0148.pdf"), ("See all invoices", "$host/invoices")]),
+            .Small("Something's wrong with it? Answer this mail within 30 days, and we'll correct it."),
+        ],
+    }
+}

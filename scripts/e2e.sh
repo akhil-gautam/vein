@@ -66,6 +66,8 @@ blood pkg lock
 ../vein g scaffold seat event:references label:str
 ../vein g job send_note product_id:int 'note:str?'
 ../vein g job tidy
+../vein g mail arrival product_id:int
+../vein g mail supplier greeting reminder
 ../vein g scaffold member name:str avatar:attachment photos:attachments
 ../vein g migration add_sku_to_products 'sku:str?:index'
 ../vein g migration count_things 'CREATE VIEW totals AS SELECT count(*) AS n FROM products' 'DROP VIEW totals'
@@ -82,7 +84,7 @@ grep -q more6 main.blood || fail "main.blood has no place for services"
 # Direct uploads are off until the app wants them.
 sed 's|vein_storage.draw(mut r)|vein_storage.draw(mut r, direct: true)|' routes.blood > routes.tmp
 mv routes.tmp routes.blood
-awk '{ print } /let product = vein.create/ { print "    for id in [product.id, 13] { let _ = vein_pulse.later(shop.SendNote { product_id: id, note: .Some(\"from a job\") })? }" }' controllers/products.blood > products.tmp
+awk '{ print } /let product = vein.create/ { print "    for id in [product.id, 13] { let _ = vein_pulse.later(shop.SendNote { product_id: id, note: .Some(\"from a job\") })? }"; print "    let _ = vein_mail.later(shop.Arrival { product_id: product.id })?" }' controllers/products.blood > products.tmp
 mv products.tmp controllers/products.blood
 awk '{ print } /fn routes\(mut r/ { print "\n    fn migrating(version: i64, statement: str) -> Vec<str> { [\"CREATE TABLE IF NOT EXISTS before_$version (id integer)\", statement.clone()] }\n\n    fn seed() fails { vein.Error, sql.Error } {\n        let supplier = vein.Model.blank<Supplier>()\n        supplier.name = \"Acme\"\n        let _ = vein.find_or_create(vein.from<Supplier>().where_eq(\"name\", \"Acme\"), supplier)?\n    }" }' main.blood > main.tmp
 mv main.tmp main.blood
@@ -123,7 +125,7 @@ if [ -z "${DATABASE_URL:-}" ]; then
 fi
 ./shop-server routes
 
-PORT=$port PROCESSES=2 WORKERS=2 ./shop-server 2>"$work/log" &
+MAIL_URL=folder:mails MAIL_PREVIEWS=true PORT=$port PROCESSES=2 WORKERS=2 ./shop-server 2>"$work/log" &
 server=$!
 until_up() {
   tries=0
@@ -142,6 +144,18 @@ until curl -sS "http://127.0.0.1:$port/products/1" | grep -q 'from a job'; do
   sleep 0.1
 done
 echo "ok: a job ran in the server"
+tries=0
+until grep -qs '^To: to@example.com' mails/*.eml; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 100 ] || fail "the mail was never sent: $(cat "$work/log")"
+  sleep 0.1
+done
+echo "ok: a mail was sent"
+expect 200 GET /vein/mails
+grep -q supplier_reminder "$work/body" || fail "no preview: $(cat "$work/body")"
+expect 200 GET /vein/mails/examples/weekly_report
+expect 200 GET /vein/mails/examples/sale/page
+grep -q "data:image/png" "$work/body" || fail "the drawings of the sale are missing"
 ./shop-server jobs:failed | grep -q '13.*unlucky' || fail "jobs:failed: $(./shop-server jobs:failed)"
 [ "$(./shop-server jobs:discard all)" = "1 job(s) deleted" ] || fail "jobs:discard"
 ./shop-server jobs:repeats | grep -q 'tidy.*0 3' || fail "jobs:repeats"

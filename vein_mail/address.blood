@@ -1,0 +1,90 @@
+/// Who sends and gets a mail.
+namespace vein_mail
+
+/// An email address, with the name that people see.
+@derive(std.Json, Eq, Show)
+pub struct Address { pub email: str, pub name: str = "" }
+
+/// An address: `vein_mail.address(user.email, name: user.name)`. Rails' `email_address_with_name`.
+pub fn address(email: str, named: Named = Named {}) -> Address { Address { email: email.trim(), name: named.name.trim() } }
+
+/// The name next to an address, for [[address]].
+pub struct Named { pub name: str = "" }
+
+/// Reads `Shop <hello@shop.example>` or `hello@shop.example`, as in an environment variable. Whether the
+/// address can exist is checked when the mail is sent.
+pub fn parse_address(text: str) -> Address {
+    let whole: str = text.trim()
+    let open: Option<u64> = try whole.find("<")
+    if open is .Some(at) && whole.ends_with(">") {
+        let name: str = whole[0..at].trim()
+        let bare: str = if name.len() > 1 && name.starts_with("\"") && name.ends_with("\"") { name[1..name.len() - 1].clone() } else { name }
+        return Address { email: whole[at + 1..whole.len() - 1].trim(), name: bare }
+    }
+    Address { email: whole, name: "" }
+}
+
+/// Whether mail could be sent to `email`: one `@`, a domain, and nothing that could end a command or begin
+/// a header. It doesn't say whether the mailbox exists. For a model's `validate`.
+pub fn is_address(email: str) -> bool {
+    let plain: Option<str> = wire_address(email)
+    plain is .Some
+}
+
+/// `email` as mail servers write it, with a domain such as `bücher.example` in ASCII, or `.None` if it isn't one.
+priv fn wire_address(email: str) -> Option<str> {
+    let parts: Vec<str> = email.split("@")
+    if parts.len() != 2 { return .None }
+    let (local, domain) = (parts[0].clone(), parts[1].clone())
+    if local.is_empty() || local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") { return .None }
+    for i in 0..local.len() {
+        let c = local.byte(i)
+        if !(is_alnum(c) || is_one_of(c, "!#$%&'*+-/=?^_`{|}~.")) { return .None }
+    }
+    let ascii: Option<str> = try std.url.domain_to_ascii(domain)
+    let .Some(host) = ascii else { return .None }
+    if host.is_empty() || host.len() > 253 || host.starts_with(".") || host.ends_with(".") || host.contains("..") { return .None }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !(is_alnum(c) || c == '-' || c == '.') { return .None }
+    }
+    .Some("$local@$host")
+}
+
+priv fn is_one_of(c: u8, signs: str) -> bool {
+    for i in 0..signs.len() { if signs.byte(i) == c { return true } }
+    false
+}
+
+priv fn is_alnum(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// The address in a header: `"Ada, Countess" <ada@example.org>`. Call it only for one that [[wire_address]] took.
+priv fn header_of(a: Address) -> str {
+    let email = wire_address(a.email) ?? ""
+    if a.name.is_empty() { return email }
+    let plain = true
+    let simple = true
+    for i in 0..a.name.len() {
+        let c = a.name.byte(i)
+        if c < 32 || c > 126 { plain = false }
+        if !(is_alnum(c) || c == ' ' || c == '-' || c == '_') { simple = false }
+    }
+    if !plain { return "${encoded_words(a.name)} <$email>" }
+    if simple { return "${a.name} <$email>" }
+    "\"${a.name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <$email>"
+}
+
+test "addresses are read, checked and written" {
+    assert parse_address("Shop <hello@shop.example>") == Address { email: "hello@shop.example", name: "Shop" }
+    assert parse_address(" \"Shop, Inc.\" <hello@shop.example> ") == Address { email: "hello@shop.example", name: "Shop, Inc." }
+    assert parse_address("hello@shop.example") == Address { email: "hello@shop.example" }
+    for good in ["a@b.example", "a.b+c@b-c.example", "o'hara@example.org", "a@bücher.example"] { assert is_address(good) }
+    for bad in [
+        "", "a", "a@", "@b", "a@b@c", "a b@c.example", "a@b..example", ".a@b.example", "a@b.example\r\nRCPT TO:<x@y.example>",
+        "a@b.example\n", "<a@b.example>", "a@b.example>", "a@b.example,c@d.example", "a\0@b.example", "jürgen@example.org",
+    ] { assert !is_address(bad) }
+    assert header_of(address("a@bücher.example")) == "a@xn--bcher-kva.example"
+    assert header_of(address("a@b.example", name: "Ada")) == "Ada <a@b.example>"
+    assert header_of(address("a@b.example", name: "Ada \"Countess\", L.")) == "\"Ada \\\"Countess\\\", L.\" <a@b.example>"
+    assert header_of(address("a@b.example", name: "Zoë")) == "=?UTF-8?B?Wm/Dqw==?= <a@b.example>"
+}

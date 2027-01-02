@@ -1,0 +1,204 @@
+/// HTML as plain text, for the part of a mail that programs without HTML show.
+namespace vein_mail
+
+/// A tag, as [[tag_at]] reads it: its name in small letters, `/` in front of it if it ends something, and
+/// where it stops in the text.
+priv struct Tag { name: str, whole: str, end: u64 }
+
+/// The tag that begins at `at`, which has to be a `<`. `.None` if it's only a sign.
+priv fn tag_at(text: str, at: u64) -> Option<Tag> {
+    let i = at + 1
+    if i < text.len() && text.byte(i) == '/' { i += 1 }
+    let from = i
+    while i < text.len() && (is_alnum(text.byte(i)) || text.byte(i) == '-') { i += 1 }
+    if i == from { return .None }
+    let name: str = text[at + 1..i].lower()
+    // A `>` in quotes doesn't end it.
+    let quote: u8 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }
+        i += 1
+    }
+    .Some(Tag { name, whole: text[at..std.num.min(i + 1, text.len())].clone(), end: std.num.min(i + 1, text.len()) })
+}
+
+/// The value of the attribute `name` in a tag.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let place: Option<Place> = find_attribute(tag, name)
+    if place is .Some(p) { .Some(decoded(tag[p.value..p.value_end].clone())) } else { .None }
+}
+
+/// Where an attribute is in a tag: with the space in front of it, and its value without quotes.
+@derive(Copy)
+priv struct Place { from: u64, value: u64, value_end: u64, end: u64 }
+
+/// The first attribute called `name`, which is in small letters. HTML allows any space around the `=`, and no quotes.
+priv fn find_attribute(tag: str, name: str) -> Option<Place> {
+    let i: u64 = 1
+    while i < tag.len() && !is_space(tag.byte(i)) && tag.byte(i) != '/' && tag.byte(i) != '>' { i += 1 }
+    loop {
+        let from = i
+        while i < tag.len() && (is_space(tag.byte(i)) || tag.byte(i) == '/') { i += 1 }
+        if i >= tag.len() || tag.byte(i) == '>' { return .None }
+        let called = i
+        i += 1
+        while i < tag.len() && !is_space(tag.byte(i)) && !is_one_of(tag.byte(i), "=/>") { i += 1 }
+        let called_end = i
+        let j = i
+        while j < tag.len() && is_space(tag.byte(j)) { j += 1 }
+        let (value, value_end) = (i, i)
+        if j < tag.len() && tag.byte(j) == '=' {
+            j += 1
+            while j < tag.len() && is_space(tag.byte(j)) { j += 1 }
+            if j >= tag.len() { return .None }
+            let quote = tag.byte(j)
+            let quoted = quote == '"' || quote == '\''
+            if quoted { j += 1 }
+            value = j
+            while j < tag.len() && (if quoted { tag.byte(j) != quote } else { !is_space(tag.byte(j)) && tag.byte(j) != '>' }) { j += 1 }
+            value_end = j
+            if quoted { if j >= tag.len() { return .None }; j += 1 }
+            i = j
+        }
+        if std.text.ascii_lower_str(tag[called..called_end].clone()) == name { return .Some(Place { from, value, value_end, end: i }) }
+    }
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+/// `text` with `&amp;` as `&` and so on.
+priv fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    html.decode_entities_into(std.bytes.of_str(text), .Data, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Tags that begin on a new line, and those with an empty line around them.
+priv const LINES: str = "div tr li /li dt dd /tr /div table /table section article header footer main"
+priv const BLOCKS: str = "p /p h1 h2 h3 h4 h5 h6 /h1 /h2 /h3 /h4 /h5 /h6 ul /ul ol /ol blockquote /blockquote hr pre /pre"
+
+/// What a reader would see of `page`, with the addresses of links in brackets.
+pub fn plain_text(page: html.Html) -> str {
+    let text: str = page.as_str().to_owned()
+    let out: str = ""
+    let link: str = ""
+    let link_from: u64 = 0
+    // How many `<pre>` are open. In them, spaces and line breaks count.
+    let pre: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '<' {
+            let end = at
+            while end < text.len() && text.byte(end) != '<' { end += 1 }
+            let words: str = decoded(text[at..end].clone())
+            if pre > 0 { out.push(words) } else { push_words(mut out, words) }
+            at = end
+            continue
+        }
+        if text[at..text.len()].starts_with("<!--") {
+            let close: Option<u64> = try text[at..text.len()].find("-->")
+            at = if close is .Some(n) { at + n + 3 } else { text.len() }
+            continue
+        }
+        if text[at..text.len()].starts_with("<!") {
+            let close: Option<u64> = try text[at..text.len()].find(">")
+            at = if close is .Some(n) { at + n + 1 } else { text.len() }
+            continue
+        }
+        let .Some(tag) = tag_at(text, at) else { push_words(mut out, "<"); at += 1; continue }
+        at = tag.end
+        let hidden = is_hidden(tag.whole)
+        // Nothing can be in these, and nothing ends them.
+        if hidden && (VOID.split(" ").contains(tag.name) || tag.whole.ends_with("/>")) { continue }
+        if tag.name == "pre" { pre += 1 } else if tag.name == "/pre" && pre > 0 { pre -= 1 }
+        if "head style script title template".split(" ").contains(tag.name) || hidden {
+            if tag.name == "pre" { pre -= 1 }
+            at = after_end(text, at, tag.name)
+            continue
+        }
+        if tag.name == "br" { trim_end(mut out); out.push("\n") }
+        else if tag.name == "a" { link = attribute(tag.whole, "href") ?? ""; link_from = out.len() }
+        else if tag.name == "/a" {
+            let shown: str = out[std.num.min(link_from, out.len())..out.len()].trim()
+            // Not twice, and not for a link that only works inside the page.
+            if !link.is_empty() && !link.starts_with("#") && shown != link && "mailto:$shown" != link { out.push(if shown.is_empty() { link.clone() } else { " ($link)" }) }
+            link = ""
+        }
+        else if tag.name == "img" { push_words(mut out, attribute(tag.whole, "alt") ?? "") }
+        else if tag.name == "td" || tag.name == "th" { if !out.is_empty() && !out.ends_with("\n") && !out.ends_with(" ") { out.push("  ") } }
+        else if LINES.split(" ").contains(tag.name) { new_lines(mut out, 1); if tag.name == "li" { out.push("- ") } }
+        else if BLOCKS.split(" ").contains(tag.name) { new_lines(mut out, 2); if tag.name == "hr" { out.push("---"); new_lines(mut out, 2) } }
+    }
+    out.trim()
+}
+
+/// Such as the line that mailboxes show next to the subject.
+priv fn is_hidden(tag: str) -> bool {
+    let style: str = (attribute(tag, "style") ?? "").lower()
+    for gap in [" ", "\n", "\t", "\r"] { style = style.replace(gap, "") }
+    style.contains("display:none")
+}
+
+/// Behind the end of the element `name` that began before `at`.
+priv fn after_end(text: str, at: u64, name: str) -> u64 {
+    let depth: u64 = 1
+    let i = at
+    while i < text.len() {
+        if text.byte(i) != '<' { i += 1; continue }
+        let .Some(tag) = tag_at(text, i) else { i += 1; continue }
+        // In these, `<` begins nothing but their own end.
+        let raw = name == "style" || name == "script"
+        if tag.name == name && !raw { depth += 1 }
+        if tag.name == "/$name" { depth -= 1; if depth == 0 { return tag.end } }
+        i = if raw && tag.name != "/$name" { i + 1 } else { tag.end }
+    }
+    text.len()
+}
+
+/// Adds text as HTML shows it, where any number of spaces is one.
+priv fn push_words(mut out: str, text: str) {
+    let gap = out.is_empty() || out.ends_with(" ") || out.ends_with("\n")
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            out.push(text[from..i])
+            if !gap { out.push(" ") }
+            gap = true
+            from = i + 1
+        } else { gap = false }
+        i += 1
+    }
+    out.push(text[from..text.len()])
+}
+
+priv fn trim_end(mut out: str) { while out.ends_with(" ") { out = out[0..out.len() - 1].clone() } }
+
+/// Ends the line, with `n` line breaks altogether.
+priv fn new_lines(mut out: str, n: u64) {
+    trim_end(mut out)
+    if out.is_empty() { return }
+    while !out.ends_with(if n == 1 { "\n" } else { "\n\n" }) { out.push("\n") }
+}
+
+test "HTML becomes what a reader would see" {
+    let page = html.Html.raw_trusted("<!DOCTYPE html><html><head><title>No</title><style>p > a { color: red }</style></head><body><!-- no --><div style=\"display: none\">Preview <div>inner</div></div><h1>Hi  Ada</h1>\n<p>Two &lt; 3 &amp; <b>more</b>.<br>Next   line</p><ul><li>One</li><li>Two</li></ul><p><a title=\"a > b\" href=\"https://a.example/?x=1&amp;y=2\">Confirm</a> or <a href=\"https://b.example\">https://b.example</a></p><table><tr><td>Tea</td><td>€ 3</td></tr><tr><td>Milk</td><td>€ 1</td></tr></table><hr><img src=\"a.png\" alt=\"A cat\"> 1 < 2</body></html>")
+    assert plain_text(page) == "Hi Ada\n\nTwo < 3 & more.\nNext line\n\n- One\n- Two\n\nConfirm (https://a.example/?x=1&y=2) or https://b.example\n\nTea  € 3\nMilk  € 1\n\n---\n\nA cat 1 < 2"
+}
+
+test "a hidden picture hides only itself, and code keeps its lines" {
+    assert plain_text(html.Html.raw_trusted("<p>Before</p><img src=\"https://t.example/p.gif\" style=\"display:none\" alt=\"no\"><p>After</p>")) == "Before\n\nAfter"
+    assert plain_text(html.Html.raw_trusted("<img style=\"display: none\" /><p title=\"display:none\">After</p><pre style=\"display:none\">x</pre><p>a\n  b</p>")) == "After\n\na b"
+    assert plain_text(html.Html.raw_trusted("<p>Run:</p><pre><code>line one\n  line &lt;two\n</code></pre><p>a\n  b</p>")) == "Run:\n\nline one\n  line <two\n\na b"
+}
+
+test "attributes are found however they're written" {
+    for tag in ["<a\n\tHREF=\"x y\">", "<a b href = 'x y' c>", "<a c=\"href='no'\" href=\"x y\"/>", "<a href=\"x y\" href=\"z\">", "<a ü='1' href='x y'>"] { assert attribute(tag, "href") == .Some("x y") }
+    assert attribute("<a href=x/y>", "href") == .Some("x/y") && attribute("<a hidden>", "hidden") == .Some("") && attribute("<a href=\"x", "href") is .None && attribute("<a data-href=\"x\">", "href") is .None && attribute("<a =\"x\" =>", "href") is .None
+}
+
+test "broken HTML ends, whatever is missing" {
+    for text in ["<", "<a", "<a href=\"", "<!--", "<!", "<style>", "a<b", "<p", "</", "<div style='display:none'>x", "&", "<td>", "ü<ü"] { assert plain_text(html.Html.raw_trusted(text.clone())).len() <= text.len() }
+}

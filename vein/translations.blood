@@ -30,6 +30,20 @@ priv fn Catalog.has(c: Catalog, locale: str) -> bool {
     false
 }
 
+/// The text for `key` in `locale`, with each `%{name}` replaced by its value: Rails' `I18n.t`. `de-at` falls back to
+/// `de`, and then to the language that was added first. A key that no language has stands for itself.
+///
+///     catalog.text("de", "order.subject", [("number", "17")])
+pub fn Catalog.text(c: Catalog, locale: str, key: str, values: [(str, str)] = []) -> str {
+    let name: str = locale.lower()
+    let found: Option<str> = c.find(name, key)
+    if found is .None { found = c.find(name.split("-")[0], key) }
+    if found is .None { for e in c.entries { if found is .None && e.key == key && e.locale == c.entries[0].locale { found = .Some(e.text.clone()) } } }
+    let out: str = found ?? key.clone()
+    for v in values { out = out.replace("%{${v.0}}", v.1) }
+    out
+}
+
 /// The language to answer in: the first one in `accepted`, an `Accept-Language` header, that has
 /// translations. `de-AT` also finds `de`. Empty for none.
 pub fn Catalog.choose(c: Catalog, accepted: str) -> str {
@@ -108,4 +122,10 @@ test "the client's best language wins, and what has no translation stays" {
     assert c.translate(errors, "pt-br").on("title") == ["precisa de um título"]
     assert errors.is_kind("name", "too_short") && !errors.is_kind("name", "blank")
     assert errors.full_messages()[0] == "Title can't be blank"
+}
+
+test "a text comes in the nearest language" {
+    let c = Catalog.new().add("en", [("hi", "Hi %{name}"), ("bye", "Bye")]).add("de", [("hi", "Hallo %{name}")])
+    assert c.text("de", "hi", [("name", "Ada")]) == "Hallo Ada" && c.text("de-AT", "hi", [("name", "Ada")]) == "Hallo Ada"
+    assert c.text("de", "bye") == "Bye" && c.text("fr", "bye") == "Bye" && c.text("", "hi", []) == "Hi %{name}" && c.text("de", "no.such") == "no.such"
 }

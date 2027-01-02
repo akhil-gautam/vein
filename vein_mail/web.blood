@@ -1,0 +1,248 @@
+/// Services that take mail over HTTPS: Amazon SES, Resend, SendGrid and Postmark.
+namespace vein_mail
+
+/// The access to a service.
+pub struct Api {
+    pub key: str,
+    /// Another address than the service's usual one, such as `https://api.eu.sendgrid.com`.
+    pub endpoint: str = "",
+    /// How long one request may take.
+    pub timeout_seconds: u64 = 30,
+}
+
+/// Amazon SES, with a key that may `ses:SendEmail` (or `ses:SendRawEmail`).
+pub struct SesAccess {
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    /// Of temporary credentials.
+    pub session_token: str = "",
+    pub region_name: str = "us-east-1",
+    /// A configuration set, which decides about reports on bounces and the like.
+    pub configuration_set: str = "",
+    pub endpoint: str = "",
+    pub timeout_seconds: u64 = 30,
+}
+
+/// Sends with Amazon SES. It gets the same message that a mail server would.
+pub layer Ses(move access: SesAccess): Post needs { http.Client, crypto.Crypto, std.sys.Clock } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_ses(access, ready)? }
+}
+
+/// Sends with Resend: `vein_mail.Resend(vein_mail.Api { key: vein.env("RESEND_API_KEY", "") })`. If a mail is sent
+/// again within a day, Resend drops the second one.
+pub layer Resend(move api: Api): Post needs { http.Client } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_resend(api, ready)? }
+}
+
+/// Sends with SendGrid.
+pub layer SendGrid(move api: Api): Post needs { http.Client } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_sendgrid(api, ready)? }
+}
+
+/// Sends with Postmark. `key` is the token of a server there.
+pub layer Postmark(move api: Api): Post needs { http.Client } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_postmark(api, ready)? }
+}
+
+/// Mailgun, which Vein reaches over SMTP: `vein_mail.Smtp(vein_mail.mailgun("postmaster@mg.shop.example", password))`.
+/// With `eu: true`, for a domain in its European region.
+pub fn mailgun(user: str, password: str, eu: bool = false) -> Server {
+    Server { host: if eu { "smtp.eu.mailgun.org" } else { "smtp.mailgun.org" }, user: user.clone(), password: password.clone() }
+}
+
+/// An object in JSON. The values are JSON already.
+priv fn object(fields: [(str, str)]) -> str { "{${std.text.join(["${std.json.encode(f.0)}:${f.1}" for f in fields], ",")}}" }
+priv fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn json_text(value: str) -> str { std.json.encode(value) }
+
+/// `"Ada" <ada@example.org>`, as services want it: with the letters themselves, and the domain in ASCII.
+priv fn friendly(a: Address) -> str {
+    let email = wire_address(a.email) ?? ""
+    if a.name.is_empty() { email } else { "\"${a.name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <$email>" }
+}
+
+priv struct Answer { status: u16, body: str, kind: str, id: str }
+
+priv fn post(service: str, url: str, headers: [(str, str)], body: str, seconds: u64) -> Answer needs { http.Client } fails { Undelivered } {
+    let ms = seconds * 1000
+    let req = http.ClientRequest.new(.Post, url)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 10_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+        .with_max_response_bytes(1_048_576)
+        .with_bytes_body(std.bytes.of_str(body))
+    let all: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json")]
+    for h in headers { all.push(h.clone()) }
+    // Without the value, which may be the key.
+    for h in all { req = req.with_header(h.0, h.1) catch { _ => fail not_now("$service: the header ${h.0} can't be sent. Is there a space or a line break in the key?") } }
+    try {
+        let r = http.Client.execute(req)?
+        Answer { status: r.status, body: std.text.from_utf8_lossy(r.body), kind: r.headers.get("x-amzn-ErrorType") ?? "", id: r.headers.get("X-Message-Id") ?? "" }
+    } catch {
+        http.ClientError.Request { kind, .. } => fail not_now("$service didn't answer: ${std.text.show(kind)}"),
+        http.ClientError.Response { kind, .. } => fail not_now("$service didn't answer: ${std.text.show(kind)}"),
+    }
+}
+
+/// Why a service didn't take the mail. `for_good` if it never will.
+priv fn no(service: str, a: Answer, for_good: bool) -> Undelivered {
+    let why = "$service refused the mail: ${a.status} ${std.text.from_utf8_lossy(std.bytes.of_str(a.body).slice(0, std.num.min(a.body.len(), 400))).replace("\n", " ")}"
+    if for_good { .Never { why } } else { .Later { why } }
+}
+
+/// One field of the service's answer, or empty.
+priv fn said(a: Answer, field: str) -> str {
+    let found: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(a.body)).str_or(field, "")? }
+    found ?? ""
+}
+
+priv fn base(given: str, usual: str) -> str {
+    let out: str = if given.is_empty() { usual.clone() } else { given.clone() }
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn encoded_file(a: Attachment) -> str { json_text(std.enc.base64_str(a.bytes, .Standard)) }
+
+priv fn to_resend(api: Api, r: Ready) -> str needs { http.Client } fails { Undelivered } {
+    let m = r.mail.clone()
+    let fields: Vec<(str, str)> = [("from", json_text(friendly(r.from))), ("to", list([json_text(friendly(a)) for a in m.to])), ("subject", json_text(m.subject)), ("text", json_text(m.text))]
+    if m.html is .Some(h) { fields.push(("html", json_text(h.as_str().to_owned()))) }
+    if !m.cc.is_empty() { fields.push(("cc", list([json_text(friendly(a)) for a in m.cc]))) }
+    if !m.bcc.is_empty() { fields.push(("bcc", list([json_text(friendly(a)) for a in m.bcc]))) }
+    if !m.reply_to.is_empty() { fields.push(("reply_to", list([json_text(friendly(a)) for a in m.reply_to]))) }
+    if !m.headers.is_empty() { fields.push(("headers", object([(h.0.clone(), json_text(h.1)) for h in m.headers]))) }
+    let files: Vec<str> = []
+    for a in m.attachments {
+        let one: Vec<(str, str)> = [("filename", json_text(a.filename)), ("content", encoded_file(a)), ("content_type", json_text(a.content_type))]
+        if !a.cid.is_empty() { one.push(("content_id", json_text(a.cid))) }
+        files.push(object(one))
+    }
+    if !files.is_empty() { fields.push(("attachments", list(files))) }
+    let a = post("Resend", "${base(api.endpoint, "https://api.resend.com")}/emails", [("Authorization", "Bearer ${api.key}"), ("Idempotency-Key", r.id.clone())], object(fields), api.timeout_seconds)?
+    if a.status < 300 { return said(a, "id") }
+    // It has sent this one, and we didn't hear of it. What the mail says may have changed since.
+    if a.status == 409 && said(a, "name") == "invalid_idempotent_request" { return "sent before" }
+    fail no("Resend", a, a.status == 400 || a.status == 413 || a.status == 422)
+}
+
+priv fn person(a: Address) -> str {
+    let fields: Vec<(str, str)> = [("email", json_text(wire_address(a.email) ?? ""))]
+    if !a.name.is_empty() { fields.push(("name", json_text(a.name))) }
+    object(fields)
+}
+
+/// The plain text. These services refuse a mail that has only files, so that one gets a space.
+priv fn some_text(m: Mail) -> str { if m.text.is_empty() && m.html is .None { " " } else { m.text.clone() } }
+
+priv fn to_sendgrid(api: Api, r: Ready) -> str needs { http.Client } fails { Undelivered } {
+    let m = r.mail.clone()
+    // It refuses a mail in which an address comes twice, or that is only for hidden recipients.
+    let seen: Vec<str> = []
+    let who: Vec<(str, str)> = []
+    for group in [("to", m.to.clone()), ("cc", m.cc.clone()), ("bcc", m.bcc.clone())] {
+        let some: Vec<str> = []
+        for a in group.1 {
+            let email: str = (wire_address(a.email) ?? "").lower()
+            if seen.contains(email) { continue }
+            seen.push(email)
+            some.push(person(a))
+        }
+        if !some.is_empty() { who.push((group.0.clone(), list(some))) }
+    }
+    if m.to.is_empty() { fail Undelivered.Never { why: "SendGrid needs somebody in `to`" } }
+    let content: Vec<str> = []
+    if !some_text(m).is_empty() { content.push(object([("type", json_text("text/plain")), ("value", json_text(some_text(m)))])) }
+    if m.html is .Some(h) { content.push(object([("type", json_text("text/html")), ("value", json_text(h.as_str().to_owned()))])) }
+    let fields: Vec<(str, str)> = [("personalizations", list([object(who)])), ("from", person(r.from)), ("subject", json_text(m.subject))]
+    fields.push(("content", list(content)))
+    if !m.reply_to.is_empty() { fields.push(("reply_to_list", list([person(a) for a in m.reply_to]))) }
+    if !m.headers.is_empty() { fields.push(("headers", object([(h.0.clone(), json_text(h.1)) for h in m.headers]))) }
+    let files: Vec<str> = []
+    for a in m.attachments {
+        let one: Vec<(str, str)> = [("filename", json_text(a.filename)), ("content", encoded_file(a)), ("type", json_text(a.content_type)), ("disposition", json_text(if a.cid.is_empty() { "attachment" } else { "inline" }))]
+        if !a.cid.is_empty() { one.push(("content_id", json_text(a.cid))) }
+        files.push(object(one))
+    }
+    if !files.is_empty() { fields.push(("attachments", list(files))) }
+    let a = post("SendGrid", "${base(api.endpoint, "https://api.sendgrid.com")}/v3/mail/send", [("Authorization", "Bearer ${api.key}")], object(fields), api.timeout_seconds)?
+    if a.status < 300 { return a.id.clone() }
+    fail no("SendGrid", a, a.status == 400 || a.status == 413)
+}
+
+priv fn to_postmark(api: Api, r: Ready) -> str needs { http.Client } fails { Undelivered } {
+    let m = r.mail.clone()
+    let fields: Vec<(str, str)> = [("From", json_text(friendly(r.from))), ("To", json_text(std.text.join([friendly(a) for a in m.to], ", "))), ("Subject", json_text(m.subject)), ("TextBody", json_text(some_text(m)))]
+    if m.html is .Some(h) { fields.push(("HtmlBody", json_text(h.as_str().to_owned()))) }
+    if !m.cc.is_empty() { fields.push(("Cc", json_text(std.text.join([friendly(a) for a in m.cc], ", ")))) }
+    if !m.bcc.is_empty() { fields.push(("Bcc", json_text(std.text.join([friendly(a) for a in m.bcc], ", ")))) }
+    if !m.reply_to.is_empty() { fields.push(("ReplyTo", json_text(std.text.join([friendly(a) for a in m.reply_to], ", ")))) }
+    let more: Vec<str> = []
+    for h in m.headers {
+        // Newsletters have a stream of their own there. A header names it, so that an app can have both.
+        if h.0.lower() == "x-pm-message-stream" { fields.push(("MessageStream", json_text(h.1))); continue }
+        more.push(object([("Name", json_text(h.0)), ("Value", json_text(h.1))]))
+    }
+    if !more.is_empty() { fields.push(("Headers", list(more))) }
+    let files: Vec<str> = []
+    for a in m.attachments {
+        let one: Vec<(str, str)> = [("Name", json_text(a.filename)), ("Content", encoded_file(a)), ("ContentType", json_text(a.content_type))]
+        if !a.cid.is_empty() { one.push(("ContentID", json_text("cid:${a.cid}"))) }
+        files.push(object(one))
+    }
+    if !files.is_empty() { fields.push(("Attachments", list(files))) }
+    let a = post("Postmark", "${base(api.endpoint, "https://api.postmarkapp.com")}/email", [("X-Postmark-Server-Token", api.key.clone())], object(fields), api.timeout_seconds)?
+    if a.status < 300 { return said(a, "MessageID") }
+    let code: Option<i64> = try { std.json.Cursor.new(std.bytes.of_str(a.body)).i64_or("ErrorCode", 0)? }
+    // 300: something in the mail is wrong. 406: the mailbox bounced or complained before. 411: a kind of file.
+    // The rest is about the account, which somebody can put right.
+    fail no("Postmark", a, a.status == 413 || (a.status == 422 && (code == .Some(300) || code == .Some(406) || code == .Some(411))))
+}
+
+/// The host as the client sends it: without the port that goes with the scheme.
+priv fn host_of(origin: str) -> str {
+    let parts: Vec<str> = origin.split("://")
+    let host: str = parts[parts.len() - 1].split("/")[0].lower()
+    if origin.starts_with("https://") && host.ends_with(":443") { return host[0..host.len() - 4].clone() }
+    if origin.starts_with("http://") && host.ends_with(":80") { return host[0..host.len() - 3].clone() }
+    host
+}
+
+priv fn to_ses(s: SesAccess, r: Ready) -> str needs { http.Client, crypto.Crypto, std.sys.Clock } fails { Undelivered } {
+    let m = r.mail.clone()
+    let who: Vec<(str, str)> = []
+    for group in [("ToAddresses", m.to.clone()), ("CcAddresses", m.cc.clone()), ("BccAddresses", m.bcc.clone())] {
+        if !group.1.is_empty() { who.push((group.0.clone(), list([json_text(wire_address(a.email) ?? "") for a in group.1]))) }
+    }
+    let raw = object([("Raw", object([("Data", json_text(std.enc.base64_str(r.source(), .Standard)))]))])
+    let fields: Vec<(str, str)> = [("FromEmailAddress", json_text(wire_address(r.from.email) ?? "")), ("Destination", object(who)), ("Content", raw)]
+    if !s.configuration_set.is_empty() { fields.push(("ConfigurationSetName", json_text(s.configuration_set))) }
+    let body = object(fields)
+    let origin = base(s.endpoint, "https://email.${s.region_name}.amazonaws.com")
+    // An endpoint of your own may have a path, and the signature covers all of it.
+    let pieces: Vec<str> = origin.split("/")
+    let path = "${std.text.join(["/$x" for x in pieces.slice(std.num.min(3, pieces.len()), pieces.len())], "")}/v2/email/outbound-emails"
+    let input = s3.sigv4.SignInput {
+        method: "POST", path: path.clone(), headers: [("content-type", "application/json"), ("host", host_of(origin))], payload: s3.sigv4.hash_payload(std.bytes.of_str(body)),
+        timestamp: std.time.Timestamp { ns: vein.DateTime.now().micros * 1000 },
+    }
+    let who_we_are = s3.sigv4.Credentials {
+        access_key_id: s.access_key_id.clone(), secret_access_key: std.Redacted.new(s.secret_access_key.clone()),
+        session_token: if s.session_token.is_empty() { .None } else { .Some(std.Redacted.new(s.session_token.clone())) },
+    }
+    let signed = s3.sigv4.sign(who_we_are, s3.sigv4.Scope { region_name: s.region_name.clone(), service_name: "ses" }, input) catch { e => fail not_now("can't sign the request to SES: ${e.message}") }
+    let headers: Vec<(str, str)> = [("Authorization", signed.authorization.clone()), ("x-amz-date", signed.amz_date.clone()), ("x-amz-content-sha256", signed.content_sha256.clone())]
+    if !s.session_token.is_empty() { headers.push(("x-amz-security-token", s.session_token.clone())) }
+    let a = post("SES", "$origin/v2/email/outbound-emails", headers, body, s.timeout_seconds)?
+    if a.status < 300 { return said(a, "MessageId") }
+    // An address that isn't verified yet is a matter of settings, although SES calls it a rejected message.
+    let about_mail = a.kind.contains("BadRequest") || a.kind.contains("MessageRejected")
+    fail no("SES", a, a.status == 413 || (a.status == 400 && about_mail && !a.body.contains("not verified")))
+}
+
+test "a mail with only files still has a text for those who insist on one" {
+    let m = Mail { to: [address("a@example.org")], attachments: [attach("invoice.pdf", [1])] }
+    assert some_text(m) == " "
+    m.html = .Some(html"<p>x</p>")
+    assert some_text(m) == ""
+    m.text = "x"
+    assert some_text(m) == "x"
+}

@@ -1,0 +1,94 @@
+/// DKIM: a signature that shows mailboxes that a mail really is from its domain.
+namespace vein_mail
+
+/// Signs every mail on its way to the [[Post]] it wraps. Use it with your own mail server and [[Sendmail]]. Services
+/// such as SES sign by themselves, and Resend, SendGrid and Postmark never see this signature.
+///
+/// `key` is the private key as PEM, with at least 2048 bits. The public one goes into the DNS as a text record
+/// at `<selector>._domainkey.<domain>`:
+///
+///     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out dkim.pem
+///     echo "v=DKIM1; k=rsa; p=$(openssl pkey -in dkim.pem -pubout -outform DER | base64 | tr -d '\n')"
+///
+/// With an empty `key`, mails aren't signed.
+pub layer Dkim(domain: str, selector: str, key: str): Post needs { Post, crypto.Crypto, std.sys.Clock } {
+    fn send(ready: Ready) -> str fails { Undelivered } {
+        if key.is_empty() { return Post.send(ready)? }
+        let signed = ready.clone()
+        signed.signature = "DKIM-Signature: ${dkim_signature(ready.source(), domain, selector, key)?}\r\n"
+        Post.send(signed)?
+    }
+}
+
+/// What a signature covers, if the mail has it.
+priv const SIGNED: str = "from to cc reply-to subject date message-id mime-version content-type list-unsubscribe list-unsubscribe-post"
+
+/// The value of the header `DKIM-Signature` for a mail: RFC 6376, `relaxed/relaxed` and RSA with SHA-256.
+priv fn dkim_signature(source: [u8], domain: str, selector: str, key: str) -> str needs { crypto.Crypto, std.sys.Clock } fails { Undelivered } {
+    let text: str = std.text.from_utf8_lossy(source)
+    let gap: Option<u64> = try text.find("\r\n\r\n")
+    let end: u64 = gap ?? text.len()
+    let headers: Vec<(str, str)> = []
+    let top: str = text[0..end].clone()
+    for line in top.split("\r\n") {
+        if (line.starts_with(" ") || line.starts_with("\t")) && !headers.is_empty() { headers[headers.len() - 1].1.push(" ${line.trim()}"); continue }
+        let colon: Option<u64> = try line.find(":")
+        if colon is .Some(at) { headers.push((line[0..at].lower(), line[at + 1..line.len()].trim())) }
+    }
+    let names: Vec<str> = []
+    let hashed: str = ""
+    for name in SIGNED.split(" ") {
+        for h in headers { if h.0 == name { names.push(name.clone()); hashed.push("$name:${one_space(h.1)}\r\n") } }
+    }
+    // Named once more than it's there, so that nobody can add another sender.
+    names.push("from")
+    let body: str = text[std.num.min(end + 4, text.len())..text.len()].clone()
+    let hash = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(relaxed_body(body))), .Standard)
+    let start = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=$domain; s=$selector;\r\n t=${vein.DateTime.now().micros.div_floor(1_000_000)}; h=${std.text.join(names, ":")};\r\n bh=$hash;\r\n b="
+    hashed.push("dkim-signature:${one_space(start.replace("\r\n", "").trim())}")
+    let pem = std.text.join([l.trim().clone() for l in key.replace("\\n", "\n").split("\n") if !l.contains("-----")], "")
+    let der: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(pem), .Standard)
+    let signature = crypto.Crypto.rsa_sign(der ?? [], .Pkcs1v15, .Sha256, std.bytes.of_str(hashed)) catch {
+        _ => fail not_now("the key for DKIM can't be used. It has to be RSA, in a PEM file that begins with BEGIN PRIVATE KEY"),
+    }
+    let out = start
+    let sign: str = std.enc.base64_str(signature, .Standard)
+    let at: u64 = 0
+    while at < sign.len() {
+        out.push("${if at == 0 { "" } else { "\r\n " }}${sign[at..std.num.min(at + 72, sign.len())]}")
+        at += 72
+    }
+    out
+}
+
+/// Every run of spaces and tabs as one space.
+priv fn one_space(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != ' ' && text.byte(i) != '\t' { i += 1; continue }
+        out.push(text[from..i])
+        out.push(" ")
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn relaxed_body(body: str) -> str {
+    let lines: Vec<str> = []
+    for l in body.split("\r\n") {
+        let one: str = one_space(l)
+        lines.push(if one.ends_with(" ") { one[0..one.len() - 1].clone() } else { one })
+    }
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = lines.try_pop() }
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\r\n")}\r\n" }
+}
+
+test "what a signature covers has one form" {
+    // From RFC 6376, 3.4.5.
+    assert relaxed_body(" C \r\nD \t E\r\n\r\n\r\n") == " C\r\nD E\r\n" && relaxed_body("") == "" && relaxed_body("\r\n\r\n") == ""
+    assert one_space("a \t b  c") == "a b c"
+}

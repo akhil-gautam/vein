@@ -1,0 +1,155 @@
+/// Mail against a real connection. `scripts/check_mail.py` starts the servers, and reads what arrives.
+namespace vein_pg.tests
+
+fn mail_server(kind: str) -> vein_mail.Server needs { std.sys.Env } {
+    let port: Option<i64> = try std.num.parse_i64(vein.env("TEST_MAIL_$kind", ""))
+    // Without a server to test against, run: blood test --skip-tag services
+    assert port is .Some
+    vein_mail.Server { host: "localhost", port: (port ?? 1).to_u16(), user: "ada@shop.example", password: "p:w + ü", timeout_seconds: 5 }
+}
+
+fn sender() -> vein_mail.Address { vein_mail.address("shop@bücher.example", name: "Bücher & Söhne, GmbH") }
+
+fn note(to: str, text: str) -> vein_mail.Mail { vein_mail.Mail { to: [vein_mail.address(to)], subject: "Hi", text: text.clone() } }
+
+fn whole() -> vein_mail.Mail {
+    let dot = vein_mail.inline("dot.png", [137, 80, 78, 71])
+    let bytes: Vec<u8> = [(i % 256).to_u8() for i in 0u64..5120]
+    vein_mail.Mail {
+        to: [vein_mail.address("ada@example.org", name: "Ada \"Countess\" Lovelace")], cc: [vein_mail.address("bob@example.org")],
+        bcc: [vein_mail.address("boss@shop.example"), vein_mail.address("bob@example.org")],
+        subject: "All of it: 50 % für Sie, 日本語 und 😀, und das in einem Betreff, der länger ist als eine Zeile",
+        text: ".A dot first\n.\nGrüße = 1\ttab \n${"lang ".repeat(60)}",
+        html: .Some(html"<p>${"Grüße & 😀"}</p><img src=\"${dot.url()}\">"),
+        attachments: [vein_mail.attach("Rechnung für März, 50 %.pdf", bytes), dot],
+        headers: [("X-Campaign", "spring")],
+    }
+}
+
+/// Sends it, and returns what the server said.
+fn deliver(move m: vein_mail.Mail) -> str needs { vein_mail.Post, std.sys.Clock } fails { vein_mail.Undelivered } {
+    vein_mail.Post.send(vein_mail.ready(m, vein_mail.Defaults { from: sender() }, "${std.sys.Clock.now()}")?)?
+}
+
+/// Why it wasn't sent, or `.None`.
+fn refused(move m: vein_mail.Mail) -> Option<vein_mail.Undelivered> needs { vein_mail.Post, std.sys.Clock } {
+    try { let _ = deliver(m)?; .None } catch { e => .Some(e) }
+}
+
+fn is_later(e: Option<vein_mail.Undelivered>, part: str) -> bool { match e { .Some(x) => match x { .Later { why } => why.contains(part), _ => false }, .None => false } }
+fn is_never(e: Option<vein_mail.Undelivered>, part: str) -> bool { match e { .Some(x) => match x { .Never { why } => why.contains(part), _ => false }, .None => false } }
+fn is_partly(e: Option<vein_mail.Undelivered>, said: str, part: str) -> bool { match e { .Some(x) => match x { .Partly { answer, why } => answer == said && why.len() == 1 && why[0].contains(part), _ => false }, .None => false } }
+
+@tag("services")
+test "a mail server gets mails, and its refusals are understood" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        provide { http.DnsLookup, vein.CaFile(vein.env("TEST_MAIL_CA", "")), http.tls.Live } {
+            let starttls = mail_server("STARTTLS")
+            provide { vein_mail.Smtp(starttls) } {
+                let first = refused(whole())
+                if first is .Some(e) { std.sys.Stdio.eprintln("the first mail: ${std.text.show(e)}") }
+                assert first is .None
+                assert is_later(refused(note("busy@example.org", "a")), "450 4.2.1 try again later")
+                assert is_never(refused(note("unknown@example.org", "a")), "550 5.1.1 no such 5.1.1 mailbox")
+                // Some get it, and one doesn't exist.
+                let r = note("unknown@example.org", "a")
+                r.cc = [vein_mail.address("ada@example.org")]
+                assert is_partly(refused(r), "2.0.0 queued as 4711", "unknown@example.org: 550 5.1.1")
+                // One of two is busy, so nobody gets it yet.
+                let r = note("ada@example.org", "nobody yet")
+                r.cc = [vein_mail.address("busy@example.org")]
+                assert is_later(refused(r), "450")
+                let big = note("ada@example.org", "x".repeat(250_000))
+                assert is_never(refused(big), "bytes")
+                assert is_later(refused(note("ada@example.org", "hang up")), "connection broke")
+                // The server takes three recipients at once. By the third time, one of them doesn't exist.
+                let r = note("r0@example.org", "to many")
+                r.bcc = [vein_mail.address("r$i@example.org") for i in 1u64..7]
+                r.bcc.push(vein_mail.address("busy@example.org"))
+                assert is_partly(refused(r), "2.0.0 queued as 4711", "busy@example.org: 450 4.2.1")
+                // More than the server takes on one connection.
+                for i in 0u64..8 { assert refused(note("ada@example.org", "mail $i")) is .None }
+            }
+            // TLS from the start, and the older way to sign in.
+            let tls = mail_server("TLS")
+            tls.security = .Tls
+            provide { vein_mail.Smtp(tls) } { let _ = deliver(whole())? }
+            let wrong = mail_server("STARTTLS")
+            wrong.password = "guess"
+            provide { vein_mail.Smtp(wrong) } { assert is_later(refused(note("ada@example.org", "a")), "535") }
+            // In each of these, going on would give the mail to who knows whom.
+            provide { vein_mail.Smtp(mail_server("BARE")) } { assert is_later(refused(note("ada@example.org", "a")), "offers no encryption") }
+            provide { vein_mail.Smtp(mail_server("INJECTED")) } { assert is_later(refused(note("ada@example.org", "a")), "between STARTTLS") }
+            let stranger = mail_server("STRANGER")
+            stranger.security = .Tls
+            provide { vein_mail.Smtp(stranger) } { assert is_later(refused(note("ada@example.org", "a")), "TLS with localhost") }
+            let plain = mail_server("HERE")
+            plain.security = .Plain
+            plain.user = ""
+            plain.password = ""
+            provide { vein_mail.Smtp(plain.clone()) } { assert refused(note("ada@example.org", "a")) is .None }
+            provide { vein_mail.Smtp(plain.clone()), vein_mail.Dkim("xn--bcher-kva.example", "mail", vein.env("TEST_MAIL_DKIM", "")) } { let _ = deliver(whole())? }
+            provide { vein_mail.Smtp(plain.clone()), vein_mail.Dkim("a.example", "mail", "nonsense") } { assert is_later(refused(note("ada@example.org", "a")), "BEGIN PRIVATE KEY") }
+            // It reads for three seconds, which is fine as long as it goes on reading.
+            let slow = mail_server("SLOW")
+            slow.security = .Plain
+            slow.user = ""
+            slow.password = ""
+            slow.timeout_seconds = 1
+            let big = note("ada@example.org", "large")
+            big.attachments = [vein_mail.attach("large.bin", [0u8 for _ in 0u64..2_250_000])]
+            provide { vein_mail.Smtp(slow) } { assert refused(big) is .None }
+            plain.host = "mail.shop.example"
+            plain.password = "secret"
+            provide { vein_mail.Smtp(plain) } { assert is_later(refused(note("ada@example.org", "a")), "unprotected") }
+        }
+    }
+}
+
+@tag("services")
+test "a mail server whose authority we don't know gets nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.tls.Live } {
+        provide { vein_mail.Smtp(mail_server("STARTTLS")) } { assert is_later(refused(note("ada@example.org", "a")), "TLS with localhost") }
+    }
+}
+
+/// What every way to send has to do.
+fn exercise_mail(answer: str) needs { vein_mail.Post, std.sys.Clock } fails { vein_mail.Undelivered } {
+    assert deliver(whole())? == answer
+    assert deliver(note("ada@example.org", "only text"))? == answer
+    assert is_later(refused(note("busy@example.org", "a")), "")
+    assert is_never(refused(note("unknown@example.org", "a")), "")
+}
+
+@tag("services")
+test "a mail server on the web, or a program, gets the same mail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let web = vein.env("TEST_MAIL_WEB", "")
+        assert !web.is_empty()
+        provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { vein_mail.Resend(vein_mail.Api { key: "re_test", endpoint: "$web/resend" }) } {
+                exercise_mail("49a3999c")?
+                // The same one again, as after an answer that got lost.
+                let again = vein_mail.ready(note("ada@example.org", "a"), vein_mail.Defaults { from: sender() }, "same")?
+                assert vein_mail.Post.send(again)? == "49a3999c" && vein_mail.Post.send(again)? == "sent before"
+            }
+            provide { vein_mail.SendGrid(vein_mail.Api { key: "SG.test", endpoint: "$web/sendgrid/" }) } { exercise_mail("sg-1")? }
+            provide { vein_mail.Postmark(vein_mail.Api { key: "pm-test", endpoint: "$web/postmark" }) } { exercise_mail("pm-1")? }
+            let access = vein_mail.SesAccess { access_key_id: "AKIDVEINTEST", secret_access_key: "secret/with+signs", region_name: "eu-west-1", configuration_set: "reports", endpoint: "$web/ses" }
+            provide { vein_mail.Ses(access) } { exercise_mail("ses-1")? }
+            // A wrong key is ours to correct, so mails wait.
+            provide { vein_mail.Resend(vein_mail.Api { key: "x", endpoint: "$web/resend" }) } { assert is_later(refused(note("ada@example.org", "a")), "401") }
+            provide { vein_mail.Resend(vein_mail.Api { key: "x\ny", endpoint: "$web/resend" }) } { assert is_later(refused(note("ada@example.org", "a")), "Authorization can't be sent") }
+            provide { vein_mail.SendGrid(vein_mail.Api { key: "x", endpoint: "http://127.0.0.1:1" }) } { assert is_later(refused(note("ada@example.org", "a")), "didn't answer") }
+        }
+        let program = vein.env("TEST_MAIL_PROGRAM", "")
+        provide { vein_mail.Sendmail(program) } {
+            let first = refused(note("unknown@example.org", "a"))
+            assert is_never(first, "no such user")
+            assert is_never(refused(note("unknown@example.org", "x".repeat(2_000_000))), "no such user")
+            assert is_later(refused(note("busy@example.org", "a")), "75")
+            assert deliver(whole())? == ""
+        }
+        provide { vein_mail.Sendmail("/nowhere/sendmail") } { assert is_later(refused(note("ada@example.org", "a")), "/nowhere/sendmail: ") }
+    }
+}

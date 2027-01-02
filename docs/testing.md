@@ -33,7 +33,7 @@ Each test builds its own world:
 
 Every test gets a new database, so tests can't affect each other, and there's nothing to clean up. Add middleware after `vein.Rack` if you're testing it. If your `App` takes parameters, pass test values: `store.App("s3cret")`.
 
-For an app with [jobs](jobs.md#testing), also provide `blog.Work`. With [files](storage.md#testing), the generator adds their stand-ins to `Fakes`.
+For an app with [jobs](jobs.md#testing), also provide `blog.Work`. For [mails](mail.md#testing), provide `vein_mail.Post.Memory`, `blog.Letters(..)` and `vein_mail.MailJobs`, as the generated tests do. With [files](storage.md#testing), the generator adds their stand-ins to `Fakes`.
 
 ## Sending requests
 

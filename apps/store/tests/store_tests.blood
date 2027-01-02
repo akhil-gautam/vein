@@ -65,3 +65,19 @@ test "every response says no-store" {
         assert vein.request(.Get, "/nope").header("Cache-Control") == .Some("no-store")
     }
 }
+
+test "a buyer gets one mail, in their language, and only if the order went through" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(store.migrations())), vein_mail.Post.Memory, store.Letters("https://store.example", "Lamp store <hello@store.example>"), store.Work, vein_mail.MailJobs, store.App("s3cret"), vein.Rack } {
+        let _ = add_product("L1", 4905, 3)
+        assert vein.request(.Post, "/api/v1/products/1/orders", body: r#"{"email":"ann@example.com","quantity":2}"#).status == 201
+        // Too many, so the whole order is undone, and its mail with it.
+        assert vein.request(.Post, "/api/v1/products/1/orders", body: r#"{"email":"ben@example.com","quantity":2}"#).status == 409
+        assert vein.request(.Post, "/api/v1/products/1/orders", body: r#"{"email":"eva@example.com","quantity":1,"locale":"xx"}"#).status == 422
+        assert vein.request(.Post, "/api/v1/products/1/orders", body: r#"{"email":"eva@example.com","quantity":1,"locale":"de"}"#).status == 201
+        let _ = vein_pulse.work_off()?
+        assert vein_mail.Outbox.sent().len() == 2
+        let first = vein_mail.Outbox.sent_to("ann@example.com")[0].mail.clone()
+        assert first.subject == "Your order 1" && first.text.contains("Lamp L1         2  € 49.05\nTotal              € 98.10") && first.text.contains("See the lamp: https://store.example/api/v1/products/1")
+        assert vein_mail.Outbox.sent_to("eva@example.com")[0].mail.subject == "Deine Bestellung 2"
+    }
+}

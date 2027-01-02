@@ -1,0 +1,31 @@
+/// What happened during an outage. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn incident_update(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("ops@harbour-coffee.example", name: "Harbour Coffee")],
+        subject: "Resolved: card payments were slow for 42 minutes",
+        preview: "No payment was lost, and there's nothing you have to do",
+        body: [
+            .Badge("Resolved", .Good),
+            .Heading("Card payments were slow this morning"),
+            .Text("Between 9:12 and 9:54 (UTC), some card payments took up to 30 seconds, and some had to be tried again. That's fixed. We're sorry for the trouble."),
+            .Stats([
+                vein_mail.Stat { label: "Lasted", value: "42 min" },
+                vein_mail.Stat { label: "Slow payments", value: "3.1%" },
+                vein_mail.Stat { label: "Lost payments", value: "0" },
+            ]),
+            .Subheading("What happened"),
+            .Facts([
+                ("9:12", "A database server in Frankfurt fails. Payments begin to wait."),
+                ("9:16", "Our monitoring wakes up the engineer on duty."),
+                ("9:31", "We move payments to the second server. Most are fast again."),
+                ("9:54", "All payments are as fast as usual."),
+            ]),
+            .Subheading("What we're changing"),
+            .Markdown("- **Faster switching:** the second server takes over by itself, within a minute.\n- **Earlier warning:** an alarm goes off when payments take longer than two seconds."),
+            .Button("Read the full report", "$host/status/incidents/318"),
+            .Small("You get this because you're a technical contact of Harbour Coffee."),
+        ],
+    }
+}

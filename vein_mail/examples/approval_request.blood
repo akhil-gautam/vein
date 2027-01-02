@@ -1,0 +1,32 @@
+/// A purchase that somebody has to approve. Copy the function into your app, and take the values from your records.
+///
+/// The buttons open a page where the reader is signed in and decides. A link must never decide by itself, because
+/// programs that check mails for viruses open every link.
+namespace vein_mail
+
+priv fn approval_request(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("priya@example.com", name: "Priya Raman")],
+        subject: "Please approve: laptops for € 18,540.00",
+        preview: "Jonas Weber asks for 10 laptops and docking stations by 22 January",
+        body: [
+            .Badge("Waiting for you", .Warning),
+            .Heading("Jonas Weber asks for 10 laptops"),
+            .Text("They are for the engineers who start in February."),
+            .Facts([
+                ("Request", "PR-2081"), ("Supplier", "Halden Hardware"), ("Cost centre", "4120, Engineering"), ("Needed by", "22 January 2027"),
+            ]),
+            .Table(vein_mail.Table {
+                head: ["Item", "Amount"],
+                rows: [["Laptop, 14 inch, 32 GB\n10 × € 1,690.00", "€ 16,900.00"], ["Docking station\n10 × € 164.00", "€ 1,640.00"]],
+                total: ["Total", "€ 18,540.00"],
+                numbers: [1],
+            }),
+            .Subheading("Hardware budget, first quarter"),
+            .Bars(vein_mail.Bars { rows: [("Spent so far", 31_200, "€ 31,200"), ("With this request", 49_740, "€ 49,740 of € 60,000")], full: 60_000 }),
+            .Steps(["Team lead: approved", "You", "Finance"], 1),
+            .Buttons([("Approve", "$host/requests/2081?choice=approve"), ("Reject", "$host/requests/2081?choice=reject")]),
+            .Small("Both buttons open the request, where you confirm your choice. Without an answer by 8 January, it goes to your deputy."),
+        ],
+    }
+}

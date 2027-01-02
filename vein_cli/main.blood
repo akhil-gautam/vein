@@ -12,6 +12,9 @@ Inside a project:
   g controller NAME [ACTION ...]          controller with GET actions
   g job NAME [FIELD ...]                  background job and its test
   g jobs                                  add Pulse, which runs jobs. g job does it too, the first time
+  g mail NAME [FIELD ...]                 mail with a preview and a test. Also, as in Rails:
+                                          g mail user welcome reset_password
+  g mails                                 add Capillary, which sends mail. g mail does it too, the first time
   g storage                               add file storage. A field of a file type does it too
   g migration add_X_to_TABLE FIELD ...    one more migration; also remove_X_from_TABLE
   g migration NAME "SQL" ["UNDO SQL"]     one more migration, in SQL
@@ -83,18 +86,25 @@ pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed
         plan_storage(mut p, app, now)?
         return "${p.write()?}${after_package(app)}"
     }
-    if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|job|migration NAME ..." } }
+    if words.len() == 2 && words[1] == "mails" {
+        let p = Plan.new()
+        let app = current_app()?
+        plan_mails(mut p, app, now)?
+        return "${p.write()?}${after_package(app)}"
+    }
+    if words.len() < 3 { fail Failed { message: "usage: vein g scaffold|model|controller|job|mail|migration NAME ..." } }
     let target = current_app()?
     let key: KeyKind = if words.contains("--uuid") { .Uuid } else { .Int }
     let rest: Vec<str> = [w.clone() for w in words.slice(3, words.len()) if w != "--uuid"]
     let p = Plan.new()
     // What brings a package along.
-    let (had_jobs, had_storage) = (p.has("jobs.blood")?, p.has("storage.blood")?)
+    let (had_jobs, had_storage, had_mails) = (p.has("jobs.blood")?, p.has("storage.blood")?, p.has("mails.blood")?)
     match words[1] {
         "scaffold" => plan_scaffold(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
         "model" => plan_model(mut p, target, Names.parse(words[2])?, parse_fields(rest)?, key, now)?,
         "controller" => plan_controller(mut p, target, words[2], rest)?,
         "job" => plan_job(mut p, target, words[2], parse_fields(rest)?, now)?,
+        "mail" => plan_mail(mut p, target, [w.clone() for w in words.slice(2, words.len()) if w != "--uuid"], now)?,
         "migration" => {
             // SQL has spaces; a field doesn't.
             if rest.len() > 0 && rest.len() < 3 && rest[0].contains(" ") {
@@ -102,9 +112,9 @@ pub fn run(words: Vec<str>, now: i64) -> str needs { std.sys.Fs } fails { Failed
                 plan_migration(mut p, words[2], rest[0], undo, now)?
             } else { plan_named_migration(mut p, words[2], parse_fields(rest)?, now)? }
         },
-        _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller, job, jobs, storage or migration" },
+        _ => fail Failed { message: "there is no generator \"${words[1]}\": use scaffold, model, controller, job, jobs, mail, mails, storage or migration" },
     }
-    let added = (!had_jobs && p.has("jobs.blood")?) || (!had_storage && p.has("storage.blood")?)
+    let added = (!had_jobs && p.has("jobs.blood")?) || (!had_storage && p.has("storage.blood")?) || (!had_mails && p.has("mails.blood")?)
     let news = p.write()?
     if added { "$news${after_package(target)}" } else { news }
 }

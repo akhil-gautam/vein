@@ -1,0 +1,33 @@
+/// An order on its way. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn order_shipped(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("maya@example.com", name: "Maya Lindqvist")],
+        subject: "Your order 48213 is on its way",
+        preview: "It should arrive on Friday, 8 January",
+        body: [
+            .Heading("It's on its way, Maya"),
+            .Text("Your parcel left our warehouse this morning. It should arrive on Friday, 8 January, between 9:00 and 13:00."),
+            .Steps(["Ordered", "Packed", "On its way", "Delivered"], 2),
+            .Button("Follow the parcel", "$host/orders/48213/tracking"),
+            .Divider,
+            .Subheading("In this parcel"),
+            .Table(vein_mail.Table {
+                head: ["Item", "Quantity", "Price"],
+                rows: [
+                    ["Oak desk lamp\nWarm white, with a dimmer", "1", "€ 79.00"],
+                    ["Wool throw\nForest green, 130 × 180 cm", "2", "€ 84.00"],
+                    ["Delivery", "", "Free"],
+                ],
+                total: ["Total", "", "€ 163.00"],
+                numbers: [1, 2],
+            }),
+            .Box([.Columns([
+                [.Small("Delivered to"), .Text("Maya Lindqvist\nStorgatan 12\n111 23 Stockholm")],
+                [.Small("Carried by"), .Text("Northline Parcel\nNL 5520 8841 07")],
+            ])]),
+            .Small("You can send anything back within 30 days, free of charge."),
+        ],
+    }
+}

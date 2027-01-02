@@ -11,6 +11,10 @@
 | `DATABASE_CA` | the system's certificates | For an app on PostgreSQL: a PEM file with the authority that signed the database's certificate |
 | `PROCESSES` | one per 4 CPUs and at least 2 on Linux, 1 elsewhere | How many server processes run. See [Processes and workers](#processes-and-workers) |
 | `JOB_THREADS` | 3 | How many threads of each process run [background jobs](jobs.md). `0` for none |
+| `MAIL_URL` | none, so mails wait | [How mails leave](mail.md#how-mails-leave), such as `smtp://user:password@host` |
+| `MAIL_FROM` | `from@example.com` | Who mails are from: `Shop <hello@shop.example>` |
+| `APP_HOST` | `http://localhost:3000` | Where links in mails lead: `https://shop.example` |
+| `MAIL_PREVIEWS` | none | `true` shows all mails at `/vein/mails`, to everyone who can reach the app. Only for development |
 | `STORAGE_SECRET` | made up, and kept in `storage/.secret` | Signs the links to [files](storage.md). Several machines need the same one: `openssl rand -hex 32` |
 | `STORAGE_PATH` | `storage` in the current folder | Where the disk service keeps files |
 | `WORKERS` | the CPUs divided by the processes | How many requests each process handles at the same time |
@@ -94,9 +98,10 @@ api.example.com {
 
 The proxy is also the place for rate limits and compression.
 
-## Background jobs and files
+## Background jobs, mail and files
 
 - **Jobs** run in the server's processes. To give them their own, start a second service with `shop jobs`, and set `JOB_THREADS=0` for the first. [More about that](jobs.md#in-processes-of-their-own).
+- **Mail** needs `MAIL_URL`, `MAIL_FROM` and `APP_HOST`, and [records in your DNS](mail.md#arriving-in-the-inbox). Processes that run only jobs need them too.
 - **Files** on a disk are in the folder `storage`. Back it up together with the database, and keep it between releases. Several machines need a bucket instead: [Where files are kept](storage.md#where-files-are-kept).
 - **Uploads** may be as large as `max_upload` in `storage.blood`. A proxy has a limit of its own, such as nginx's `client_max_body_size`.
 

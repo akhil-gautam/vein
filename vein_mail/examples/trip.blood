@@ -1,0 +1,34 @@
+/// A business trip, with a file for the calendar. Copy the function into your app, and take the values from your
+/// records.
+namespace vein_mail
+
+priv fn trip(host: str) -> vein_mail.Mail {
+    let calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//Trips//EN\r\nBEGIN:VEVENT\r\nUID:trip-7731@example.com\r\nDTSTAMP:20270102T090000Z\r\nDTSTART:20270112T073500Z\r\nDTEND:20270112T112000Z\r\nSUMMARY:Flight XY 418 to Lisbon\r\nLOCATION:Berlin (BER)\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    vein_mail.Mail {
+        to: [vein_mail.address("amara@example.com", name: "Amara Okafor")],
+        subject: "Your trip to Lisbon, 12 to 14 January",
+        preview: "Flight XY 418 leaves Berlin at 08:35 on Tuesday",
+        body: [
+            .Banner("Lisbon, 12 to 14 January", "Booking 7731QX for Amara Okafor. Everything is confirmed"),
+            .Subheading("Tuesday, 12 January: flight XY 418"),
+            .Stats([
+                vein_mail.Stat { label: "Berlin (BER)", value: "08:35", change: "Terminal 1", tone: .Info },
+                vein_mail.Stat { label: "Lisbon (LIS)", value: "11:20", change: "Terminal 2", tone: .Info },
+                vein_mail.Stat { label: "Seat", value: "14C", change: "Aisle" },
+            ]),
+            .Subheading("Hotel"),
+            .Facts([
+                ("Name", "Hotel Miradouro"), ("Address", "Rua do Exemplo 21, Lisbon"), ("From", "Tuesday, 15:00"), ("To", "Thursday, 11:00"), ("Included", "Breakfast and Wi-Fi"),
+            ]),
+            .Subheading("Thursday, 14 January: flight XY 423"),
+            .Stats([
+                vein_mail.Stat { label: "Lisbon (LIS)", value: "17:10", change: "Terminal 2", tone: .Info },
+                vein_mail.Stat { label: "Berlin (BER)", value: "21:45", change: "Terminal 1", tone: .Info },
+                vein_mail.Stat { label: "Seat", value: "11A", change: "Window" },
+            ]),
+            .Buttons([("Check in", "$host/trips/7731/check-in"), ("Change the trip", "$host/trips/7731")]),
+            .Small("All times are local. The outbound flight is attached for your calendar. In an emergency, call +351 000 000 000."),
+        ],
+        attachments: [vein_mail.attach("lisbon.ics", std.bytes.of_str(calendar))],
+    }
+}

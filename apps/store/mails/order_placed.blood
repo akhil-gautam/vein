@@ -1,0 +1,31 @@
+/// What a buyer gets right after ordering.
+namespace store
+
+@derive(std.Json, Copy)
+pub struct OrderPlaced { pub order_id: i64 }
+
+impl vein_mail.Letter for OrderPlaced { fn name() -> str { "order_placed" } }
+
+priv fn order_placed(e: vein_mail.Envelope, host: str) -> vein_mail.Mail needs { sql.Db } fails { vein_mail.Undelivered, vein.Error, sql.Error } {
+    let order = vein.find<Order>(vein.key(e.letter<OrderPlaced>()?.order_id))?
+    let product = vein.find<Product>(vein.key(order.product_id))?
+    let t = texts()
+    vein_mail.Mail {
+        to: [vein_mail.address(order.email)],
+        subject: t.text(e.locale, "order.subject", [("number", "${order.id}")]),
+        preview: t.text(e.locale, "order.preview", [("quantity", "${order.quantity}"), ("name", product.name.clone())]),
+        body: [
+            .Heading(t.text(e.locale, "order.title")),
+            .Text(t.text(e.locale, "order.text")),
+            .Table(vein_mail.Table {
+                head: [t.text(e.locale, "order.item"), t.text(e.locale, "order.quantity"), t.text(e.locale, "order.price")],
+                rows: [[product.name.clone(), "${order.quantity}", money(product.price_cents)]],
+                total: [t.text(e.locale, "order.total"), "", money(product.price_cents * order.quantity)],
+                numbers: [1, 2],
+            }),
+            .Button(t.text(e.locale, "order.button"), "$host/api/v1/products/${product.id}"),
+        ],
+    }
+}
+
+priv fn money(cents: i64) -> str { "€ ${cents / 100}.${if cents % 100 < 10 { "0" } else { "" }}${cents % 100}" }

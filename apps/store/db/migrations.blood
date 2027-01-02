@@ -23,6 +23,10 @@ pub fn migrations() -> Vec<vein.Migration> {
                 vein.timestamps(),
             ]),
         ]),
+        vein_pulse.migration(20270102000000),
+        vein.migration(20270102000001, "add_locale_to_orders", [
+            vein.add_column("orders", vein.column("locale", .Text).default("'en'")),
+        ]),
         // vein:migrations
     ]
 }

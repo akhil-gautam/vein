@@ -36,6 +36,7 @@ jobs:
       - run: blood test --skip-tag postgres --skip-tag services
       - run: blood lint
       - run: scripts/check_services.py
+      - run: scripts/check_mail.py
       - run: scripts/e2e.sh
 
   postgres:

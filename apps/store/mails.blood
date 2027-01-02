@@ -1,0 +1,39 @@
+/// The mails: which there are, and what they have in common.
+namespace store
+
+/// Hands each letter to its function. `host` is where links lead.
+pub layer Letters(host: str, from: str): vein_mail.Mails needs { sql.Db } {
+    fn write(e: vein_mail.Envelope) -> vein_mail.Mail fails { vein_mail.Undelivered, vein.Error, sql.Error } {
+        match e.name {
+            "order_placed" => order_placed(e, host)?,
+            _ => fail e.unknown(),
+        }
+    }
+
+    fn defaults(e: vein_mail.Envelope) -> vein_mail.Defaults {
+        vein_mail.Defaults {
+            from: vein_mail.parse_address(from),
+            theme: vein_mail.Theme {
+                name: "Lamp store", url: host.clone(), accent: "#0a6e5c", locale: if e.locale == "de" { "de" } else { "en" },
+                footer: [.Small(texts().text(e.locale, "footer"))],
+            },
+        }
+    }
+
+    /// For http://localhost:4000/vein/mails, with `MAIL_PREVIEWS=true`. They show the first order.
+    fn samples() -> Vec<vein_mail.Envelope> { [vein_mail.sample(OrderPlaced { order_id: 1 }), vein_mail.sample(OrderPlaced { order_id: 1 }, locale: "de")] }
+}
+
+priv fn texts() -> vein.Catalog {
+    vein.Catalog.new()
+        .add("en", [
+            ("footer", "Lamp store, 1 Light Street. You get this mail because you ordered something."),
+            ("order.subject", "Your order %{number}"), ("order.preview", "%{quantity} × %{name}"), ("order.title", "Thank you for your order"),
+            ("order.text", "We'll write again as soon as it's on its way."), ("order.item", "Item"), ("order.quantity", "Quantity"), ("order.price", "Price"), ("order.total", "Total"), ("order.button", "See the lamp"),
+        ])
+        .add("de", [
+            ("footer", "Lamp store, 1 Light Street. Du bekommst diese Mail, weil du etwas bestellt hast."),
+            ("order.subject", "Deine Bestellung %{number}"), ("order.title", "Danke für deine Bestellung"),
+            ("order.text", "Wir schreiben dir, sobald sie unterwegs ist."), ("order.item", "Artikel"), ("order.quantity", "Anzahl"), ("order.price", "Preis"), ("order.total", "Summe"), ("order.button", "Zur Lampe"),
+        ])
+}

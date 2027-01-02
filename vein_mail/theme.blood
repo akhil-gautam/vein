@@ -1,0 +1,140 @@
+/// How mails look: colours, the font, the logo and what stands at the end.
+namespace vein_mail
+
+/// The look of an app's mails. Every field has a value that works, so name only what differs:
+///
+///     vein_mail.Theme { name: "Shop", url: "https://shop.example", accent: "#0a7f5a" }
+///
+/// Colours are written `#rrggbb`, because that's what every mail program understands. Anything else counts as
+/// not given.
+pub struct Theme {
+    /// Who the mail is from. It stands above the mail unless there's a `logo`.
+    pub name: str = "",
+    /// Where the name or the logo leads.
+    pub url: str = "",
+    /// An image, as in [[Image.src]]: an address, that of an [[inline]] one, or an SVG.
+    pub logo: str = "",
+    pub logo_width: u64 = 140,
+    /// Buttons and links.
+    pub accent: str = "#b3122a",
+    /// The text on a button. If it's empty, it's black or white: whichever is easier to read.
+    pub on_accent: str = "",
+    pub text: str = "#1f2328",
+    /// Less important text.
+    pub muted: str = "#656d76",
+    pub background: str = "#f4f4f5",
+    /// What the text stands on.
+    pub card: str = "#ffffff",
+    pub border: str = "#e1e4e8",
+    /// The same for a reader whose device is dark. `.None` asks mail programs to leave the colours alone.
+    pub dark: Option<Dark> = .Some(Dark {}),
+    /// Fonts by preference. A mail can't rely on a font that isn't on the device.
+    pub font: str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+    /// In pixels. Outlook and Gmail have room for about 600.
+    pub width: u64 = 600,
+    /// How round corners are, in pixels. Outlook on Windows shows them square.
+    pub radius: u64 = 8,
+    /// Under every mail, in small letters: your address, why they get this, and so on.
+    pub footer: Vec<Part> = [],
+    /// The language of the text, such as `de`. Arabic, Hebrew, Persian and Urdu run from right to left.
+    pub locale: str = "en",
+    /// Everything in the middle, as marketing mails often have it, and not at the start of the line.
+    pub centered: bool = false,
+}
+
+/// Colours on a dark device. Apple Mail and some others use them. Gmail picks its own.
+pub struct Dark {
+    /// Links. If it's empty, it's the theme's own accent, as light as it takes to be read on `card`.
+    pub accent: str = "",
+    pub text: str = "#e6e8eb",
+    pub muted: str = "#9aa4ae",
+    pub background: str = "#111315",
+    pub card: str = "#1b1e21",
+    pub border: str = "#33383d",
+}
+
+/// `value` if it's a colour, and `otherwise` if not. Nothing else gets into a style.
+priv fn colour(value: str, otherwise: str) -> str {
+    let v: str = value.trim().lower()
+    if v.len() != 7 || v.byte(0) != '#' { return otherwise.clone() }
+    for i in 1..7u64 { if !is_one_of(v.byte(i), "0123456789abcdef") { return otherwise.clone() } }
+    v
+}
+
+/// A theme whose colours and fonts can't be anything else, with the text on buttons decided.
+priv fn checked(t: Theme) -> Theme {
+    let out = t.clone()
+    let usual = Theme {}
+    out.accent = colour(t.accent, usual.accent)
+    out.on_accent = colour(t.on_accent, readable_on(out.accent))
+    out.text = colour(t.text, usual.text)
+    out.muted = colour(t.muted, usual.muted)
+    out.background = colour(t.background, usual.background)
+    out.card = colour(t.card, usual.card)
+    out.border = colour(t.border, usual.border)
+    for i in 0..t.font.len() {
+        let c = t.font.byte(i)
+        if !(is_alnum(c) || is_one_of(c, " ,'-_")) { out.font = usual.font.clone() }
+    }
+    if out.width < 320 || out.width > 1200 { out.width = usual.width }
+    if t.dark is .Some(d) {
+        let dark = Dark {}
+        out.dark = .Some(Dark {
+            accent: colour(d.accent, lighter(out.accent, colour(d.card, dark.card))), text: colour(d.text, dark.text), muted: colour(d.muted, dark.muted),
+            background: colour(d.background, dark.background), card: colour(d.card, dark.card), border: colour(d.border, dark.border),
+        })
+    }
+    out
+}
+
+/// Black or white, whichever has more contrast to `colour`, as the accessibility guidelines (WCAG) count it.
+priv fn readable_on(colour: str) -> str {
+    let light = luminance(colour)
+    if 1.05 / (light + 0.05) >= (light + 0.05) / 0.05 { "#ffffff" } else { "#000000" }
+}
+
+/// `colour` with as much white as it takes to be read on `ground`: a contrast of 4.5, as the guidelines ask.
+priv fn lighter(colour: str, ground: str) -> str {
+    for step in 0u64..=20 {
+        let out: str = "#"
+        for i in 0u64..3 {
+            let part = hex_digit(colour.byte(1 + i * 2)) * 16 + hex_digit(colour.byte(2 + i * 2))
+            out.push(std.enc.hex_str([(part + (255 - part) * step / 20).to_u8()]))
+        }
+        if (luminance(out) + 0.05) / (luminance(ground) + 0.05) >= 4.5 { return out }
+    }
+    "#ffffff"
+}
+
+/// `a` with `percent` of `b` in it.
+priv fn mixed(a: str, b: str, percent: u64) -> str {
+    let out: str = "#"
+    for i in 0u64..3 {
+        let (x, y) = (hex_digit(a.byte(1 + i * 2)) * 16 + hex_digit(a.byte(2 + i * 2)), hex_digit(b.byte(1 + i * 2)) * 16 + hex_digit(b.byte(2 + i * 2)))
+        out.push(std.enc.hex_str([((x * (100 - percent) + y * percent) / 100).to_u8()]))
+    }
+    out
+}
+
+/// How bright a colour is, from 0 to 1.
+priv fn luminance(colour: str) -> f64 {
+    let total: f64 = 0.0
+    let weights: Vec<f64> = [0.2126, 0.7152, 0.0722]
+    for i in 0u64..3 {
+        let part = (hex_digit(colour.byte(1 + i * 2)) * 16 + hex_digit(colour.byte(2 + i * 2))).to_f64() / 255.0
+        total += weights[i] * (if part <= 0.04045 { part / 12.92 } else { std.f64.pow((part + 0.055) / 1.055, 2.4) })
+    }
+    total
+}
+
+priv fn hex_digit(c: u8) -> u64 { if c >= 'a' { (c - 'a').to_u64() + 10 } else { (c - '0').to_u64() } }
+
+priv fn is_rtl(t: Theme) -> bool { "ar he fa ur".split(" ").contains(t.locale.lower().split("-")[0]) }
+
+test "colours are colours, and a button can be read" {
+    assert colour("#B3122A", "x") == "#b3122a"
+    for bad in ["", "red", "#fff", "#12345g", "#123456;x", "url(x)"] { assert colour(bad, "no") == "no" }
+    assert readable_on("#b3122a") == "#ffffff" && readable_on("#ffd400") == "#000000" && readable_on("#000000") == "#ffffff"
+    assert lighter("#ffffff", "#000000") == "#ffffff" && lighter("#000000", "#1b1e21") != "#000000" && luminance(lighter("#0a6e5c", "#1b1e21")) > luminance("#0a6e5c")
+    assert checked(Theme { font: "x; } body { display: none" }).font == Theme {}.font
+}

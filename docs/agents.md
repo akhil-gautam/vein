@@ -1,6 +1,6 @@
 # Vein reference for AI agents
 
-The API of Vein 0.3.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
+The API of Vein 0.4.0, a Rails-like framework for JSON REST APIs in Blood 0.0.30. It's enough to build an app without reading Vein's source. For what each ActiveRecord feature becomes, see [activerecord.md](activerecord.md).
 
 Blood is a new language and Vein a new framework. Your training data probably has neither, so don't fill gaps from Rust, Ruby or Rails. If something isn't here, look it up:
 
@@ -12,7 +12,7 @@ blood map 'vein.*' --sig       # every signature
 
 ## Working loop
 
-1. Generate first: `vein g scaffold|model|controller|job|storage|migration`. It keeps routes, dispatch and migrations in step.
+1. Generate first: `vein g scaffold|model|controller|job|mail|storage|migration`. It keeps routes, dispatch and migrations in step.
 2. Edit the generated files.
 3. `blood check`, then `blood test`, then `blood lint`. Fix the first error first: later ones are often caused by it.
 4. For a live check: `blood run APP.main -- db:migrate`, then `PORT=4000 blood run APP.main` in the background, `curl`, and stop it. A running server doesn't reload code.
@@ -34,6 +34,7 @@ In the examples, the app is `blog`. Its namespace is the package name.
 | `tests/posts_tests.blood` | `blog.posts` | request tests |
 | `tests/fakes.blood` | `blog` | `bundle Fakes`: the clock, log and so on for tests |
 | `jobs.blood`, `jobs/NAME.blood` | `blog` | with jobs: `layer Work: vein_pulse.Jobs`, one struct and function per job |
+| `mails.blood`, `mails/NAME.blood` | `blog` | with mail: `layer Letters: vein_mail.Mails`, one struct and function per mail |
 | `storage.blood` | `blog` | with files: `fn storage() -> vein_storage.Config` |
 
 There are no imports. Use full names from other namespaces: `blog.Post`, `vein.find`, `http.Response`.
@@ -46,6 +47,8 @@ vein g scaffold NAME [FIELD ...] [--uuid]    model, migration, controller, route
 vein g model NAME [FIELD ...] [--uuid]       model, migration
 vein g controller NAME [ACTION ...]          controller with GET /NAME/ACTION routes
 vein g job NAME [FIELD ...]                  background job, test; the first also adds Pulse
+vein g mail NAME [FIELD ...]                 mail, preview, test; the first also adds Capillary and Pulse
+vein g mail MODEL NAME NAME ...              several about a model: MODEL_NAME, each with MODEL_id
 vein g storage                               file storage; a field of type attachment does it too
 vein g migration add_X_to_TABLE FIELD ...    add columns; also remove_X_from_TABLE
 vein g migration NAME "SQL" ["UNDO SQL"]
@@ -61,7 +64,7 @@ blood run APP.main -- db:migrate [VERSION]|db:rollback [STEPS]|db:redo [STEPS]|d
 blood run APP.main -- db:prepare|db:seed|db:status|db:version|db:schema|db:dump [FILE]|db:load FILE
 ```
 
-After the first job or file: `blood pkg lock`, then `db:migrate`. `blood run APP.main -- jobs|jobs:status|jobs:failed|jobs:retry ID|jobs:discard ID|jobs:pause QUEUE|jobs:resume QUEUE|jobs:repeats`.
+After the first job, mail or file: `blood pkg lock`, then `db:migrate`. `blood run APP.main -- jobs|jobs:status|jobs:failed|jobs:retry ID|jobs:discard ID|jobs:pause QUEUE|jobs:resume QUEUE|jobs:repeats`.
 
 `references` adds `NAME_id` with a foreign key to the plural table, which an earlier migration must create, and the association function. Quote fields that contain `?`, `[]` or `()`. The generators insert above the comments that start with `// vein:`: keep them.
 
@@ -402,7 +405,7 @@ pub layer App: vein.Application needs { sql.Db, std.sys.Clock } {
 }
 ```
 
-`main` provides `std.sys.Host` and `std.tasks.PoolTasks`, then, in order: `vein.Log(.{})`, `sql.sqlite.Open(path, readers: vein.workers())` (or `vein.PatientNet, sql.pg.Open(pool)`), the file layers if any, `vein.Extension.None` (required), `Work, vein_pulse.Workers(..)` if it has jobs, `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
+`main` provides `std.sys.Host` and `std.tasks.PoolTasks`, then, in order: `vein.Log(.{})`, `sql.sqlite.Open(path, readers: vein.workers())` (or `vein.PatientNet, sql.pg.Open(pool)`), the file layers if any, `vein.Extension.None` (required), `Work, vein_pulse.Workers(..)` if it has jobs (with mail: `vein_mail.Deliver(vein_mail.from_env()), Letters(host, from)` before `vein.Extension.None`, and `Work, vein_mail.MailJobs, vein_pulse.Workers(..)`), `App`, `vein.Rack`, then middleware, and calls `vein.run(migrations())`. Optional: `vein.run(migrations(), vein.Config { port: 4000, public: true })`.
 
 - Middleware goes after `vein.Rack`, and the last one listed sees a request first: `vein.Cors(move cors)`, `vein.RequestLog`.
 - Settings: `vein.env("NAME", "default")` in `main`, passed as a layer parameter: `pub layer App(admin_token: str): vein.Application ...`, provided as `App(admin_token)`.
@@ -448,6 +451,40 @@ priv fn send_welcome(run: vein_pulse.Run) needs { sql.Db, std.sys.Clock } fails 
 - A job can run twice after a crash: make the second time harmless. Long ones: `run.step("import") { mut step => ... step.cursor() ... step.advance("$id")? }?`, with `mut run`.
 - Tests: provide `blog.Work`, then `vein_pulse.work_off()?` runs what is due and returns how many; `vein_pulse.waiting<SendWelcome>()?`.
 - `vein_pulse.counts()?`, `retry(id)?`, `retry_failed()?`, `discard(id)?`, `discard_failed()?`, `pause(queue)?`, `resume(queue)?`. Rows: `vein.from<vein_pulse.Entry>()`.
+
+## Mail
+
+Package `vein_mail`. Add it with `vein g mail welcome user_id:int`. Mails are sent by jobs.
+
+```blood
+@derive(std.Json)
+pub struct Welcome { pub user_id: i64 }
+
+impl vein_mail.Letter for Welcome { fn name() -> str { "welcome" } }   // optional: fn settings(_l: Welcome) -> vein_mail.Settings { vein_mail.Settings { priority: -5, attempts: 10, queue: "mail" } }
+
+priv fn welcome(e: vein_mail.Envelope, host: str) -> vein_mail.Mail needs { sql.Db } fails { vein_mail.Undelivered, vein.Error, sql.Error } {
+    let user = vein.find<User>(vein.key(e.letter<Welcome>()?.user_id))?
+    vein_mail.Mail {
+        to: [vein_mail.address(user.email, name: user.name.clone())],
+        subject: "Welcome",
+        body: [.Heading("Hello ${user.name}"), .Text("Your account is ready."), .Button("Open it", "$host/account")],
+    }
+}
+```
+
+- In `mails.blood`: `"welcome" => welcome(e, host)?,` in `Letters.write`, and `vein_mail.sample(Welcome { user_id: 1 }),` in `samples`. `defaults` has `from`, `reply_to`, `headers`, `theme`.
+- Send: `let _ = vein_mail.later(Welcome { user_id: user.id })?`, in the transaction if there is one. Options: `after: 3600`, `at: .Some(time)`, `locale: "de"` (then `e.locale`). Many: `later_all(letters)?`. At once: `now(letter)?`. Without sending: `draft(letter)?`.
+- `Mail` fields: `to`, `cc`, `bcc`, `reply_to`, `from: .Some(address)`, `subject`, `preview`, `body`, `html: .Some(html"..")` with `css`, `text`, `theme`, `attachments`, `headers: [("X-A", "b")]`, `unsubscribe`. HTML and plain text are both made from `body`.
+- Parts: `.Title(s)` (very large), `.Heading(s)`, `.Subheading(s)`, `.Text(s)`, `.Small(s)`, `.Markdown(s)` (only your own text; `vein_mail.escape_markdown(name)`), `.Button(label, url)`, `.Code(s)`, `.Image(vein_mail.Image { src, alt, width })`, `.Table(vein_mail.Table { head, rows, total, numbers: [1] })`, `.Columns([[..], [..]])`, `.Box([..])`, `.Divider`, `.Space(20)`, `.Html(html"..")`.
+- For reports and notices: `.Banner(title, line)`, `.Badge("Paid", .Good)` (`.Neutral .Info .Good .Warning .Bad`), `.Buttons([(label, url), ..])`, `.Facts([(label, value), ..])`, `.Stats([vein_mail.Stat { label, value, change: "+6%", tone: .Good }])` (at most 4), `.Bars(vein_mail.Bars { rows: [("Berlin", 48_200, "€ 48,200")], full: 0 })`, `.Steps(["Ordered", "Packed", "Delivered"], 1)`.
+- Artwork: `src` of an `Image` may be an SVG itself (`<svg ..>`), and the mail gets a PNG. No text, CSS, blur, masks or radial gradients in it. Colours: `.Panel(vein_mail.Panel { color: "#15110f", ink: "", button: "#ffc01f", centered: true, above: .Some(image), below: .None, parts: [..] })`. Directly in `body` it reaches the edges, in `.Columns` it's a card. For HTML of your own: `vein_mail.draw("a.png", svg, width)?` gives an attachment with `.url()`.
+- Whole mails to copy from: `vein_mail/examples/*.blood` (marketing: product_launch, sale, event_invitation, newsletter, year_in_review, welcome; business: invoice, order_shipped, weekly_report, approval_request, security_alert, incident_update, trip, contract_renewal). At most 3 short columns in a table, so that it fits on a phone.
+- `vein_mail.Theme { name, url, logo, accent: "#0a6e5c", footer: [.Small("..")], locale, dark, font, width, radius }`. Colours only as `#rrggbb`.
+- Files: `vein_mail.attach("a.pdf", bytes)`, and `vein_mail.inline("logo.png", bytes)` with `.url()` as `src` in `html".."`.
+- Optional in `Letters`: `before_send(e, mut mail) -> bool`, `after_send(e, sent, answer)`, `refused(e, why)`. `vein_mail.redirect(mut mail, address)` for staging.
+- `MAIL_URL`: `smtp://user:password@host:587`, `smtps://`, `ses://REGION`, `resend://KEY`, `sendgrid://KEY`, `postmark://TOKEN`, `mailgun://user:password@us`, `folder:mails`. Also `MAIL_FROM`, `APP_HOST`. `MAIL_PREVIEWS=true` shows all at `/vein/mails`, in development only.
+- Your own way to send: a layer with `fn send(ready: vein_mail.Ready) -> str fails { vein_mail.Undelivered }`. Fail with `.Later { why }`, `.Never { why }` or `.Partly { answer, why: [..] }` (some recipients got it).
+- Tests: provide `vein_mail.Post.Memory, blog.Letters("https://app.example", "from@example.com"), blog.Work, vein_mail.MailJobs` after the database, then `vein_pulse.work_off()?` and `vein_mail.Outbox.sent()[0].mail.subject`, or `vein_mail.Outbox.sent_to("ada@example.org")`.
 
 ## Files
 

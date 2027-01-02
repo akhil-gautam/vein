@@ -1,4 +1,4 @@
-/// What the examples about jobs and files use: a user with files, and a few jobs.
+/// What the examples about jobs, files and mail use: a user with files, a few jobs and a mail.
 namespace vein_pg
 
 @derive(sql.Table, sql.Params, std.Json, Eq, Show)
@@ -27,6 +27,7 @@ impl vein_storage.HasFiles for User {
 @derive(std.Json, Copy, Eq, Show)
 pub struct Welcome { pub user_id: i64 }
 impl vein_pulse.Job for Welcome { fn name() -> str { "welcome" } }
+impl vein_mail.Letter for Welcome { fn name() -> str { "welcome" } }
 
 @derive(std.Json, Copy, Eq, Show)
 pub struct Cleanup { }
@@ -40,6 +41,11 @@ pub layer Work: vein_pulse.Jobs needs { vein_storage.Files, vein_storage.Program
             _ => fail run.unknown(),
         }
     }
+}
+
+pub layer Letters: vein_mail.Mails {
+    fn write(_e: vein_mail.Envelope) -> vein_mail.Mail fails { vein_mail.Undelivered, vein.Error, sql.Error } { vein_mail.Mail { to: [vein_mail.address("ada@example.org")], subject: "Welcome", body: [.Heading("Hello")] } }
+    fn defaults(_e: vein_mail.Envelope) -> vein_mail.Defaults { vein_mail.Defaults { from: vein_mail.address("shop@example.org") } }
 }
 
 /// A small picture, as the bytes of a PNG file.

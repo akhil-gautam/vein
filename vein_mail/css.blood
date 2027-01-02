@@ -1,0 +1,371 @@
+/// Moves CSS into the elements it's about, because many mail programs ignore `<style>`.
+namespace vein_mail
+
+/// `border: 0 !important`.
+@derive(Eq)
+priv struct Decl { name: str, value: str, important: bool }
+
+/// One element of a selector, such as `td.price[align=right]`.
+priv struct Simple { tag: str, id: str, classes: Vec<str>, attrs: Vec<(str, Option<str>)>, direct: bool }
+
+/// A selector and what it says. `weight` is its specificity.
+priv struct Rule { path: Vec<Simple>, weight: u64, decls: Vec<Decl> }
+
+/// An element that's open where the reading has got to.
+priv struct Open { name: str, tag: str, classes: Vec<str> }
+
+priv struct Styles { rules: Vec<Rule>, rest: str }
+
+/// A page with its styles moved.
+priv struct Inlined { page: str, rest: str }
+
+/// The CSS in `page` and in `css`, moved into the elements it's about. What no element can hold stays in a
+/// `<style>`: media queries, `:hover` and the like, and what Vein doesn't know. It says `!important` there,
+/// since it would lose against the moved ones. A style that an element already has wins, as in a browser.
+///
+/// It knows names, `.classes`, `#ids`, `[attributes]`, `a b`, `a > b` and `*`.
+pub fn inline_css(page: html.Html, css: str) -> html.Html {
+    let done: Inlined = inline_styles(page.as_str().to_owned(), css)
+    if done.rest.trim().is_empty() { return html.Html.raw_trusted(done.page) }
+    let style = "<style>\n${done.rest}</style>\n"
+    let low: str = done.page.lower()
+    let head: Option<u64> = try low.find("</head>")
+    if head is .Some(at) && low.len() == done.page.len() { return html.Html.raw_trusted("${done.page[0..at]}$style${done.page[at..done.page.len()]}") }
+    html.Html.raw_trusted("$style${done.page}")
+}
+
+priv const VOID: str = "area base br col embed hr img input link meta param source track wbr"
+
+priv fn inline_styles(page: str, css: str) -> Inlined {
+    // Styles in the page come first, so the given ones win when both have the same weight.
+    let (bare, own) = take_styles(page)
+    let styles: Styles = parse_css("$own\n$css")
+    let out: str = ""
+    let open: Vec<Open> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < bare.len() {
+        if bare.byte(at) != '<' { at += 1; continue }
+        if bare[at..bare.len()].starts_with("<!--") {
+            let close: Option<u64> = try bare[at..bare.len()].find("-->")
+            at = if close is .Some(n) { at + n + 3 } else { bare.len() }
+            continue
+        }
+        let .Some(tag) = tag_at(bare, at) else { at += 1; continue }
+        if tag.name.starts_with("/") {
+            let name: str = tag.name[1..tag.name.len()].clone()
+            if (open.any { o => o.name == name }) {
+                while open.try_pop() is .Some(o) { if o.name == name { break } }
+            }
+            at = tag.end
+            continue
+        }
+        // These end where the next one begins, if nobody says so.
+        if "p li tr td th dt dd option".split(" ").contains(tag.name) && !open.is_empty() && open[open.len() - 1].name == tag.name { let _ = open.try_pop() }
+        let classes: Vec<str> = (attribute(tag.whole, "class") ?? "").replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ")
+        open.push(Open { name: tag.name.clone(), tag: tag.whole.clone(), classes: classes.filter { c => !c.is_empty() } })
+        let found: Vec<(u64, u64, Decl)> = []
+        for i in 0..styles.rules.len() {
+            if !matches(styles.rules[i].path, open) { continue }
+            for d in styles.rules[i].decls { found.push((styles.rules[i].weight, i, d.clone())) }
+        }
+        if !found.is_empty() {
+            out.push(bare[from..at])
+            out.push(with_style(tag.whole, found))
+            from = tag.end
+        }
+        if VOID.split(" ").contains(tag.name) || tag.whole.ends_with("/>") { let _ = open.try_pop() }
+        at = if tag.name == "script" || tag.name == "style" { let _ = open.try_pop(); after_end(bare, tag.end, tag.name) } else { tag.end }
+    }
+    out.push(bare[from..bare.len()])
+    Inlined { page: out, rest: styles.rest }
+}
+
+/// The page without its `<style>` elements, and what was in them.
+priv fn take_styles(page: str) -> (str, str) {
+    let bare: str = ""
+    let css: str = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < page.len() {
+        if page.byte(at) != '<' { at += 1; continue }
+        if page[at..page.len()].starts_with("<!--") {
+            let close: Option<u64> = try page[at..page.len()].find("-->")
+            at = if close is .Some(n) { at + n + 3 } else { page.len() }
+            continue
+        }
+        let .Some(tag) = tag_at(page, at) else { at += 1; continue }
+        if tag.name != "style" { at = tag.end; continue }
+        let end = after_end(page, tag.end, "style")
+        bare.push(page[from..at])
+        let inside: str = page[tag.end..end].clone()
+        let close: Option<u64> = try inside.rfind("</")
+        let rules: str = inside[0..close ?? inside.len()].clone()
+        // `<style media="print">` is only for some readers.
+        let media: str = (attribute(tag.whole, "media") ?? "").trim()
+        if media.is_empty() || media.lower() == "all" || media.lower() == "screen" { css.push("$rules\n") }
+        else if !media.contains("{") && !media.contains("}") && !media.contains(";") { css.push("@media $media {\n$rules\n}\n") }
+        from = end
+        at = end
+    }
+    bare.push(page[from..page.len()])
+    (bare, css)
+}
+
+priv fn matches(path: [Simple], open: [Open]) -> bool {
+    if path.is_empty() || open.is_empty() { return false }
+    if !fits(path[path.len() - 1], open[open.len() - 1]) { return false }
+    if path.len() == 1 { return true }
+    let before = path[0..path.len() - 1]
+    if path[path.len() - 1].direct { return matches(before, open[0..open.len() - 1]) }
+    for n in 1..open.len() { if matches(before, open[0..open.len() - n]) { return true } }
+    false
+}
+
+priv fn fits(s: Simple, o: Open) -> bool {
+    if !s.tag.is_empty() && s.tag != o.name { return false }
+    for c in s.classes { if !o.classes.contains(c) { return false } }
+    if !s.id.is_empty() && attribute(o.tag, "id") != .Some(s.id.clone()) { return false }
+    for a in s.attrs {
+        let has: Option<str> = attribute(o.tag, a.0)
+        if has is .None { return false }
+        if a.1 is .Some(_) && has != a.1 { return false }
+    }
+    true
+}
+
+/// The tag with a `style` that holds what was found and what it had.
+priv fn with_style(tag: str, move found: Vec<(u64, u64, Decl)>) -> str {
+    let all: Vec<(u64, u64, Decl)> = move found
+    for d in parse_decls(attribute(tag, "style") ?? "") { all.push((1_000_000_000, 0, d.clone())) }
+    all.sort_by { a, b => (a.2.important, a.0, a.1).cmp((b.2.important, b.0, b.1)) }
+    let kept: Vec<Decl> = []
+    for x in all {
+        // The stronger one goes behind the others, so that `padding-left` isn't undone by an earlier `padding`.
+        kept = kept.filter { k => k.name != x.2.name }
+        kept.push(x.2.clone())
+    }
+    let style: str = std.text.join(["${d.name}: ${d.value}" for d in kept], "; ")
+    let bare: str = without_attribute(tag, "style")
+    let cut: u64 = if bare.ends_with("/>") { bare.len() - 2 } else if bare.ends_with(">") { bare.len() - 1 } else { bare.len() }
+    let out = "${bare[0..cut].trim_end()} style=\"${html.escape_attr(style)}\""
+    // Outlook on Windows takes these from attributes.
+    for d in kept {
+        if d.name == "background-color" && colour(d.value, "") != "" && "table td th tr body".split(" ").contains(name_of(tag)) && attribute(tag, "bgcolor") is .None { out.push(" bgcolor=\"${colour(d.value, "")}\"") }
+        if d.name == "width" && "table td th img".split(" ").contains(name_of(tag)) && attribute(tag, "width") is .None {
+            let n: Option<u64> = if d.value.ends_with("px") { try std.num.parse_u64(d.value[0..d.value.len() - 2]) } else { .None }
+            if n is .Some(px) { out.push(" width=\"$px\"") }
+        }
+    }
+    "$out${bare[cut..bare.len()]}"
+}
+
+priv fn name_of(tag: str) -> str { if tag_at(tag, 0) is .Some(t) { t.name.clone() } else { "" } }
+
+priv fn without_attribute(tag: str, name: str) -> str {
+    let place: Option<Place> = find_attribute(tag, name)
+    if place is .Some(p) { "${tag[0..p.from]}${tag[p.end..tag.len()]}" } else { tag.clone() }
+}
+
+/// Where the `}` is that closes what's open before `from`.
+priv fn closing(css: str, from: u64) -> u64 {
+    let depth: u64 = 1
+    let quote: u8 = 0
+    let i = from
+    while i < css.len() {
+        let c = css.byte(i)
+        if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == '{' { depth += 1 }
+        else if c == '}' { depth -= 1; if depth == 0 { return i } }
+        i += 1
+    }
+    css.len()
+}
+
+priv fn parse_css(source: str) -> Styles {
+    let css: str = ""
+    let from: u64 = 0
+    // Without comments.
+    while from < source.len() {
+        let open: Option<u64> = try source[from..source.len()].find("/*")
+        let .Some(n) = open else { css.push(source[from..source.len()]); break }
+        css.push(source[from..from + n])
+        let close: Option<u64> = try source[from + n..source.len()].find("*/")
+        from = if close is .Some(m) { from + n + m + 2 } else { source.len() }
+    }
+    // A mail is no place for it, and it would end the element early.
+    css = css.replace("</", "").replace("<!--", "").replace("-->", "")
+    let rules: Vec<Rule> = []
+    let rest: str = ""
+    let at: u64 = 0
+    while at < css.len() {
+        let i = at
+        while i < css.len() && css.byte(i) != '{' && css.byte(i) != ';' { i += 1 }
+        if i == css.len() { break }
+        let head: str = css[at..i].trim()
+        // `@import` and `@charset`, which mail programs don't follow.
+        if css.byte(i) == ';' { at = i + 1; continue }
+        let end = closing(css, i + 1)
+        let inside: str = css[i + 1..end].clone()
+        at = std.num.min(end + 1, css.len())
+        if head.starts_with("@media") || head.starts_with("@supports") {
+            let inner: Styles = parse_css_blocks(inside)
+            rest.push("$head {\n${inner.rest}}\n")
+            continue
+        }
+        if head.starts_with("@") { rest.push("$head {$inside}\n"); continue }
+        let decls: Vec<Decl> = parse_decls(inside)
+        for one in split_outside(head, ',') {
+            let path: Option<Vec<Simple>> = parse_selector(one.trim())
+            match path {
+                .Some(p) => {
+                    let weight: u64 = 0
+                    for s in p { weight += (if s.id.is_empty() { 0 } else { 10_000 }) + (s.classes.len() + s.attrs.len()) * 100 + (if s.tag.is_empty() { 0 } else { 1 }) }
+                    rules.push(Rule { path: p, weight, decls: decls.clone() })
+                },
+                .None => rest.push("${one.trim()} { ${important(decls)} }\n"),
+            }
+        }
+    }
+    Styles { rules, rest }
+}
+
+/// The rules inside a media query, which all stay.
+priv fn parse_css_blocks(inside: str) -> Styles {
+    let rest: str = ""
+    let at: u64 = 0
+    while at < inside.len() {
+        let i = at
+        while i < inside.len() && inside.byte(i) != '{' { i += 1 }
+        if i == inside.len() { break }
+        let head: str = inside[at..i].trim()
+        let end = closing(inside, i + 1)
+        let body: str = inside[i + 1..end].clone()
+        at = std.num.min(end + 1, inside.len())
+        if head.starts_with("@media") || head.starts_with("@supports") { rest.push("$head {\n${parse_css_blocks(body).rest}}\n") }
+        else if head.starts_with("@") { rest.push("$head {$body}\n") }
+        else { rest.push("  $head { ${important(parse_decls(body))} }\n") }
+    }
+    Styles { rules: [], rest }
+}
+
+priv fn important(decls: [Decl]) -> str { std.text.join(["${d.name}: ${d.value} !important" for d in decls], "; ") }
+
+/// `text` cut at each `sign` that isn't in quotes or brackets.
+priv fn split_outside(text: str, sign: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == '(' || c == '[' { depth += 1 }
+        else if c == ')' || c == ']' { depth = depth - std.num.min(depth, 1) }
+        else if c == sign && depth == 0 { out.push(text[from..i].clone()); from = i + 1 }
+        i += 1
+    }
+    out.push(text[std.num.min(from, text.len())..text.len()].clone())
+    out
+}
+
+priv fn parse_decls(text: str) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    for one in split_outside(text, ';') {
+        let colon: Option<u64> = try one.find(":")
+        let .Some(at) = colon else { continue }
+        let name: str = one[0..at].trim().lower()
+        let value: str = one[at + 1..one.len()].trim()
+        let strong = false
+        let bang: Option<u64> = try value.rfind("!")
+        if bang is .Some(b) && value[b + 1..value.len()].trim().lower() == "important" { strong = true; value = value[0..b].trim() }
+        if name.is_empty() || value.is_empty() { continue }
+        out.push(Decl { name, value: value.replace("\n", " "), important: strong })
+    }
+    out
+}
+
+/// A selector that an element can be compared with, or `.None` for one that only a mail program can follow.
+priv fn parse_selector(text: str) -> Option<Vec<Simple>> {
+    if text.is_empty() { return .None }
+    let out: Vec<Simple> = []
+    let direct = false
+    for piece in split_outside(text.replace(">", " > ").replace("\n", " ").replace("\t", " "), ' ') {
+        if piece.is_empty() { continue }
+        if piece == ">" { if direct || out.is_empty() { return .None }; direct = true; continue }
+        let one = Simple { tag: "", id: "", classes: [], attrs: [], direct }
+        direct = false
+        let i: u64 = 0
+        while i < piece.len() {
+            let sign = piece.byte(i)
+            if sign == '[' {
+                let close: Option<u64> = try piece[i..piece.len()].find("]")
+                let .Some(n) = close else { return .None }
+                let inner: str = piece[i + 1..i + n].clone()
+                let parts: Vec<str> = [x.clone() for x in inner.split("=")]
+                if parts.len() > 2 || !is_name(parts[0].trim()) { return .None }
+                one.attrs.push((parts[0].trim().lower(), if parts.len() == 2 { .Some(parts[1].trim().replace("\"", "").replace("'", "")) } else { .None }))
+                i += n + 1
+                continue
+            }
+            if sign == '*' && i == 0 { i += 1; continue }
+            let start = if sign == '.' || sign == '#' { i + 1 } else { i }
+            let end = start
+            while end < piece.len() && (is_alnum(piece.byte(end)) || piece.byte(end) == '-' || piece.byte(end) == '_') { end += 1 }
+            if end == start { return .None }
+            let name: str = piece[start..end].clone()
+            if sign == '.' { one.classes.push(name) } else if sign == '#' { one.id = name } else if i == 0 { one.tag = name.lower() } else { return .None }
+            i = end
+        }
+        out.push(one)
+    }
+    if direct || out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn is_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !(is_alnum(text.byte(i)) || text.byte(i) == '-' || text.byte(i) == '_') { return false } }
+    true
+}
+
+priv fn inlined(page: str, css: str) -> str { inline_css(html.Html.raw_trusted(page.clone()), css).as_str().to_owned() }
+
+test "styles move into the elements, and the stronger one wins" {
+    assert inlined("<p class=\"a b\">x</p><p>y</p>", "p { color: red; margin: 0 } .a { color: blue } .b.a { color: green }") == "<p class=\"a b\" style=\"margin: 0; color: green\">x</p><p style=\"color: red; margin: 0\">y</p>"
+    // The element's own wins, unless a rule insists. The later rule wins among equals.
+    assert inlined("<b id='x' style='color: red; top: 1px'>x</b>", "#x { color: blue; top: 2px !important } b { left: 0 } b { left: 1px }") == "<b id='x' style=\"left: 1px; color: red; top: 2px\">x</b>"
+    // A later side isn't undone by an earlier whole.
+    assert inlined("<p class=\"a\">x</p>", ".a { padding-left: 4px } p { padding: 0 }") == "<p class=\"a\" style=\"padding: 0; padding-left: 4px\">x</p>"
+    assert inlined("<p>x</p>", "p { font-family: \"Segoe UI\", Arial }") == "<p style=\"font-family: &quot;Segoe UI&quot;, Arial\">x</p>"
+}
+
+priv const PAGE: str = "<div class=\"card\"><ul><li>a<li class=\"x\">b</ul><br><a href=\"#\">c</a><span><a>d</a></span></div><a>e</a>"
+
+priv fn hits(css: str) -> u64 { inlined(PAGE, "$css { top: 0 }").split("top: 0").len() - 1 }
+
+test "selectors find what a browser would" {
+    assert hits("a") == 3 && hits(".card a") == 2 && hits(".card > a") == 1 && hits("a[href]") == 1 && hits("a[href='#']") == 1 && hits("a[href=x]") == 0
+    assert hits("li") == 2 && hits("ul > li") == 2 && hits("ul li.x") == 1 && hits("li li") == 0 && hits("br a") == 0 && hits("div > span > a, br") == 2 && hits("*") == 9
+}
+
+test "what no element can hold stays, and insists" {
+    let out = inlined("<html><head><style>p { color: red } /* } */ @media (max-width: 480px) { p { color: blue; } .a, .b { top: 0 } }</style></head><body><p>x</p></body></html>", "@import url(x.css); a:hover { color: red } @font-face { font-family: X; src: url(\"a;b}.woff\") }")
+    assert out == "<html><head><style>\n@media (max-width: 480px) {\n  p { color: blue !important }\n  .a, .b { top: 0 !important }\n}\na:hover { color: red !important }\n@font-face { font-family: X; src: url(\"a;b}.woff\") }\n</style>\n</head><body><p style=\"color: red\">x</p></body></html>"
+    // Outlook reads widths and backgrounds from attributes.
+    assert inlined("<td class=\"w\">x</td>", ".w { width: 120px; background-color: #ABCDEF }") == "<td class=\"w\" style=\"width: 120px; background-color: #ABCDEF\" width=\"120\" bgcolor=\"#abcdef\">x</td>"
+}
+
+test "an element has one style, and a style for some readers stays one" {
+    assert inlined("<td\n\tstyle=\"top: 1px\">x</td>", "td { color: red }") == "<td style=\"color: red; top: 1px\">x</td>"
+    assert inlined("<td\tclass=\"a\tb\" style = 'top: 1px'>x</td>", ".b { color: red }") == "<td\tclass=\"a\tb\" style=\"color: red; top: 1px\">x</td>"
+    let out = inlined("<style media=\"print\">.links { display: none }</style><style media=\"screen\">p { top: 0 }</style><p class=\"links\">x</p>", "")
+    assert out.contains("<p class=\"links\" style=\"top: 0\">") && out.contains("@media print {\n  .links { display: none !important }")
+}
+
+test "broken styles and pages end" {
+    for css in ["{", "}", "p {", "p { color", "p { a: \"", "@media", "@media {", "@media { p {", "/*", "> p { a: b }", "p[ { a: b }", ":", ".{a:b}", "ü { a: b }"] { assert inlined("<p>x", css).contains("x") }
+    for page in ["<", "<style>", "<style", "<p style=\"", "</p></p>", "<p class='", "<!--", "<ü>"] { assert inlined(page, "p { a: b }").len() < 200 }
+}

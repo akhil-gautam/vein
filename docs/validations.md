@@ -138,4 +138,4 @@ fn messages() -> vein.Catalog {
 }
 ```
 
-Provide `vein.Translated(messages())` in `main.blood`, between `App` and `vein.Rack`. Each 422 is then in the language that the request's `Accept-Language` prefers. What has no translation stays in English. To translate somewhere else, call `messages().translate(errors, "de")`.
+Provide `vein.Translated(messages())` in `main.blood`, between `App` and `vein.Rack`. Each 422 is then in the language that the request's `Accept-Language` prefers. What has no translation stays in English. To translate somewhere else, call `messages().translate(errors, "de")`. For any other text, such as [a mail's](mail.md#other-languages), there's `messages().text("de", "title")`.

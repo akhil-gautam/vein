@@ -1,0 +1,45 @@
+/// Finished mails with made-up data, which [[Previews]] shows next to the app's own. Each is in a file of its own in
+/// `examples`, written so that an app can copy it.
+namespace vein_mail
+
+/// What each is called in an address, and on the page.
+priv const MARKETING: [(str, str); 6] = [
+    ("product_launch", "Product launch"),
+    ("sale", "Sale"),
+    ("event_invitation", "Event invitation"),
+    ("newsletter", "Newsletter"),
+    ("year_in_review", "Year in review"),
+    ("welcome", "Welcome"),
+]
+
+priv const BUSINESS: [(str, str); 8] = [
+    ("invoice", "Invoice"),
+    ("order_shipped", "Order shipped"),
+    ("weekly_report", "Weekly report"),
+    ("approval_request", "Approval request"),
+    ("security_alert", "Security alert"),
+    ("incident_update", "Incident update"),
+    ("trip", "Business trip"),
+    ("contract_renewal", "Contract renewal"),
+]
+
+/// The example `name`. Its links lead to `host`.
+priv fn example_mail(name: str, host: str) -> Option<Mail> {
+    match name {
+        "product_launch" => .Some(product_launch(host)),
+        "sale" => .Some(sale(host)),
+        "event_invitation" => .Some(event_invitation(host)),
+        "newsletter" => .Some(newsletter(host)),
+        "year_in_review" => .Some(year_in_review(host)),
+        "welcome" => .Some(welcome(host)),
+        "invoice" => .Some(invoice(host)),
+        "order_shipped" => .Some(order_shipped(host)),
+        "weekly_report" => .Some(weekly_report(host)),
+        "approval_request" => .Some(approval_request(host)),
+        "security_alert" => .Some(security_alert(host)),
+        "incident_update" => .Some(incident_update(host)),
+        "trip" => .Some(trip(host)),
+        "contract_renewal" => .Some(contract_renewal(host)),
+        _ => .None,
+    }
+}
