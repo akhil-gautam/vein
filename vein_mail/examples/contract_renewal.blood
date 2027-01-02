@@ -1,0 +1,28 @@
+/// A contract that renews soon, and an offer. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn contract_renewal(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("elif@example.com", name: "Elif Demir")],
+        reply_to: [vein_mail.address("clara@example.com", name: "Clara Moreau")],
+        subject: "Your contract renews on 1 February",
+        preview: "You use 187 of 200 seats, and a larger plan costs less per seat",
+        body: [
+            .Heading("Your contract renews on 1 February"),
+            .Text("Hello Elif,\n\nYour Business plan goes on for another year unless you change it by 25 January. Before it does, here's how you use it."),
+            .Bars(vein_mail.Bars { rows: [("Seats", 187, "187 of 200"), ("Storage", 124, "3.1 of 5 TB"), ("API calls a month", 82, "41 of 100 million")], full: 200 }),
+            .Box([
+                .Badge("Our advice", .Info),
+                .Text("At your pace, you'd run out of seats in March. With 250, each costs less."),
+                .Table(vein_mail.Table {
+                    head: ["", "Now", "250 seats"],
+                    rows: [["Seats", "200", "250"], ["A seat, per month", "€ 21.00", "€ 19.50"], ["Storage", "5 TB", "8 TB"]],
+                    total: ["Per year", "€ 50,400", "€ 58,500"],
+                    numbers: [1, 2],
+                }),
+            ]),
+            .Buttons([("Choose 250 seats", "$host/contract/renew?seats=250"), ("Keep my plan", "$host/contract/renew?seats=200")]),
+            .Text("Questions? Just answer this mail, or call me at +33 0 00 00 00 00.\n\nClara Moreau\nCustomer success"),
+        ],
+    }
+}

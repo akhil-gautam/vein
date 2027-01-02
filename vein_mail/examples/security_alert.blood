@@ -1,0 +1,25 @@
+/// A sign-in from a new device. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn security_alert(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("tomas@example.com", name: "Tomás Rivera")],
+        subject: "New sign-in from Lisbon",
+        preview: "If it wasn't you, secure your account now",
+        body: [
+            .Badge("New device", .Warning),
+            .Heading("Was this you, Tomás?"),
+            .Text("Somebody signed in to your account with your password and a code from your phone. We haven't seen this device before."),
+            .Box([.Facts([
+                ("When", "2 January 2027, 14:32 (UTC)"), ("Device", "MacBook Pro, macOS"), ("Browser", "Firefox 146"), ("Place", "Lisbon, Portugal (roughly)"), ("IP address", "203.0.113.24"),
+            ])]),
+            .Subheading("If it was you"),
+            .Text("You don't have to do anything."),
+            .Subheading("If it wasn't"),
+            .Text("Secure your account now. That signs out all devices and asks you for a new password."),
+            .Button("Secure my account", "$host/account/secure"),
+            .Divider,
+            .Small("We never ask for your password in a mail. If you aren't sure that this one is from us, type our address into your browser yourself."),
+        ],
+    }
+}

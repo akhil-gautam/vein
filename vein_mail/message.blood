@@ -98,7 +98,11 @@ pub fn ready(move m: Mail, defaults: Defaults, id: str) -> Ready needs { std.sys
     let has_styles = match m.html { .Some(h) => h.as_str().to_owned().lower().contains("<style"), .None => false }
     if m.html is .None && !m.body.is_empty() {
         let theme: Theme = match m.theme { .Some(t) => t.clone(), .None => defaults.theme.clone() }
-        m.html = .Some(page(m.subject, m.preview, m.body, theme))
+        let files: Vec<Attachment> = []
+        theme.logo = drawn(Image { src: theme.logo.clone(), alt: "", width: theme.logo_width }, theme.logo_width, mut files)?.src
+        theme.footer = with_drawings(theme.footer, theme.width, mut files)?
+        m.html = .Some(page(m.subject, m.preview, with_drawings(m.body, theme.width, mut files)?, theme))
+        for f in move files { m.attachments.push(f) }
         if m.text.is_empty() {
             let end: str = parts_text(theme.footer)
             m.text = if end.is_empty() { parts_text(m.body) } else { "${parts_text(m.body)}\n\n-- \n$end" }

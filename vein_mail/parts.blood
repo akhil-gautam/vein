@@ -13,6 +13,10 @@ namespace vein_mail
 /// Text is shown as it is: a name with `<b>` in it can't change the mail.
 pub enum Part {
     Heading(str),
+    /// A heading in very large letters, for a mail that wants attention.
+    Title(str),
+    /// The title of a section.
+    Subheading(str),
     /// A line break stays one, and an empty line begins a new paragraph.
     Text(str),
     /// Less important, in small letters.
@@ -22,15 +26,31 @@ pub enum Part {
     Markdown(str),
     /// The label, and where it leads: `https:`, `http:`, `mailto:` or `tel:`.
     Button(str, str),
+    /// Buttons next to each other, such as to approve or reject. Only the first is filled.
+    Buttons(Vec<(str, str)>),
+    /// A title and a line under it, on the theme's accent: what the whole mail is about.
+    Banner(str, str),
+    /// A word or two on colour, such as `.Badge("Paid", .Good)`.
+    Badge(str, Tone),
     /// Something to copy, such as a code to sign in with.
     Code(str),
     Image(Image),
     /// Lines of cells: see [[Table]].
     Table(Table),
+    /// Labels and what belongs to them: `.Facts([("Device", "MacBook Pro"), ("Place", "Lisbon")])`.
+    Facts(Vec<(str, str)>),
+    /// Key figures next to each other, at most four: see [[Stat]].
+    Stats(Vec<Stat>),
+    /// A chart that needs no image: see [[Bars]].
+    Bars(Bars),
+    /// How far something has come: `.Steps(["Ordered", "Packed", "Delivered"], 1)` has reached "Packed". The first is 0.
+    Steps(Vec<str>, u64),
     /// Next to each other, and below each other on a phone.
     Columns(Vec<Vec<Part>>),
     /// Set apart from the rest, in a box.
     Box(Vec<Part>),
+    /// An area in colours of its own, with artwork: see [[Panel]].
+    Panel(Panel),
     Divider,
     /// Empty space, in pixels.
     Space(u64),
@@ -41,7 +61,9 @@ pub enum Part {
 /// An image in a mail. Give it a `width`, because Outlook shows it in its full size otherwise, and an `alt`,
 /// because many programs show images only when asked.
 pub struct Image {
-    /// `https://..`, or what [[Attachment.url]] says.
+    /// `https://..`, what [[Attachment.url]] says, or an SVG itself: `<svg ..>`. Hardly any mail program shows SVG, so the
+    /// mail gets a PNG of it, twice as large as `width` for sharp screens. Text, blur, masks and radial gradients in an
+    /// SVG are left out: make letters into paths.
     pub src: str,
     pub alt: str,
     /// In pixels. 0 for as wide as there's room.
@@ -50,7 +72,51 @@ pub struct Image {
     pub url: str = "",
 }
 
-/// Rows of text, such as an order.
+/// An area in colours of its own, as marketing mails have them. Directly in a `body`, it reaches the edges of the mail.
+/// Inside of something else, such as [[Part.Columns]], it's a card. It looks the same on a dark device.
+///
+///     .Panel(vein_mail.Panel {
+///         color: "#15110f", button: "#ffc01f", centered: true,
+///         above: .Some(vein_mail.Image { src: SHAPES, alt: "Colourful shapes" }),
+///         parts: [.Title("Up to 50% off"), .Button("Shop now", "https://shop.example/sale")],
+///     })
+pub struct Panel {
+    /// The ground, as `#rrggbb`.
+    pub color: str,
+    /// The text. If it's empty, it's black or white: whichever is easier to read.
+    pub ink: str = "",
+    /// Buttons. If it's empty, they have the colour of the text.
+    pub button: str = "",
+    /// An image over the whole width, before the parts or after them.
+    pub above: Option<Image> = .None,
+    pub below: Option<Image> = .None,
+    pub centered: bool = false,
+    pub parts: Vec<Part> = [],
+}
+
+/// What a colour means. The words have to say it too, because not everybody sees the colour.
+@derive(Copy, Eq)
+pub enum Tone { Neutral, Info, Good, Warning, Bad }
+
+/// A key figure, such as `vein_mail.Stat { label: "Orders", value: "3,207", change: "+6.1%", tone: .Good }`.
+pub struct Stat {
+    pub label: str,
+    pub value: str,
+    /// How it differs from before. Empty for nothing.
+    pub change: str = "",
+    /// Whether that's good news. More isn't always better.
+    pub tone: Tone = .Neutral,
+}
+
+/// Bars below each other.
+pub struct Bars {
+    /// What it is, how long its bar is, and how that's written: `("Berlin", 48_200, "€ 48,200")`.
+    pub rows: Vec<(str, u64, str)>,
+    /// What a full bar stands for, such as a limit. 0 for the largest of the rows.
+    pub full: u64 = 0,
+}
+
+/// Rows of text, such as an order. In a cell, the lines after the first are small.
 pub struct Table {
     /// The names of the columns. Empty for none.
     pub head: Vec<str> = [],
@@ -101,13 +167,16 @@ pub fn parts_html(parts: [Part], theme: Theme) -> html.Html { html.Html.raw_trus
 priv fn rows(parts: [Part], t: Theme) -> str {
     let out: str = "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\">"
     for i in 0..parts.len() {
-        let gap: u64 = if i + 1 == parts.len() { 0 } else { match parts[i] { .Heading(_) => 12, .Space(_) => 0, _ => 20 } }
-        out.push("<tr><td align=\"${start_of(t)}\" style=\"padding:0 0 ${gap}px\">${part_html(parts[i], t)}</td></tr>")
+        // Small letters right above a text are its label.
+        let label = i + 1 < parts.len() && parts[i] is .Small(_) && parts[i + 1] is .Text(_)
+        let gap: u64 = if i + 1 == parts.len() { 0 } else if label { 3 } else { match parts[i] { .Heading(_) => 12, .Title(_) => 14, .Subheading(_) => 8, .Badge(_, _) => 12, .Space(_) => 0, _ => 20 } }
+        out.push("<tr><td align=\"${side_of(t)}\" style=\"padding:0 0 ${gap}px\">${part_html(parts[i], t)}</td></tr>")
     }
     "$out</table>"
 }
 
 priv fn start_of(t: Theme) -> str { if is_rtl(t) { "right" } else { "left" } }
+priv fn side_of(t: Theme) -> str { if t.centered { "center" } else { start_of(t) } }
 priv fn end_of(t: Theme) -> str { if is_rtl(t) { "left" } else { "right" } }
 
 /// The styles of text: Outlook takes them only from the element itself.
@@ -116,15 +185,25 @@ priv fn letters(t: Theme, size: u64, line: u64, colour: str) -> str { "margin:0;
 priv fn part_html(part: Part, t: Theme) -> str {
     match part {
         .Heading(s) => "<h1 class=\"v-text\" style=\"${letters(t, 22, 30, t.text)};font-weight:700\">${shown(s)}</h1>",
+        .Title(s) => "<h1 class=\"v-text v-title\" style=\"${letters(t, 40, 46, t.text)};font-weight:800;letter-spacing:-0.5px\">${shown(s)}</h1>",
+        .Subheading(s) => "<h2 class=\"v-text\" style=\"${letters(t, 17, 24, t.text)};font-weight:700\">${shown(s)}</h2>",
         .Text(s) => paragraphs(s, "v-text", letters(t, 16, 25, t.text)),
         .Small(s) => paragraphs(s, "v-muted", letters(t, 13, 20, t.muted)),
         .Markdown(s) => markdown(s, t),
-        .Button(label, url) => button(label, url, t),
+        .Button(label, url) => button(label, url, t, true),
+        .Buttons(all) => buttons(all, t),
+        .Banner(title, text) => banner(title, text, t),
+        .Badge(s, tone) => badge(s, tone, t),
         .Code(s) => "<div class=\"v-box v-text\" style=\"${letters(t, 26, 36, t.text)};font-family:Menlo,Consolas,'Courier New',monospace;letter-spacing:4px;font-weight:700;text-align:center;background-color:${t.background};border-radius:${t.radius}px;padding:14px 12px\">${shown(s)}</div>",
         .Image(i) => image(i, t),
         .Table(x) => table(x, t),
+        .Facts(all) => facts(all, t),
+        .Stats(all) => stats(all, t),
+        .Bars(b) => bars(b, t),
+        .Steps(names, at) => steps(names, at, t),
         .Columns(all) => columns(all, t),
         .Box(parts) => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\"><tr><td class=\"v-box\" bgcolor=\"${t.background}\" style=\"background-color:${t.background};border-radius:${t.radius}px;padding:18px 20px\">${rows(parts, t)}</td></tr></table>",
+        .Panel(p) => panel(p, t, false),
         .Divider => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"v-line\" style=\"border-top:1px solid ${t.border};font-size:0;line-height:0\">&nbsp;</td></tr></table>",
         .Space(n) => "<div style=\"height:${n}px;line-height:${n}px;font-size:1px\">&nbsp;</div>",
         .Html(h) => h.as_str().to_owned(),
@@ -141,10 +220,11 @@ priv fn paragraphs(text: str, class: str, style: str) -> str {
 }
 
 /// A table again, because Outlook ignores the padding of a link. The whole of it can be pressed elsewhere.
-priv fn button(label: str, url: str, t: Theme) -> str {
+priv fn button(label: str, url: str, t: Theme, filled: bool) -> str {
     let to: str = safe_link(url)
     if to.is_empty() { return paragraphs(label, "v-text", letters(t, 16, 25, t.text)) }
-    "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\"><tr><td class=\"v-button\" align=\"center\" bgcolor=\"${t.accent}\" style=\"background-color:${t.accent};border-radius:${t.radius}px;mso-padding-alt:13px 26px\"><a href=\"${html.escape_attr(to)}\" target=\"_blank\" style=\"display:inline-block;padding:13px 26px;font-family:${t.font};font-size:16px;line-height:20px;font-weight:600;color:${t.on_accent};text-decoration:none;border-radius:${t.radius}px\">${shown(label)}</a></td></tr></table>"
+    let (ground, ink, edge) = if filled { (t.accent.clone(), t.on_accent.clone(), t.accent.clone()) } else { (t.card.clone(), t.text.clone(), t.border.clone()) }
+    "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\"><tr><td class=\"${if filled { "v-button" } else { "v-outline" }}\" align=\"center\" bgcolor=\"$ground\" style=\"background-color:$ground;border:1px solid $edge;border-radius:${t.radius}px;mso-padding-alt:12px 25px\"><a${if filled { "" } else { " class=\"v-text\"" }} href=\"${html.escape_attr(to)}\" target=\"_blank\" style=\"display:inline-block;padding:12px 25px;font-family:${t.font};font-size:16px;line-height:20px;font-weight:600;color:$ink;text-decoration:none;border-radius:${t.radius}px\">${shown(label)}</a></td></tr></table>"
 }
 
 priv fn image(i: Image, t: Theme) -> str {
@@ -177,8 +257,16 @@ priv fn cells(row: [str], x: Table, t: Theme, kind: str) -> str {
         let tag = if kind == "th" { "th" } else { "td" }
         // An amount stays next to its currency, on a narrow phone too.
         let whole = if kind != "th" && x.numbers.contains(i) { ";white-space:nowrap" } else { "" }
-        out.push("<$tag class=\"${if kind == "th" { "v-muted" } else { "v-text" }} v-line\" align=\"$side\" valign=\"top\" style=\"$looks;text-align:$side;padding:10px ${right}px 10px ${left}px$line$whole\">${shown(row[i])}</$tag>")
+        out.push("<$tag class=\"${if kind == "th" { "v-muted" } else { "v-text" }} v-line\" align=\"$side\" valign=\"top\" style=\"$looks;text-align:$side;padding:10px ${right}px 10px ${left}px$line$whole\">${if kind == "td" { two_sizes(row[i], t) } else { shown(row[i]) }}</$tag>")
     }
+    out
+}
+
+/// The first line as it is, and the others small.
+priv fn two_sizes(text: str, t: Theme) -> str {
+    let lines: Vec<str> = text.replace("\r\n", "\n").split("\n")
+    let out: str = shown(lines[0])
+    for i in 1..lines.len() { out.push("<br><span class=\"v-muted\" style=\"font-size:13px;line-height:19px;color:${t.muted}\">${shown(lines[i])}</span>") }
     out
 }
 
@@ -220,15 +308,25 @@ priv fn parts_text(parts: [Part]) -> str {
     for p in parts {
         let one: str = match p {
             .Heading(s) => s.trim(),
+            .Title(s) => s.trim(),
+            .Subheading(s) => s.trim(),
             .Text(s) => s.trim(),
             .Small(s) => s.trim(),
             .Markdown(s) => plain_text(html.Html.raw_trusted(from_markdown(s))),
-            .Button(label, url) => if safe_link(url).is_empty() { label.clone() } else { "$label: ${url.trim()}" },
+            .Button(label, url) => button_text(label, url),
+            .Buttons(all) => std.text.join([button_text(b.0, b.1) for b in all], "\n"),
+            .Banner(title, text) => std.text.join([x.trim() for x in [title.clone(), text.clone()] if !x.trim().is_empty()], "\n"),
+            .Badge(s, _) => s.trim(),
             .Code(s) => s.clone(),
             .Image(i) => i.alt.clone(),
             .Table(x) => table_text(x),
+            .Facts(all) => table_text(Table { rows: [["${f.0}:", f.1.clone()] for f in all] }),
+            .Stats(all) => table_text(Table { rows: [["${x.label}:", x.value.clone(), x.change.clone()] for x in all], numbers: [1, 2] }),
+            .Bars(b) => table_text(Table { rows: [["${x.0}:", x.2.clone()] for x in b.rows], numbers: [1] }),
+            .Steps(names, at) => std.text.join(["${if i <= at { "[x]" } else { "[ ]" }} ${names[i]}" for i in 0..names.len()], "\n"),
             .Columns(all) => std.text.join([parts_text(c) for c in all], "\n\n"),
             .Box(inner) => parts_text(inner),
+            .Panel(p) => parts_text(p.parts),
             .Divider => "---",
             .Space(_) => "",
             .Html(h) => plain_text(h),
@@ -239,6 +337,8 @@ priv fn parts_text(parts: [Part]) -> str {
     }
     out
 }
+
+priv fn button_text(label: str, url: str) -> str { if safe_link(url).is_empty() { label.clone() } else { "$label: ${url.trim()}" } }
 
 /// Cells under each other.
 priv fn table_text(x: Table) -> str {
@@ -286,8 +386,8 @@ pub fn page(subject: str, preview: str, parts: [Part], theme: Theme) -> html.Htm
     }
     out.push("<table role=\"presentation\" class=\"v-page\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"${t.background}\" style=\"background-color:${t.background}\"><tr><td align=\"center\" style=\"padding:28px 12px\">\n")
     out.push("<!--[if mso]><table role=\"presentation\" width=\"${t.width}\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td><![endif]-->\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:${t.width}px;border-collapse:separate\">\n")
-    if !head.is_empty() { out.push("<tr><td align=\"${start_of(t)}\" style=\"padding:0 8px 18px\">$head</td></tr>\n") }
-    out.push("<tr><td class=\"v-card\" bgcolor=\"${t.card}\" style=\"background-color:${t.card};border:1px solid ${t.border};border-radius:${t.radius}px;padding:32px\">${rows(parts, t)}</td></tr>\n")
+    if !head.is_empty() { out.push("<tr><td align=\"${side_of(t)}\" style=\"padding:0 8px 18px\">$head</td></tr>\n") }
+    out.push(card(parts, t))
     if !t.footer.is_empty() { out.push("<tr><td class=\"v-footer\" style=\"padding:20px 8px 0\">${rows(t.footer, t)}</td></tr>\n") }
     out.push("</table>\n<!--[if mso]></td></tr></table><![endif]-->\n</td></tr></table>\n</body>\n</html>\n")
     html.Html.raw_trusted(out)
@@ -295,9 +395,9 @@ pub fn page(subject: str, preview: str, parts: [Part], theme: Theme) -> html.Htm
 
 /// What can't stand in an element: other widths and dark devices.
 priv fn sheet(t: Theme) -> str {
-    let out = "@media (max-width: 480px) {\n  .v-card { padding: 22px 18px !important }\n  .v-column { display: block !important; width: 100% !important; box-sizing: border-box !important; padding: 0 0 20px 0 !important }\n  .v-last { padding-bottom: 0 !important }\n}\n"
+    let out = "@media (max-width: 480px) {\n  .v-card { padding: 22px 18px !important }\n  .v-title { font-size: 32px !important; line-height: 38px !important }\n  .v-column { display: block !important; width: 100% !important; box-sizing: border-box !important; padding: 0 0 20px 0 !important }\n  .v-stats, .v-stats tbody, .v-stats tr { display: block !important }\n  .v-stat { padding: 12px 4px 12px 12px !important }\n  .v-half { display: inline-block !important; width: 49% !important; box-sizing: border-box !important }\n  .v-stack { display: block !important; padding: 0 0 10px 0 !important }\n  .v-last { padding-bottom: 0 !important }\n  .v-part { padding: 28px 20px !important }\n}\n"
     if t.dark is .Some(d) {
-        out.push("@media (prefers-color-scheme: dark) {\n  .v-page, .v-box { background-color: ${d.background} !important }\n  .v-card { background-color: ${d.card} !important; border-color: ${d.border} !important }\n  .v-text, .v-markdown p, .v-markdown li, .v-markdown h1, .v-markdown h2, .v-markdown h3, .v-markdown h4, .v-markdown h5, .v-markdown h6, .v-markdown td, .v-markdown th { color: ${d.text} !important }\n  .v-muted { color: ${d.muted} !important }\n  .v-line { border-color: ${d.border} !important }\n  .v-markdown a { color: ${d.accent} !important }\n  .v-markdown pre { background-color: ${d.background} !important; color: ${d.text} !important }\n}\n")
+        out.push("@media (prefers-color-scheme: dark) {\n  .v-page, .v-box { background-color: ${d.background} !important }\n  .v-card, .v-whole, .v-outline { background-color: ${d.card} !important; border-color: ${d.border} !important }\n  .v-bar { background-color: ${d.accent} !important }\n  .v-track { background-color: ${d.border} !important }\n  .v-text, .v-markdown p, .v-markdown li, .v-markdown h1, .v-markdown h2, .v-markdown h3, .v-markdown h4, .v-markdown h5, .v-markdown h6, .v-markdown td, .v-markdown th { color: ${d.text} !important }\n  .v-muted { color: ${d.muted} !important }\n  .v-line { border-color: ${d.border} !important }\n  .v-markdown a { color: ${d.accent} !important }\n  .v-markdown pre { background-color: ${d.background} !important; color: ${d.text} !important }\n}\n")
     }
     out
 }

@@ -1,0 +1,129 @@
+/// A reader's year, with charts that are drawn from their own numbers. Copy the function and its drawings into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn year_in_review(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("maya@example.com", name: "Maya Lindqvist")],
+        subject: "Maya, this was your 2026",
+        preview: "148 mornings, 1,204 kilometres and one very good June",
+        body: [
+            .Panel(vein_mail.Panel {
+                color: "#1b0b3b", button: "#35e0a1", centered: true,
+                above: .Some(vein_mail.Image { src: YEAR.clone(), alt: "2026 in rainbow stripes, with confetti" }),
+                parts: [.Title("What a year, Maya"), .Text("You ran through snow, two heatwaves and one wedding. Here's your 2026 in numbers.")],
+            }),
+            .Columns([
+                [.Panel(vein_mail.Panel { color: "#ff5d5d", ink: "#2a0505", parts: [.Title("148"), .Text("mornings with a run before breakfast")] })],
+                [.Panel(vein_mail.Panel { color: "#ffb52e", ink: "#2e1c00", parts: [.Title("1,204 km"), .Text("almost from Stockholm to Brussels")] })],
+            ]),
+            .Columns([
+                [.Panel(vein_mail.Panel { color: "#35e0a1", ink: "#03291b", parts: [.Title("5:12"), .Text("your best kilometre, in minutes")] })],
+                [.Panel(vein_mail.Panel { color: "#4cc9ff", ink: "#03222e", parts: [.Title("31"), .Text("days in a row, your longest streak")] })],
+            ]),
+            .Panel(vein_mail.Panel {
+                color: "#1b0b3b",
+                parts: [
+                    .Subheading("Kilometres, month by month"),
+                    .Image(vein_mail.Image { src: area([62, 58, 81, 96, 118, 164, 121, 97, 124, 110, 92, 81]), alt: "A chart from January to December, highest in June with 164 kilometres" }),
+                    .Small("June was your month: 164 kilometres in 22 runs."),
+                ],
+            }),
+            .Panel(vein_mail.Panel {
+                color: "#b26bff", ink: "#160328", button: "#160328",
+                parts: [.Columns([
+                    [.Image(vein_mail.Image { src: ring(92), alt: "A ring that's filled to 92 percent", width: 200 })],
+                    [.Title("Top 8%"), .Text("You were out more often than 92 in 100 runners of your age."), .Button("Share my year", "$host/years/2026/maya")],
+                ])],
+            }),
+            .Markdown("You get this because you signed up for news. [Unsubscribe]($host/unsubscribe/7f3k22qd)"),
+        ],
+        // Mailboxes show a button for it, and Gmail and Yahoo insist on it. It needs an address of its own for each reader.
+        unsubscribe: "$host/unsubscribe/7f3k22qd",
+    }
+}
+
+/// A chart with a value for each month. Any SVG that your code makes can be a drawing.
+priv fn area(months: [i64]) -> str {
+    let most: i64 = 1
+    for m in months { most = std.num.max(most, m) }
+    let (line, dots): (str, str) = ("", "")
+    for i in 0..months.len() {
+        let x = 30 + i * 1040 / std.num.max(months.len() - 1, 1)
+        let y = 330 - months[i] * 280 / most
+        line.push("${if i == 0 { "M" } else { "L" }}$x $y")
+        let best = months[i] == most
+        dots.push("<circle cx=\"$x\" cy=\"$y\" r=\"${if best { "17" } else { "9" }}\" fill=\"${if best { "#ffb52e" } else { "#ffffff" }}\"/>")
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1100 360\"><defs><linearGradient id=\"a\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#4cc9ff\" stop-opacity=\"0.8\"/><stop offset=\"1\" stop-color=\"#b26bff\" stop-opacity=\"0.05\"/></linearGradient></defs><path d=\"M30 50H1070M30 143H1070M30 237H1070M30 330H1070\" stroke=\"#ffffff\" stroke-width=\"2\" opacity=\"0.15\"/><path d=\"${line}V330H30Z\" fill=\"url(#a)\"/><path d=\"$line\" stroke=\"#4cc9ff\" stroke-width=\"8\" stroke-linejoin=\"round\" stroke-linecap=\"round\" fill=\"none\"/>$dots</svg>"
+}
+
+/// A ring that's filled to `percent`.
+priv fn ring(percent: u64) -> str {
+    // A whole circle would begin and end at the same place, and then nothing is drawn.
+    let angle = std.num.min(percent, 99).to_f64() / 100.0 * 6.283185307
+    let (x, y) = (200.0 + 140.0 * std.f64.sin(angle), 200.0 - 140.0 * std.f64.cos(angle))
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 400\"><circle cx=\"200\" cy=\"200\" r=\"140\" stroke=\"#160328\" stroke-width=\"52\" opacity=\"0.25\" fill=\"none\"/><path d=\"M200 60A140 140 0 ${if percent > 50 { "1" } else { "0" }} 1 $x $y\" stroke=\"#ffffff\" stroke-width=\"52\" stroke-linecap=\"round\" fill=\"none\"/><path d=\"M200 150l15 33 36 4-27 24 8 35-32-18-32 18 8-35-27-24 36-4z\" fill=\"#ffb52e\"/></svg>"
+}
+
+priv const YEAR: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560"><rect width="1200" height="560" fill="#1b0b3b"/>
+<rect x="283.3" y="57.8" width="17.9" height="7" rx="3" fill="#4cc9ff" transform="rotate(17 283.3 57.8)"/><circle cx="23.8" cy="307.7" r="5.1" fill="#35e0a1"/>
+<circle cx="644" cy="154.9" r="5.3" fill="#ffb52e"/><rect x="1131.6" y="14.4" width="18.3" height="7" rx="3" fill="#35e0a1" transform="rotate(79 1131.6 14.4)"/>
+<circle cx="347.6" cy="485.7" r="8.2" fill="#35e0a1"/><circle cx="404.9" cy="217.2" r="5.2" fill="#ffb52e"/>
+<rect x="336" y="529" width="16.1" height="7" rx="3" fill="#b26bff" transform="rotate(74 336 529)"/><circle cx="686.8" cy="494.1" r="6.1" fill="#b26bff"/>
+<circle cx="718.7" cy="241.4" r="5.5" fill="#ffb52e"/><rect x="975.1" y="24.2" width="23.5" height="7" rx="3" fill="#ff5d5d" transform="rotate(71 975.1 24.2)"/>
+<circle cx="622.6" cy="362.9" r="9" fill="#35e0a1"/><path d="M234.7 231.2l16 6l-12 12z" fill="#ffb52e"/>
+<rect x="759.2" y="154.7" width="25" height="7" rx="3" fill="#35e0a1" transform="rotate(82 759.2 154.7)"/><circle cx="761.3" cy="111.3" r="8.2" fill="#35e0a1"/>
+<path d="M849.8 155.4l16 6l-12 12z" fill="#b26bff"/><rect x="1034.5" y="68.4" width="21.5" height="7" rx="3" fill="#ffb52e" transform="rotate(10 1034.5 68.4)"/>
+<path d="M428.5 46.3l16 6l-12 12z" fill="#35e0a1"/><rect x="810.3" y="183.2" width="19.9" height="7" rx="3" fill="#35e0a1" transform="rotate(39 810.3 183.2)"/>
+<path d="M930.3 229.8l16 6l-12 12z" fill="#b26bff"/><rect x="981.5" y="164.3" width="19.5" height="7" rx="3" fill="#ffb52e" transform="rotate(64 981.5 164.3)"/>
+<path d="M458 538.6l16 6l-12 12z" fill="#35e0a1"/><rect x="11.3" y="25.1" width="25.4" height="7" rx="3" fill="#ffb52e" transform="rotate(92 11.3 25.1)"/>
+<circle cx="1196.6" cy="320" r="6.1" fill="#4cc9ff"/><path d="M249.5 33.2l16 6l-12 12z" fill="#ff5d5d"/><path d="M202.4 379l16 6l-12 12z" fill="#ffb52e"/>
+<rect x="49.1" y="274.8" width="28" height="7" rx="3" fill="#ffb52e" transform="rotate(31 49.1 274.8)"/><path d="M1001.8 164l16 6l-12 12z" fill="#4cc9ff"/>
+<rect x="1185.2" y="267.5" width="20.9" height="7" rx="3" fill="#ffb52e" transform="rotate(9 1185.2 267.5)"/>
+<circle cx="262.9" cy="248.4" r="6.5" fill="#4cc9ff"/><path d="M38 142.5l16 6l-12 12z" fill="#ffb52e"/><circle cx="249.7" cy="129.6" r="5.6" fill="#35e0a1"/>
+<path d="M1069.2 176.1l16 6l-12 12z" fill="#ff5d5d"/>
+<rect x="483.6" y="504.5" width="20.6" height="7" rx="3" fill="#ff5d5d" transform="rotate(110 483.6 504.5)"/>
+<rect x="253.1" y="489.3" width="19.6" height="7" rx="3" fill="#ffb52e" transform="rotate(120 253.1 489.3)"/>
+<path d="M959.4 359.8l16 6l-12 12z" fill="#4cc9ff"/>
+<rect x="258.3" y="448.8" width="27.1" height="7" rx="3" fill="#35e0a1" transform="rotate(127 258.3 448.8)"/><circle cx="89.3" cy="543.8" r="6" fill="#ffb52e"/>
+<path d="M743.5 429.4l16 6l-12 12z" fill="#35e0a1"/><path d="M1027.6 487.2l16 6l-12 12z" fill="#4cc9ff"/><circle cx="566.6" cy="226.1" r="8" fill="#4cc9ff"/>
+<rect x="253.4" y="87.8" width="17.4" height="7" rx="3" fill="#b26bff" transform="rotate(97 253.4 87.8)"/>
+<circle cx="1053.5" cy="308.3" r="7.4" fill="#ffb52e"/><path d="M396.8 499.4l16 6l-12 12z" fill="#4cc9ff"/><circle cx="527.6" cy="44.2" r="6.4" fill="#b26bff"/>
+<circle cx="1037.7" cy="340.6" r="5.8" fill="#ffb52e"/>
+<rect x="921.1" y="292.9" width="26.1" height="7" rx="3" fill="#ff5d5d" transform="rotate(19 921.1 292.9)"/>
+<circle cx="102.2" cy="304.3" r="7.9" fill="#4cc9ff"/>
+<rect x="373.4" y="130.9" width="17.1" height="7" rx="3" fill="#4cc9ff" transform="rotate(29 373.4 130.9)"/>
+<path d="M1098.9 447.1l16 6l-12 12z" fill="#35e0a1"/><circle cx="1199.5" cy="232.9" r="7.1" fill="#4cc9ff"/>
+<rect x="1128.9" y="356.7" width="17.4" height="7" rx="3" fill="#4cc9ff" transform="rotate(142 1128.9 356.7)"/>
+<path d="M200.9 489.6l16 6l-12 12z" fill="#ffb52e"/><rect x="179.2" y="276.8" width="22.5" height="7" rx="3" fill="#35e0a1" transform="rotate(1 179.2 276.8)"/>
+<circle cx="852.6" cy="3.1" r="6.7" fill="#35e0a1"/><path d="M583.8 400.7l16 6l-12 12z" fill="#4cc9ff"/>
+<rect x="90.8" y="137.4" width="18.8" height="7" rx="3" fill="#35e0a1" transform="rotate(46 90.8 137.4)"/><path d="M1183 351l16 6l-12 12z" fill="#ff5d5d"/>
+<path d="M1089.2 304.7l16 6l-12 12z" fill="#4cc9ff"/><path d="M366.8 485.8l16 6l-12 12z" fill="#4cc9ff"/><path d="M741 219.4l16 6l-12 12z" fill="#35e0a1"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#0b0320" stroke-width="118" fill="none" stroke-linejoin="round" transform="translate(0 14)" opacity=".55"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#0b0320" stroke-width="118" fill="none" stroke-linejoin="round" transform="translate(0 14)" opacity=".55"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#0b0320" stroke-width="118" fill="none" stroke-linejoin="round" transform="translate(0 14)" opacity=".55"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#0b0320" stroke-width="118" fill="none" stroke-linejoin="round" transform="translate(0 14)" opacity=".55"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#ff5d5d" stroke-width="110" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#ff5d5d" stroke-width="110" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#ff5d5d" stroke-width="110" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#ff5d5d" stroke-width="110" fill="none" stroke-linejoin="round"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#ffb52e" stroke-width="89" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#ffb52e" stroke-width="89" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#ffb52e" stroke-width="89" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#ffb52e" stroke-width="89" fill="none" stroke-linejoin="round"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#35e0a1" stroke-width="68" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#35e0a1" stroke-width="68" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#35e0a1" stroke-width="68" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#35e0a1" stroke-width="68" fill="none" stroke-linejoin="round"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#4cc9ff" stroke-width="47" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#4cc9ff" stroke-width="47" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#4cc9ff" stroke-width="47" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#4cc9ff" stroke-width="47" fill="none" stroke-linejoin="round"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#b26bff" stroke-width="26" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#b26bff" stroke-width="26" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#b26bff" stroke-width="26" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#b26bff" stroke-width="26" fill="none" stroke-linejoin="round"/>
+<path d="M105 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#1b0b3b" stroke-width="8" fill="none" stroke-linejoin="round"/>
+<path d="M360 210a82 82 0 0 1 164 0v110a82 82 0 0 1 -164 0z" stroke="#1b0b3b" stroke-width="8" fill="none" stroke-linejoin="round"/>
+<path d="M630 205a80 80 0 0 1 160 0c0 75 -160 95 -160 190h180" stroke="#1b0b3b" stroke-width="8" fill="none" stroke-linejoin="round"/>
+<path d="M1045 130c-90 20 -150 90 -150 190a82 82 0 1 0 82 -82a82 82 0 0 0 -82 82" stroke="#1b0b3b" stroke-width="8" fill="none" stroke-linejoin="round"/></svg>"##

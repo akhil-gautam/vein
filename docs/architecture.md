@@ -90,9 +90,9 @@ Only a model with callbacks, dependents or counters needs more than one statemen
 | `vein_storage/types.blood` | Recognizing a file's type from its content |
 | `vein_mail/letters.blood` | The kinds of mail, and sending them now or as jobs |
 | `vein_mail/message.blood`, `address.blood` | A mail, its checks, and how it's written for mail servers |
-| `vein_mail/parts.blood`, `theme.blood`, `css.blood`, `plain.blood` | The HTML that mail programs understand, and the plain text |
+| `vein_mail/parts.blood`, `figures.blood`, `drawings.blood`, `theme.blood`, `css.blood`, `plain.blood` | The HTML that mail programs understand, and the plain text |
 | `vein_mail/post.blood`, `smtp.blood`, `web.blood`, `local.blood` | `Post`, the service behind every way to send, and those ways |
-| `vein_mail/dkim.blood`, `previews.blood` | Signatures, and the pages at `/vein/mails` |
+| `vein_mail/dkim.blood`, `previews.blood`, `examples/` | Signatures, the pages at `/vein/mails`, and the finished mails they show |
 | `vein_pg/` | Tests of everything above on a real PostgreSQL |
 | `vein_cli/` | The `vein` command: names, templates, and a plan of file changes that is written only if all of it can be |
 

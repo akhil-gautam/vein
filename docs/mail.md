@@ -198,17 +198,64 @@ let body: Vec<vein_mail.Part> = [
 
 | Part | |
 |---|---|
-| `Heading`, `Text`, `Small` | A line break stays one, and an empty line begins a paragraph |
+| `Title`, `Heading`, `Subheading`, `Text`, `Small` | A line break stays one, and an empty line begins a paragraph. `Small` right above a `Text` is its label |
 | `Markdown` | Only for what you write yourself. Put `vein_mail.escape_markdown(name)` around anything else |
 | `Button(label, url)` | Only to `https:`, `http:`, `mailto:` and `tel:` |
+| `Buttons` | Next to each other, such as to approve or reject. Only the first is filled |
+| `Banner(title, line)` | On the accent colour: what the whole mail is about |
+| `Badge(word, tone)` | `.Neutral`, `.Info`, `.Good`, `.Warning` or `.Bad`. The word has to say it too |
 | `Code` | To copy, such as a code to sign in with |
-| `Image` | Needs an `alt`. Give it a `width`, or Outlook shows it in full size |
-| `Table` | `numbers` lists the columns that are aligned at the end. The first is 0 |
+| `Image` | An address, or [an SVG itself](#artwork-and-colour). Needs an `alt`. Give it a `width`, or Outlook shows it in full size |
+| `Table` | `numbers` lists the columns that are aligned at the end. The first is 0. In a cell, the lines after the first are small |
+| `Facts` | Labels and what belongs to them |
+| `Stats` | Key figures next to each other, at most four, with how they changed |
+| `Bars` | A chart without an image. `full` is what a whole bar stands for, such as a limit |
+| `Steps(names, reached)` | How far something has come. The first is 0 |
 | `Columns` | Next to each other, and below each other on a phone |
+| `Panel` | An area in [colours of its own](#artwork-and-colour), with artwork |
 | `Box`, `Divider`, `Space` | |
 | `Html` | [Your own](#html-of-your-own) |
 
+Reports and notices look like this:
+
+```blood
+let report: Vec<vein_mail.Part> = [
+    .Banner("€ 128,400 in sales", "21 to 27 December 2026"),
+    .Stats([
+        vein_mail.Stat { label: "Orders", value: "3,207", change: "+6.1%", tone: .Good },
+        vein_mail.Stat { label: "Returns", value: "2.1%", change: "+0.3 pt", tone: .Bad },
+    ]),
+    .Bars(vein_mail.Bars { rows: [("Germany", 48_200, "€ 48,200"), ("France", 31_600, "€ 31,600")] }),
+    .Badge("Needs a look", .Warning),
+    .Facts([("Product", "Stoneware set"), ("Returned", "14 of 96")]),
+    .Steps(["Reported", "In review", "Solved"], 1),
+    .Buttons([("Open the report", "https://shop.example/reports/52"), ("Assign it", "https://shop.example/reports/52/assign")]),
+]
+```
+
 Values are shown as they are, so a user called `<b>Eve</b>` can't change the mail.
+
+### Artwork and colour
+
+Gmail and Outlook don't show SVG. Vein draws it, and sends a PNG that's sharp on every screen. So wherever an image goes, the `logo` of the theme included, you can put the SVG itself. A `Panel` gives it a place, in colours of its own:
+
+```blood
+let sun = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 200\"><rect width=\"600\" height=\"200\" fill=\"#4a0d78\"/><circle cx=\"300\" cy=\"200\" r=\"120\" fill=\"#ffb04a\"/></svg>"
+let sale: Vec<vein_mail.Part> = [
+    .Panel(vein_mail.Panel {
+        color: "#4a0d78", button: "#ffb04a", centered: true,
+        above: .Some(vein_mail.Image { src: sun, alt: "A sun behind the horizon" }),
+        parts: [.Title("Up to 50% off"), .Text("Until Sunday."), .Button("Shop now", "https://shop.example/sale")],
+    }),
+    .Text("What's outside of a panel looks like all your mails."),
+]
+```
+
+- **Directly in `body`,** a panel reaches the edges of the mail. Inside of `Columns` or a `Box`, it's a card.
+- **Its text** is black or white, whichever is easier to read on `color`, unless you give an `ink`. It looks the same on a dark device.
+- **An SVG can have** shapes, paths, strokes, linear gradients, transparency and `use`. Text, `style` sheets, blur, masks, dashes and radial gradients are left out. Write text as a `Title`, which can also be read without images.
+- **Your code can make one,** such as a chart from a reader's own numbers: see [the year in review](../vein_mail/examples/year_in_review.blood).
+- **Size:** a large drawing takes about 10 milliseconds and adds about 100 KB to each mail. For a long list of readers, draw it once with `vein_mail.draw`, put the file on your server, and use its address.
 
 ### Theme
 
@@ -226,6 +273,7 @@ let theme = vein_mail.Theme {
 - **The text on a button** is black or white, whichever is easier to read on `accent`.
 - **Dark mode** works by itself. Links get as light as they need to be. `dark: .None` turns it off. Gmail picks dark colours of its own.
 - **Languages:** `locale: "ar"` and others that run from right to left turn the layout around.
+- **`centered: true`** puts everything in the middle.
 - **One mail** with another look has its own `theme`.
 
 ### HTML of your own
@@ -309,7 +357,31 @@ fn samples() -> Vec<vein_mail.Envelope> {
 }
 ```
 
-They're made like real ones, so the records have to exist. `e.is_preview` tells your function that it's only a preview. The pages ask nobody who they are: **never turn them on where others can reach the app**.
+Under them, the page has **examples with made-up data**, in your app's name and colours:
+
+| Marketing | Shows |
+|---|---|
+| [Product launch](../vein_mail/examples/product_launch.blood) | An aurora over mountains, what's new, and a price |
+| [Sale](../vein_mail/examples/sale.blood) | Bauhaus shapes, four products and a code |
+| [Event invitation](../vein_mail/examples/event_invitation.blood) | A neon sunset, speakers and the programme |
+| [Newsletter](../vein_mail/examples/newsletter.blood) | Hills cut from paper, and two stories |
+| [Year in review](../vein_mail/examples/year_in_review.blood) | Numbers and charts, drawn for each reader |
+| [Welcome](../vein_mail/examples/welcome.blood) | A small city, and three steps |
+
+| Business | Shows |
+|---|---|
+| [Invoice](../vein_mail/examples/invoice.blood) | What was paid, for what, and how |
+| [Order shipped](../vein_mail/examples/order_shipped.blood) | How far the parcel is, and what's in it |
+| [Weekly report](../vein_mail/examples/weekly_report.blood) | Key figures, a chart and a table |
+| [Approval request](../vein_mail/examples/approval_request.blood) | A purchase, the budget, and two buttons |
+| [Security alert](../vein_mail/examples/security_alert.blood) | A sign-in from a new device |
+| [Incident update](../vein_mail/examples/incident_update.blood) | What happened when, and what changes |
+| [Business trip](../vein_mail/examples/trip.blood) | Flights, a hotel, and a file for the calendar |
+| [Contract renewal](../vein_mail/examples/contract_renewal.blood) | Use so far, and an offer |
+
+To use one, run `vein g mail invoice`, copy the `vein_mail.Mail { .. }` of the example into `mails/invoice.blood`, and take the values from your records. The marketing ones also need the drawings below the function. Each reader needs an address of their own in `unsubscribe`.
+
+Your own mails are made like real ones, so the records have to exist. `e.is_preview` tells your function that it's only a preview. The pages ask nobody who they are: **never turn them on where others can reach the app**.
 
 ## Testing
 
@@ -349,4 +421,4 @@ let mail = vein_mail.Mail {
 
 - **Receiving mail**, which Action Mailbox does in Rails.
 - **Reports** of a service about bounces and complaints. They come as web requests, which you can take with a controller.
-- **Real programs and services:** the HTML follows the rules that Outlook and Gmail are known for, and the services were tested with stand-ins that check every request. Send yourself a real one before you rely on it.
+- **Real programs and services:** the HTML follows the rules that Outlook and Gmail are known for, and the services were tested with stand-ins that check every request. In January 2027, one of the marketing examples went through the real Mailgun to Gmail, and looked right there. Send yourself a real one before you rely on it.

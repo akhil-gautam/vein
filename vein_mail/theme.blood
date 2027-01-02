@@ -12,7 +12,7 @@ pub struct Theme {
     pub name: str = "",
     /// Where the name or the logo leads.
     pub url: str = "",
-    /// The address of an image, `https://..` or that of an [[inline]] one. PNG works everywhere, and SVG hardly anywhere.
+    /// An image, as in [[Image.src]]: an address, that of an [[inline]] one, or an SVG.
     pub logo: str = "",
     pub logo_width: u64 = 140,
     /// Buttons and links.
@@ -38,6 +38,8 @@ pub struct Theme {
     pub footer: Vec<Part> = [],
     /// The language of the text, such as `de`. Arabic, Hebrew, Persian and Urdu run from right to left.
     pub locale: str = "en",
+    /// Everything in the middle, as marketing mails often have it, and not at the start of the line.
+    pub centered: bool = false,
 }
 
 /// Colours on a dark device. Apple Mail and some others use them. Gmail picks its own.
@@ -102,6 +104,16 @@ priv fn lighter(colour: str, ground: str) -> str {
         if (luminance(out) + 0.05) / (luminance(ground) + 0.05) >= 4.5 { return out }
     }
     "#ffffff"
+}
+
+/// `a` with `percent` of `b` in it.
+priv fn mixed(a: str, b: str, percent: u64) -> str {
+    let out: str = "#"
+    for i in 0u64..3 {
+        let (x, y) = (hex_digit(a.byte(1 + i * 2)) * 16 + hex_digit(a.byte(2 + i * 2)), hex_digit(b.byte(1 + i * 2)) * 16 + hex_digit(b.byte(2 + i * 2)))
+        out.push(std.enc.hex_str([((x * (100 - percent) + y * percent) / 100).to_u8()]))
+    }
+    out
 }
 
 /// How bright a colour is, from 0 to 1.

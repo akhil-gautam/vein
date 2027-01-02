@@ -83,7 +83,7 @@ What each section of the [Rails guide](https://guides.rubyonrails.org/action_mai
 
 | Rails | | Vein |
 |---|---|---|
-| Previews at `/rails/mailers` | Yes | `/vein/mails`, with `MAIL_PREVIEWS=true` |
+| Previews at `/rails/mailers` | Yes | `/vein/mails`, with `MAIL_PREVIEWS=true`. It also has finished examples |
 | They update when a view changes | No | Start the server again |
 | `preview_paths` | Differently | `samples` in `mails.blood` |
 | Preview interceptors | Differently | `e.is_preview` in `write` |

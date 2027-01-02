@@ -1,0 +1,145 @@
+/// The parts of reports and notices: banners, badges, figures, bars and steps. Tables and colours only, because mail
+/// programs show neither scripts nor SVG, and many no images.
+namespace vein_mail
+
+priv const TABLE: str = "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\""
+priv const WIDE: str = "$TABLE width=\"100%\""
+
+/// The colours of a tone: the ground and the words on it. They go together on a dark device too.
+priv fn colours(tone: Tone) -> (str, str) {
+    match tone {
+        .Neutral => ("#e8eaed", "#3c4248"),
+        .Info => ("#dfebfd", "#0b4a94"),
+        .Good => ("#dcf3e3", "#12612a"),
+        .Warning => ("#fdeec4", "#6d4400"),
+        .Bad => ("#fce0e0", "#941420"),
+    }
+}
+
+priv fn badge(text: str, tone: Tone, t: Theme) -> str {
+    let (ground, ink) = colours(tone)
+    "$TABLE><tr><td bgcolor=\"$ground\" style=\"background-color:$ground;border-radius:20px;padding:3px 12px;${letters(t, 13, 20, ink)};font-weight:600\">${shown(text)}</td></tr></table>"
+}
+
+priv fn banner(title: str, text: str, t: Theme) -> str {
+    let out: str = "$WIDE><tr><td bgcolor=\"${t.accent}\" style=\"background-color:${t.accent};border-radius:${t.radius}px;padding:26px 24px\"><h1 style=\"${letters(t, 27, 34, t.on_accent)};font-weight:700\">${shown(title)}</h1>"
+    if !text.trim().is_empty() { out.push("<p style=\"${letters(t, 15, 23, t.on_accent)};padding-top:6px\">${shown(text)}</p>") }
+    "$out</td></tr></table>"
+}
+
+priv fn buttons(all: [(str, str)], t: Theme) -> str {
+    let out: str = "$TABLE><tr>"
+    for i in 0..all.len() {
+        let last = i + 1 == all.len()
+        let gap = if last { "" } else if is_rtl(t) { "padding:0 0 0 10px" } else { "padding:0 10px 0 0" }
+        out.push("<td class=\"v-stack${if last { " v-last" } else { "" }}\" style=\"$gap\">${button(all[i].0, all[i].1, t, i == 0)}</td>")
+    }
+    "$out</tr></table>"
+}
+
+priv fn facts(all: [(str, str)], t: Theme) -> str {
+    let out: str = "$WIDE>"
+    let side = start_of(t)
+    let gap = if is_rtl(t) { "5px 0 5px 14px" } else { "5px 14px 5px 0" }
+    // As much room as the longest label needs, and a third at most.
+    let share: u64 = 0
+    for f in all { share = std.num.max(share, std.num.min(f.0.char_count() * 2 + 6, 34)) }
+    for (label, value) in all {
+        let whole = if label.char_count() <= 16 { ";white-space:nowrap" } else { "" }
+        out.push("<tr><td class=\"v-muted\" width=\"$share%\" align=\"$side\" valign=\"top\" style=\"${letters(t, 14, 22, t.muted)};padding:$gap$whole\">${shown(label)}</td><td class=\"v-text\" align=\"$side\" valign=\"top\" style=\"${letters(t, 15, 22, t.text)};padding:5px 0\">${shown(value)}</td></tr>")
+    }
+    "$out</table>"
+}
+
+priv fn stats(all: [Stat], t: Theme) -> str {
+    if all.is_empty() { return "" }
+    let share = 100 / all.len()
+    // On a phone, three fit next to each other, and four become two rows.
+    let (whole, one) = if all.len() > 3 { ("v-box v-stats", "v-stat v-half") } else { ("v-box", "v-stat") }
+    let out: str = "<table role=\"presentation\" class=\"$whole\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"${t.background}\" style=\"border-collapse:separate;background-color:${t.background};border-radius:${t.radius}px\"><tr>"
+    for s in all {
+        out.push("<td class=\"$one\" width=\"$share%\" align=\"${start_of(t)}\" valign=\"top\" style=\"padding:16px 8px 16px 16px\"><p class=\"v-muted\" style=\"${letters(t, 13, 18, t.muted)}\">${shown(s.label)}</p><p class=\"v-text\" style=\"${letters(t, 21, 30, t.text)};font-weight:700;white-space:nowrap\">${shown(s.value)}</p>")
+        if !s.change.is_empty() {
+            let (ground, ink) = colours(s.tone)
+            out.push("<span style=\"display:inline-block;background-color:$ground;border-radius:10px;padding:0 8px;${letters(t, 12, 19, ink)};font-weight:600;white-space:nowrap\">${shown(s.change)}</span>")
+        }
+        out.push("</td>")
+    }
+    "$out</tr></table>"
+}
+
+/// How much of a bar is filled, in percent. Something is never shown as nothing.
+priv fn filled(size: u64, full: u64) -> u64 {
+    if size == 0 || full == 0 { return 0 }
+    if size >= full { return 100 }
+    std.num.max((size.to_f64() / full.to_f64() * 100.0).to_u64(), 1)
+}
+
+priv fn bars(b: Bars, t: Theme) -> str {
+    let full = b.full
+    if full == 0 { for row in b.rows { full = std.num.max(full, row.1) } }
+    let out: str = "$WIDE>"
+    for (label, size, value) in b.rows {
+        let share = filled(size, full)
+        out.push("<tr><td class=\"v-text\" align=\"${start_of(t)}\" style=\"${letters(t, 14, 20, t.text)};padding:7px 0 4px\">${shown(label)}</td><td class=\"v-text\" align=\"${end_of(t)}\" style=\"${letters(t, 14, 20, t.text)};font-weight:600;padding:7px 0 4px;white-space:nowrap\">${shown(value)}</td></tr><tr><td colspan=\"2\" style=\"padding:0 0 7px\">$WIDE><tr>")
+        if share > 0 { out.push(strip("v-bar", t.accent, "${share}%", 8)) }
+        if share < 100 { out.push(strip("v-track", t.border, "${100 - share}%", 8)) }
+        out.push("</tr></table></td></tr>")
+    }
+    "$out</table>"
+}
+
+/// A cell that's only colour.
+priv fn strip(class: str, colour: str, width: str, height: u64) -> str {
+    "<td class=\"$class\" width=\"$width\" height=\"$height\" bgcolor=\"$colour\" style=\"background-color:$colour;height:${height}px;font-size:0;line-height:${height}px\">&nbsp;</td>"
+}
+
+priv fn steps(names: [str], at: u64, t: Theme) -> str {
+    if names.is_empty() { return "" }
+    let (share, side) = (100 / names.len(), start_of(t))
+    let out: str = "$WIDE><tr>"
+    for i in 0..names.len() {
+        let done = i <= at
+        let gap = if i + 1 == names.len() { "0" } else if is_rtl(t) { "0 0 0 5px" } else { "0 5px 0 0" }
+        out.push("<td width=\"$share%\" align=\"$side\" valign=\"top\" style=\"padding:$gap\">$WIDE><tr>${strip(if done { "v-bar" } else { "v-track" }, if done { t.accent } else { t.border }, "100%", 5)}</tr></table><p class=\"${if done { "v-text" } else { "v-muted" }}\" style=\"${letters(t, 13, 18, if done { t.text } else { t.muted })};padding-top:7px;font-weight:${if i == at { "700" } else { "400" }}\">${shown(names[i])}</p></td>")
+    }
+    "$out</tr></table>"
+}
+
+test "figures are words too, for programs without HTML" {
+    let parts: Vec<Part> = [
+        .Banner("Week 52", "All shops"), .Badge("Paid", .Good), .Subheading("Shops"),
+        .Stats([Stat { label: "Orders", value: "3,207", change: "+6.1%", tone: .Good }, Stat { label: "Refunds", value: "41" }]),
+        .Bars(Bars { rows: [("Berlin", 48_200, "€ 48,200"), ("Lisbon", 9_100, "€ 9,100")] }),
+        .Steps(["Ordered", "Packed", "Delivered"], 1), .Facts([("Device", "MacBook"), ("Place", "Lisbon")]),
+        .Buttons([("Approve", "https://a.example/yes"), ("Reject", "https://a.example/no")]),
+    ]
+    assert parts_text(parts) == "Week 52\nAll shops\n\nPaid\n\nShops\n\nOrders:   3,207  +6.1%\nRefunds:     41\n\nBerlin:  € 48,200\nLisbon:   € 9,100\n\n[x] Ordered\n[x] Packed\n[ ] Delivered\n\nDevice:  MacBook\nPlace:   Lisbon\n\nApprove: https://a.example/yes\nReject: https://a.example/no"
+}
+
+test "bars and steps are as long as what they stand for" {
+    assert filled(0, 10) == 0 && filled(1, 1_000_000) == 1 && filled(5, 10) == 50 && filled(11, 10) == 100 && filled(1, 0) == 0
+    assert filled(u64.MAX - 1, u64.MAX) <= 100
+    let page = bars(Bars { rows: [("a", 30, "30"), ("b", 120, "120"), ("c", 0, "0")], full: 120 }, Theme {})
+    assert page.contains("width=\"25%\"") && page.contains("width=\"75%\"") && page.split("v-bar").len() == 3 && page.split("v-track").len() == 3
+    assert steps(["a", "b", "c"], 1, Theme {}).split("v-bar").len() == 3 && steps(["a"], 9, Theme {}).contains("v-bar")
+    for nothing in [Part.Stats([]), Part.Steps([], 0), Part.Bars(Bars { rows: [] }), Part.Facts([]), Part.Buttons([])] { assert !parts_html([nothing.clone()], Theme {}).as_str().contains("v-text") }
+}
+
+test "no value in a figure can be a tag or a link" {
+    let bad = "<b>\"x</b>"
+    let parts: Vec<Part> = [
+        .Banner(bad.clone(), bad.clone()), .Badge(bad.clone(), .Bad), .Subheading(bad.clone()), .Stats([Stat { label: bad.clone(), value: bad.clone(), change: bad.clone() }]),
+        .Bars(Bars { rows: [(bad.clone(), 1, bad.clone())] }), .Steps([bad.clone()], 0), .Facts([(bad.clone(), bad.clone())]), .Buttons([(bad.clone(), "javascript:x"), (bad.clone(), "https://a.example/\"><b>")]),
+        .Table(Table { rows: [["a\n$bad"]] }),
+    ]
+    let page: str = parts_html(parts, Theme {}).as_str().to_owned()
+    assert !page.contains("<b>") && !page.contains("javascript") && page.split("&lt;b&gt;").len() >= 14
+}
+
+test "words on a tone can be read" {
+    for tone in [Tone.Neutral, .Info, .Good, .Warning, .Bad] {
+        let (ground, ink) = colours(tone)
+        assert (luminance(ground) + 0.05) / (luminance(ink) + 0.05) >= 4.5
+    }
+}

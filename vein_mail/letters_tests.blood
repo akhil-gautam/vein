@@ -209,3 +209,50 @@ test "nothing in a mail adds a header, and a page's own styles are moved" {
         assert page.as_str().to_owned().contains("<p class=\"a\" style=\"color: red\">")
     }
 }
+
+fn all_examples() -> Vec<(str, str)> {
+    let out = MARKETING.to_vec()
+    out.append_cloned(BUSINESS.to_vec())
+    out
+}
+
+/// An app without any mail yet.
+layer NoMails: Mails {
+    fn write(e: Envelope) -> Mail fails { Undelivered, vein.Error, sql.Error } { fail e.unknown() }
+    fn defaults(_e: Envelope) -> Defaults { Defaults { from: address("shop@shop.example", name: "Shop"), theme: Theme { name: "Shop", url: "https://shop.example" } } }
+}
+
+test "every example is a complete mail" {
+    provide { std.sys.Clock.Test, NoMails } {
+        for (name, _) in all_examples() {
+            let mail = example_mail(name, "https://shop.example") ?? Mail {}
+            let r = ready(mail, Mails.defaults(example_envelope(name)), "x")?
+            assert !r.mail.preview.is_empty() && r.mail.text.len() > 200 && r.mail.text.contains("https://shop.example/")
+            // Nothing that the page would warn of, and far from the size where Gmail cuts a mail off.
+            assert notes(r).is_empty()
+            assert match r.mail.html { .Some(h) => h.as_str().len() < 40_000, .None => false }
+        }
+    }
+    assert example_mail("nothing", "") is .None
+}
+
+test "the page shows the examples in the app's look, with or without mails of its own" {
+    provide { std.sys.Clock.Test } {
+        provide { NoMails, Plain, Previews(true) } {
+            let empty: str = vein.body_text(vein.request(.Get, "/vein/mails"))
+            assert empty.contains("No mails of your own yet") && empty.contains("href=\"/vein/mails/examples/invoice\">Invoice</a>") && !empty.contains("<h1>Mails</h1>")
+            for (name, label) in all_examples() {
+                let text: str = vein.body_text(vein.request(.Get, "/vein/mails/examples/$name"))
+                assert text.contains("class=\"on\">$label</a>") && text.contains("/vein_mail/examples/$name.blood\"") && text.contains("src=\"/vein/mails/examples/$name/page\"")
+                let alone: str = vein.body_text(vein.request(.Get, "/vein/mails/examples/$name/page"))
+                assert alone.contains("https://app.example/") && alone.contains(">Shop</span>")
+            }
+            assert vein.body_text(vein.request(.Get, "/vein/mails/examples/trip/files/0")).starts_with("BEGIN:VCALENDAR")
+            for gone in ["/vein/mails/0", "/vein/mails/examples", "/vein/mails/examples/nothing", "/vein/mails/examples/invoice/files/0"] { assert vein.request(.Get, gone).status == 404 }
+        }
+        provide { Shown, Plain, Previews(true) } {
+            let first: str = vein.body_text(vein.request(.Get, "/vein/mails"))
+            assert first.contains("<h1>Mails</h1>") && first.contains("<h1>Examples: marketing</h1>") && first.contains("href=\"/vein/mails/0\" class=\"on\"")
+        }
+    }
+}

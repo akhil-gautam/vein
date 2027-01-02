@@ -8,6 +8,8 @@ Mail: what Action Mailer does in Rails, and how mails look.
 
 - **Capillary:** [mail](docs/mail.md) sent by jobs, so a mail goes out only if its transaction commits. With retries, languages, files, previews at `/vein/mails`, and hooks before and after. `vein g mail` adds it. [Action Mailer, section by section](docs/actionmailer.md) lists what's there and what's missing.
 - **Looks:** headings, buttons, tables, columns and more that hold up in mail programs, with one theme for all mails and dark mode. Or write your own HTML and CSS, which moves into the elements. The plain text is made by itself.
+- **Artwork:** an image in a mail can be an SVG. Vein draws it and sends a PNG, because Gmail and Outlook don't show SVG. Panels have colours of their own and reach the edges.
+- **Examples:** the preview page shows 14 finished mails to copy from: six for marketing, each with its own artwork, and eight for business, such as an invoice and a weekly report. Their key figures, charts, steps and badges are parts for your own mails too.
 - **Sending:** SMTP, Amazon SES, Resend, SendGrid, Postmark, Mailgun, `sendmail`, or a folder in development. `MAIL_URL` says which.
 - **`vein.Catalog.text`:** any text in the reader's language, not only messages of validations.
 - **Example:** [`apps/store`](apps/store) sends order mails in two languages.

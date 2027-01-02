@@ -153,6 +153,9 @@ done
 echo "ok: a mail was sent"
 expect 200 GET /vein/mails
 grep -q supplier_reminder "$work/body" || fail "no preview: $(cat "$work/body")"
+expect 200 GET /vein/mails/examples/weekly_report
+expect 200 GET /vein/mails/examples/sale/page
+grep -q "data:image/png" "$work/body" || fail "the drawings of the sale are missing"
 ./shop-server jobs:failed | grep -q '13.*unlucky' || fail "jobs:failed: $(./shop-server jobs:failed)"
 [ "$(./shop-server jobs:discard all)" = "1 job(s) deleted" ] || fail "jobs:discard"
 ./shop-server jobs:repeats | grep -q 'tidy.*0 3' || fail "jobs:repeats"

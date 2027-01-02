@@ -1,0 +1,36 @@
+/// Last week in figures. Copy the function into your app, and take the values from your records.
+namespace vein_mail
+
+priv fn weekly_report(host: str) -> vein_mail.Mail {
+    vein_mail.Mail {
+        to: [vein_mail.address("leadership@example.com", name: "Leadership team")],
+        subject: "Week 52: sales up 12.4%",
+        preview: "€ 128,400 from 3,207 orders. Returns need a look",
+        body: [
+            .Banner("€ 128,400 in sales", "21 to 27 December 2026, 12.4% more than the week before"),
+            .Stats([
+                vein_mail.Stat { label: "Orders", value: "3,207", change: "+6.1%", tone: .Good },
+                vein_mail.Stat { label: "Average order", value: "€ 40.04", change: "+5.9%", tone: .Good },
+                vein_mail.Stat { label: "New customers", value: "412", change: "0.0%" },
+                vein_mail.Stat { label: "Returns", value: "2.1%", change: "+0.3 pt", tone: .Bad },
+            ]),
+            .Subheading("Sales by country"),
+            .Bars(vein_mail.Bars { rows: [
+                ("Germany", 48_200, "€ 48,200"), ("France", 31_600, "€ 31,600"), ("Spain", 22_900, "€ 22,900"),
+                ("Netherlands", 15_300, "€ 15,300"), ("All others", 10_400, "€ 10,400"),
+            ] }),
+            .Subheading("Best sellers"),
+            .Table(vein_mail.Table {
+                head: ["Product", "Sold", "Sales"],
+                rows: [["Oak desk lamp", "214", "€ 16,906"], ["Wool throw", "388", "€ 16,296"], ["Stoneware set\n12 pieces", "96", "€ 12,384"]],
+                numbers: [1, 2],
+            }),
+            .Box([
+                .Badge("Needs a look", .Warning),
+                .Text("Returns of the stoneware set doubled. Most buyers say that pieces arrived broken. The packaging team looks into it on Monday."),
+            ]),
+            .Button("Open the dashboard", "$host/reports/2026-52"),
+            .Small("You get this report every Monday at 8:00."),
+        ],
+    }
+}

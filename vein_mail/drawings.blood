@@ -1,0 +1,175 @@
+/// Artwork and colour: SVG that every mail program can show, because it arrives as PNG, and panels.
+namespace vein_mail
+
+/// An SVG as a PNG for the inside of a mail, `width` pixels wide there, and twice that in the file. An [[Image]] does it
+/// by itself. This one is for HTML of your own, with [[Attachment.url]] as the `src`. Fails if it can't be drawn.
+///
+/// For drawings of your own or made by your code. It takes a few milliseconds, and about 100 KB for a large one.
+pub fn draw(filename: str, drawing: str, width: u64) -> Attachment fails { Undelivered } {
+    let made: Result<Vec<u8>, str> = try {
+        let s = svg.render(std.bytes.of_str(drawing), std.num.clamp(width, 1, 1200) * 2, 0)?
+        let (w, h) = (s.width.to_u32(), s.height.to_u32())
+        // What isn't SVG gives an empty picture, and no error.
+        let at: u64 = 3
+        while at < s.pixels.len() && s.pixels[at] == 0 { at += 4 }
+        if at >= s.pixels.len() { .Err("nothing can be seen in the drawing $filename: is it a whole SVG?") }
+        else { .Ok(image.png_encode(image.Image { w, h, pixels: move s.pixels })?) }
+    } catch { _ => .Err("the drawing $filename can't be drawn: is it SVG, and not too large?") }
+    match move made {
+        .Ok(png) => inline(filename, move png),
+        .Err(why) => fail Undelivered.Never { why },
+    }
+}
+
+priv fn is_svg(src: str) -> bool {
+    let s: str = src.trim_start()
+    s.starts_with("<svg") || s.starts_with("<?xml")
+}
+
+/// `i` with the address of a file, which is added to `files`, if it's an SVG.
+priv fn drawn(i: Image, width: u64, mut files: Vec<Attachment>) -> Image fails { Undelivered } {
+    if !is_svg(i.src) { return i.clone() }
+    let out = i.clone()
+    let file = draw("image-${files.len() + 1}.png", i.src, if i.width == 0 { width } else { i.width })?
+    out.src = "cid:${file.cid}"
+    // The same drawing twice is one file.
+    if !(files.any { f => f.cid == file.cid }) { files.push(move file) }
+    out
+}
+
+/// `parts` with every SVG drawn.
+priv fn with_drawings(parts: [Part], width: u64, mut files: Vec<Attachment>) -> Vec<Part> fails { Undelivered } {
+    let out: Vec<Part> = []
+    for p in parts {
+        out.push(match p {
+            .Image(i) => .Image(drawn(i, width, mut files)?),
+            .Box(inner) => .Box(with_drawings(inner, width, mut files)?),
+            .Columns(all) => {
+                let drawn_ones: Vec<Vec<Part>> = []
+                for c in all { drawn_ones.push(with_drawings(c, width / std.num.max(all.len(), 1), mut files)?) }
+                .Columns(drawn_ones)
+            },
+            .Panel(x) => {
+                let q = x.clone()
+                if x.above is .Some(i) { q.above = .Some(drawn(i, width, mut files)?) }
+                if x.below is .Some(i) { q.below = .Some(drawn(i, width, mut files)?) }
+                q.parts = with_drawings(x.parts, width, mut files)?
+                .Panel(q)
+            },
+            _ => p.clone(),
+        })
+    }
+    out
+}
+
+/// The theme inside of a panel.
+priv fn inside_panel(p: Panel, t: Theme) -> Theme {
+    let out = t.clone()
+    out.card = colour(p.color, t.accent)
+    out.text = colour(p.ink, readable_on(out.card))
+    out.accent = colour(p.button, out.text)
+    out.on_accent = readable_on(out.accent)
+    out.muted = mixed(out.text, out.card, 25)
+    out.border = mixed(out.card, out.text, 30)
+    out.background = mixed(out.card, out.text, 12)
+    out.centered = p.centered
+    out
+}
+
+/// `edge` is for one that's as wide as the mail.
+priv fn panel(p: Panel, t: Theme, edge: bool) -> str {
+    let inner = inside_panel(p, t)
+    let round = if edge { "" } else { ";border-radius:${t.radius}px;overflow:hidden" }
+    let out: str = "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"${inner.card}\" style=\"border-collapse:separate;background-color:${inner.card}$round\">"
+    if p.above is .Some(i) { out.push(across(i, inner, edge)) }
+    if !p.parts.is_empty() { out.push("<tr><td class=\"${if edge { "v-part" } else { "v-inner" }}\" align=\"${side_of(inner)}\" style=\"padding:${if edge { "36px 36px 40px" } else { "18px 20px 20px" }}\">${own_colours(rows(p.parts, inner))}</td></tr>") }
+    if p.below is .Some(i) { out.push(across(i, inner, edge)) }
+    "$out</table>"
+}
+
+/// An image from edge to edge.
+priv fn across(i: Image, t: Theme, edge: bool) -> str {
+    let src: str = safe_image(i.src)
+    if src.is_empty() { return "" }
+    // Outlook needs the width in pixels, and doesn't know it for a card.
+    let width = if i.width > 0 { i.width } else if edge { t.width - 2 } else { t.width / 2 }
+    let whole = "<img src=\"${html.escape_attr(src)}\" alt=\"${html.escape_attr(i.alt)}\" width=\"$width\" border=\"0\" style=\"display:block;width:100%;height:auto;border:0;font-family:${t.font};font-size:14px;line-height:20px;color:${t.text}\">"
+    let to: str = safe_link(i.url)
+    "<tr><td style=\"padding:0;font-size:0;line-height:0\">${if to.is_empty() { whole } else { "<a href=\"${html.escape_attr(to)}\" target=\"_blank\">$whole</a>" }}</td></tr>"
+}
+
+/// The parts on their card. Panels reach its edges, and what's between them keeps its distance.
+priv fn card(parts: [Part], t: Theme) -> str {
+    let look = "bgcolor=\"${t.card}\" style=\"background-color:${t.card};border:1px solid ${t.border};border-radius:${t.radius}px"
+    if !(parts.any { p => p is .Panel(_) }) { return "<tr><td class=\"v-card\" $look;padding:32px\">${rows(parts, t)}</td></tr>\n" }
+    let out: str = "<tr><td class=\"v-whole\" $look;padding:0;overflow:hidden\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\">"
+    let waiting: Vec<Part> = []
+    for p in parts {
+        if p is .Panel(x) {
+            out.push(between(waiting, t))
+            waiting = []
+            out.push("<tr><td style=\"padding:0\">${panel(x, t, true)}</td></tr>")
+        } else { waiting.push(p.clone()) }
+    }
+    "$out${between(waiting, t)}</table></td></tr>\n"
+}
+
+priv fn between(parts: [Part], t: Theme) -> str {
+    if parts.is_empty() { "" } else { "<tr><td class=\"v-part\" style=\"padding:34px 32px\">${rows(parts, t)}</td></tr>" }
+}
+
+/// The classes that change colours on a dark device. A panel keeps its own.
+priv const COLOURED: str = "v-text v-muted v-box v-line v-outline v-button v-bar v-track v-markdown"
+
+/// `page` without the classes of [[COLOURED]]. Only classes, because a text or a link may have such a word in it too.
+priv fn own_colours(page: str) -> str {
+    let out: str = ""
+    let (at, from): (u64, u64) = (0, 0)
+    while at < page.len() {
+        if page.byte(at) != '<' { at += 1; continue }
+        let .Some(tag) = tag_at(page, at) else { at += 1; continue }
+        let place: Option<Place> = find_attribute(tag.whole, "class")
+        if place is .Some(p) {
+            let classes: str = tag.whole[p.value..p.value_end].clone()
+            let kept: Vec<str> = [c.clone() for c in classes.split(" ") if !COLOURED.split(" ").contains(c)]
+            out.push(page[from..at + p.value])
+            out.push(std.text.join(kept, " "))
+            from = at + p.value_end
+        }
+        at = tag.end
+    }
+    out.push(page[from..page.len()])
+    out
+}
+
+priv const DOT: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>"
+
+test "an SVG arrives as a PNG of twice the size, once for each drawing" {
+    let files: Vec<Attachment> = []
+    let i = Image { src: DOT.clone(), alt: "red", width: 30 }
+    let parts = with_drawings([.Image(i.clone()), .Box([.Image(i.clone())]), .Panel(Panel { color: "#000000", above: .Some(Image { src: " $DOT", alt: "" }), parts: [.Columns([[.Image(i.clone())], []])] })], 600, mut files)?
+    assert files.len() == 2 && files[0].content_type == "image/png" && files[1].cid != files[0].cid
+    let first = image.decode(files[0].bytes, image.Caps {})?
+    assert first.w == 60 && first.h == 30 && first.pixels[0] == 255 && first.pixels[1] == 0
+    assert image.decode(files[1].bytes, image.Caps {})?.w == 1200
+    let page: str = parts_html(parts, Theme {}).as_str().to_owned()
+    assert page.split("cid:${files[0].cid}").len() == 4 && page.split("cid:${files[1].cid}").len() == 2 && !page.contains("<svg")
+    for broken in ["<svg", "<svg></svg>", "<?xml nothing", "<svg viewBox=\"0 0 1 900000\"><rect width=\"1\" height=\"1\"/></svg>"] { assert (try draw("x.png", broken, 10)).is_err() }
+}
+
+test "a panel keeps its colours in the dark, and text that looks like a class" {
+    let p = Panel { color: "#15110f", button: "#ffc01f", centered: true, parts: [.Title("v-text"), .Text("class=\"v-text\""), .Button("Go", "https://a.example/v-text"), .Columns([[.Small("a")], [.Small("b")]])] }
+    let page: str = panel(p, checked(Theme {}), true)
+    assert page.contains(">v-text</h1>") && page.contains("https://a.example/v-text") && page.contains("class=&quot;v-text&quot;")
+    assert !page.contains("class=\"v-text") && page.contains("class=\"v-title\"") && page.contains("class=\"v-column v-last\"")
+    assert page.contains("color:#ffffff") && page.contains("background-color:#ffc01f") && page.contains("color:#000000") && page.contains("align=\"center\"")
+    assert panel(Panel { color: "red;}", ink: "x" }, checked(Theme {}), false).contains("#b3122a")
+}
+
+test "panels reach the edges, and the rest of the mail doesn't" {
+    let whole = page("x", "", [.Text("one"), .Panel(Panel { color: "#000000", parts: [.Text("two")] }), .Text("three")], Theme {}).as_str().to_owned()
+    assert whole.split("class=\"v-part\"").len() == 4 && whole.contains("v-whole") && !whole.contains("class=\"v-card\"")
+    assert page("x", "", [.Text("one")], Theme {}).as_str().contains("class=\"v-card\"")
+    assert parts_text([.Panel(Panel { color: "#000000", above: .Some(Image { src: "https://a.example/a.png", alt: "Art" }), parts: [.Title("Hi"), .Text("two")] })]) == "Hi\n\ntwo"
+    assert mixed("#000000", "#ffffff", 50) == "#7f7f7f" && mixed("#102030", "#ffffff", 0) == "#102030"
+}
