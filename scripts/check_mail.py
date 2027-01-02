@@ -358,12 +358,14 @@ def certificate(folder, name, host, authority=None):
     key, cert = f"{folder}/{name}.key", f"{folder}/{name}.pem"
     subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key], check=True, capture_output=True)
     if not authority:
-        subprocess.run(["openssl", "req", "-x509", "-new", "-key", key, "-days", "2", "-subj", f"/CN={host}", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", cert], check=True, capture_output=True)
+        # Not with -addext: OpenSSL 1.1 would add to what its own settings say, and have an extension twice.
+        Path(f"{folder}/{name}.cnf").write_text(f"[req]\nprompt=no\ndistinguished_name=who\nx509_extensions=ca\n[who]\nCN={host}\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+        subprocess.run(["openssl", "req", "-x509", "-new", "-sha256", "-key", key, "-days", "2", "-config", f"{folder}/{name}.cnf", "-out", cert], check=True, capture_output=True)
         return key, cert
     ca_key, ca_cert = authority
     Path(f"{folder}/{name}.ext").write_text(f"subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
     subprocess.run(["openssl", "req", "-new", "-key", key, "-subj", f"/CN={host}", "-out", f"{folder}/{name}.csr"], check=True, capture_output=True)
-    subprocess.run(["openssl", "x509", "-req", "-in", f"{folder}/{name}.csr", "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", "2", "-extfile", f"{folder}/{name}.ext", "-out", cert], check=True, capture_output=True)
+    subprocess.run(["openssl", "x509", "-req", "-sha256", "-in", f"{folder}/{name}.csr", "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", "2", "-extfile", f"{folder}/{name}.ext", "-out", cert], check=True, capture_output=True)
     return key, cert
 
 
