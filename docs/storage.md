@@ -205,7 +205,7 @@ With `ahead`, a job makes it as soon as the file is attached. It's Rails' `prepr
 Photos from a phone are turned upright, and lose their metadata, such as where they were taken.
 
 - **No ImageMagick or libvips.** JPEG, PNG, GIF, WebP, BMP and TIFF are read by Blood itself. HEIC, AVIF, Photoshop and icon files need [`ffmpeg`](#videos-sounds-and-pdf-files).
-- **Photos from an iPhone** are HEIC files made of tiles, and only `ffmpeg` 8 or newer puts those together. With an older one, as in Debian 13 and Ubuntu 24.04, install `heif-convert` too: `apt install libheif-examples`. Without it, such a photo has no variants.
+- **Photos from an iPhone** are HEIC files made of tiles, and only `ffmpeg` 8 or newer puts those together. With an older one, as in Debian 13 and Ubuntu 24.04, install `heif-convert` too: `apt install libheif-examples libheif-plugin-libde265`. The second package is the decoder, which `--no-install-recommends` in a Dockerfile would leave out. Without it, such a photo has no variants.
 - **WebP is lossless,** so a photo is smaller as a JPEG.
 - **Animations** become their first picture.
 - **Memory:** an image takes four bytes per pixel. One over 32 million pixels (`max_pixels`) is refused.
@@ -216,7 +216,7 @@ Install `ffmpeg`, and `poppler` for PDF files, and they get previews: an image o
 
 ```sh
 brew install ffmpeg poppler                           # macOS
-apt install ffmpeg poppler-utils libheif-examples     # Debian, Ubuntu
+apt install ffmpeg poppler-utils libheif-examples libheif-plugin-libde265     # Debian 13, Ubuntu 24.04
 ```
 
 ```blood

@@ -58,7 +58,7 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install what reads videos, PDF files and photos from phones
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg poppler-utils libheif-examples
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg poppler-utils libheif-examples libheif-plugin-libde265
       - run: blood pkg fetch
       - name: Create a second database
         run: PGPASSWORD=vein createdb -h 127.0.0.1 -U postgres vein_test
