@@ -29,6 +29,10 @@ priv const RESERVED: [str; 63] = [
 /// Model names that would hide something the generated code uses.
 priv const TAKEN: [str; 11] = ["app", "box", "c", "errors", "map", "option", "p", "result", "set", "str", "vec"]
 
+/// What a model, a job or a mail can't be called either, because `main.blood`, `jobs.blood`, `mails.blood` or a
+/// package has it already.
+priv const GENERATED: [str; 8] = ["fakes", "letters", "work", "main", "draw", "migrations", "storage", "vein_mail"]
+
 /// Whether `s` is one of `words`.
 pub fn one_of(s: str, words: [str]) -> bool {
     for word in words {

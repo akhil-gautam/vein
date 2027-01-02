@@ -73,7 +73,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Failed } {
 }
 
 /// The release of Vein this program belongs to, and that the projects it creates depend on.
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 /// The Blood release Vein is built and tested with.
 priv const TOOLCHAIN: str = "0.0.30"
@@ -147,6 +147,7 @@ priv fn parent_kinds(names: Names, fields: [Field], key: KeyKind) -> Vec<KeyKind
 
 /// `vein g model`: the model and the migration that creates its table.
 pub fn plan_model(mut p: Plan, app: str, names: Names, all: [Field], key: KeyKind, now: i64) needs { std.sys.Fs } fails { Failed } {
+    free_name(p, names.one, "models")?
     let fields: Vec<Field> = [f.clone() for f in all if !f.is_file()]
     let files: Vec<Field> = [f.clone() for f in all if f.is_file()]
     if !files.is_empty() && !p.has("storage.blood")? { plan_storage(mut p, app, now)? }
@@ -350,6 +351,91 @@ pub fn plan_storage(mut p: Plan, app: str, now: i64) needs { std.sys.Fs } fails 
     if p.has(ignored)? && !p.text(ignored)?.contains("/storage/") { p.replace(ignored, "${p.text(ignored)?}/storage/\n") }
 }
 
+/// `vein g mails`: adds Capillary to an app, and the jobs it needs, once.
+pub fn plan_mails(mut p: Plan, app: str, now: i64) needs { std.sys.Fs } fails { Failed } {
+    p.create("mails.blood", fill(MAILS, [("app", app.clone()), ("title", title(app))]))?
+    if !p.has("jobs.blood")? { plan_jobs(mut p, app, now)? }
+    plan_package(mut p, "vein_mail")?
+    let path = "package.blood"
+    let has_tls = p.text(path)?.contains("Dep { name: \"tls.awslc\"")
+    let out: str = ""
+    for line in p.text(path)?.lines() {
+        // This one is for an app that doesn't name `tls` itself.
+        if !has_tls && "$line\n" == SQLITE_GRANTS { continue }
+        out.push("$line\n")
+        if line.contains("Dep { name: \"sql\"") { for dep in MAIL_DEPS.lines() { if !has_tls || dep.contains("\"http.tls\"") { out.push("$dep\n") } } }
+    }
+    p.replace(path, out)
+    // AWS-LC encrypts the connection to the mail server.
+    if has_tls {
+        p.swap("main.blood", "std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live", "http.Client.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.tls.Live")?
+    } else {
+        p.swap("main.blood", "std.sys.Host, std.tasks.PoolTasks", "http.Client.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.tls.Live")?
+    }
+    p.insert("main.blood", "services", fill(MAIL_LAYERS, [("app", app.clone())]))?
+    p.swap("main.blood", "Work, vein_pulse.Workers", "Work, vein_mail.MailJobs, vein_pulse.Workers")?
+    p.swap("main.blood", "App, vein.Rack,", "App, vein.Rack, vein_mail.Previews(vein.env(\"MAIL_PREVIEWS\", \"\") == \"true\"),")?
+    let ignored = ".gitignore"
+    if p.has(ignored)? && !p.text(ignored)?.contains("/mails/*.eml") { p.replace(ignored, "${p.text(ignored)?}/mails/*.eml\n") }
+}
+
+/// Models, jobs and mails are all structs of the app, so a name can be only one of them.
+priv fn free_name(p: Plan, name: str, folder: str) needs { std.sys.Fs } fails { Failed } {
+    if one_of(name, TAKEN) || one_of(name, GENERATED) { fail Failed { message: "\"$name\" already means something else in an app: take another name" } }
+    for other in ["models", "jobs", "mails"] {
+        if other != folder && p.has("$other/$name.blood")? { fail Failed { message: "$other/$name.blood already has a ${pascal(name)}: take another name" } }
+    }
+}
+
+/// `reset_password` as `Reset password`.
+priv fn title(name: str) -> str {
+    let words: str = name.replace("_", " ")
+    let first: str = words[0..1].upper()
+    "$first${words[1..words.len()]}"
+}
+
+/// `vein g mail welcome user_id:int`, or several mails about a model, as in Rails: `vein g mail user welcome
+/// reset_password`. They're called `user_welcome` and `user_reset_password` then, and have a `user_id`.
+pub fn plan_mail(mut p: Plan, app: str, words: [str], now: i64) needs { std.sys.Fs } fails { Failed } {
+    let plain: Vec<str> = []
+    let raw: Vec<str> = []
+    for w in words { if w.contains(":") { raw.push(w.clone()) } else if raw.is_empty() { plain.push(w.clone()) } else { fail Failed { message: "give the names of the mails before their fields" } } }
+    if plain.is_empty() { fail Failed { message: "usage: vein g mail NAME [FIELD ...], or vein g mail MODEL NAME NAME ... [FIELD ...]" } }
+    let names: Vec<str> = [snake(plain[0])]
+    let fields: Vec<Field> = parse_fields(raw)?
+    if plain.len() > 1 {
+        let group = names[0].clone()
+        names = ["${group}_${snake(w)}" for w in plain.slice(1, plain.len())]
+        if fields.is_empty() && key_kind(group)? is .Some(_) { fields = parse_fields(["$group:references"])? }
+    }
+    for name in names { if !is_name(name) { fail bad_name(name) } }
+    if !p.has("mails.blood")? { plan_mails(mut p, app, now)? }
+    for name in names {
+        free_name(p, name, "mails")?
+        let model = pascal(name)
+        let like = Names { one: name.clone(), many: name.clone(), model: model.clone() }
+        let lines: str = ""
+        let samples: Vec<str> = []
+        let blanks: Vec<str> = []
+        for f in fields {
+            if f.kind is .Enum { fail Failed { message: "a mail can't have the enum ${f.name}: give it a str" } }
+            if f.is_file() { fail Failed { message: "a mail can't have the file ${f.name}: give it the id of its record" } }
+            let kind = if f.parent.is_empty() { KeyKind.Int } else { key_kind(f.parent)? ?? .Int }
+            lines.push("    pub ${f.name}: ${f.blood_type(like, kind)},\n")
+            samples.push("\"${f.name}\":${f.sample(kind)}")
+            blanks.push("${f.name}: ${if f.kind is .References && kind is .Int { "1" } else { f.blank(like, kind) }}")
+        }
+        let v = [
+            ("app", app.clone()), ("name", name.clone()), ("model", model.clone()), ("title", title(name)),
+            ("fields", if lines.is_empty() { " " } else { "\n$lines" }), ("sample", std.text.join(samples, ",")),
+        ]
+        p.create("mails/$name.blood", fill(MAIL, v))?
+        p.create("tests/${name}_mail_tests.blood", fill(MAIL_TEST, v))?
+        p.insert("mails.blood", "mails", "            \"$name\" => $name(e, host)?,\n")?
+        p.insert("mails.blood", "samples", "            vein_mail.sample($model { ${std.text.join(blanks, ", ")} }),\n")?
+    }
+}
+
 /// Gives the layer that starts with `start` what files need.
 priv fn Plan.widen(mut p: Plan, path: str, start: str) needs { std.sys.Fs } fails { Failed } {
     let out: str = ""
@@ -373,6 +459,7 @@ priv fn Plan.swap(mut p: Plan, path: str, old: str, new: str) needs { std.sys.Fs
 /// `vein g job send_welcome user_id:int`: a job, with its place in `jobs.blood` and a test.
 pub fn plan_job(mut p: Plan, app: str, name: str, fields: [Field], now: i64) needs { std.sys.Fs } fails { Failed } {
     if !is_name(name) { fail bad_name(name) }
+    free_name(p, name, "jobs")?
     if !p.has("jobs.blood")? { plan_jobs(mut p, app, now)? }
     let model = pascal(name)
     let names = Names { one: name.clone(), many: name.clone(), model: model.clone() }

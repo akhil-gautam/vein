@@ -1,0 +1,471 @@
+/// SMTP, the language of mail servers: RFC 5321, with STARTTLS and passwords.
+namespace vein_mail
+
+/// A mail server, and the account there.
+pub struct Server {
+    pub host: str,
+    pub port: u16 = 587,
+    pub user: str = "",
+    pub password: str = "",
+    pub security: Security = .StartTls,
+    /// What we call ourselves. Empty for the domain of the sender.
+    pub hello: str = "",
+    /// For connecting, for each answer, and for each time that nothing of a mail gets through. After a whole mail, the
+    /// server has ten times as long to say that it has it.
+    pub timeout_seconds: u64 = 30,
+    /// How many connections stay open for the next mail.
+    pub idle: u64 = 4,
+}
+
+/// How the connection is protected. Vein speaks TLS 1.3, and never goes on without TLS when a server doesn't offer it.
+@derive(Copy, Eq, Show)
+pub enum Security {
+    /// Begins in the clear and then switches, usually on port 587.
+    StartTls,
+    /// TLS from the start, usually on port 465.
+    Tls,
+    /// None at all, for a server on this machine, such as one that catches mails in development. A password is
+    /// only sent to this machine then.
+    Plain,
+}
+
+/// Reads `smtp://user:password@smtp.example.com:587`, or `smtps://` for TLS from the start, or `smtp+plain://`
+/// for none. Special characters in the user and the password are written as in any URL: `%40` for `@`.
+pub fn server(url: str) -> Option<Server> {
+    let (security, rest): (Security, str) = if url.starts_with("smtps://") { (.Tls, url[8..url.len()].clone()) } else if url.starts_with("smtp://") { (.StartTls, url[7..url.len()].clone()) } else if url.starts_with("smtp+plain://") { (.Plain, url[13..url.len()].clone()) } else { return .None }
+    let whole: str = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+    let parts: Vec<str> = whole.split("@")
+    let place: str = parts[parts.len() - 1].clone()
+    let (user, password): (str, str) = if parts.len() == 1 { ("", "") } else if parts.len() == 2 {
+        let account: Vec<str> = parts[0].split(":")
+        if account.len() > 2 { return .None }
+        let u: str = ""
+        let p: str = ""
+        let read: Option<()> = try {
+            std.url.decode_segment(account[0], mut u)?
+            if account.len() == 2 { std.url.decode_segment(account[1], mut p)? }
+        }
+        if read is .None { return .None }
+        (u, p)
+    } else { return .None }
+    let ends: Vec<str> = place.split(":")
+    if ends.len() > 2 || ends[0].is_empty() { return .None }
+    let usual: u16 = match security { .Tls => 465, .StartTls => 587, .Plain => 25 }
+    let port: Option<i64> = if ends.len() == 2 { try std.num.parse_i64(ends[1]) } else { .Some(usual.to_i64()) }
+    let .Some(number) = port else { return .None }
+    if number < 1 || number > 65535 { return .None }
+    .Some(Server { host: ends[0].clone(), port: number.to_u16(), user, password, security })
+}
+
+/// Sends mail through a mail server, and keeps connections open for the next one.
+pub layer Smtp(move server: Server): Post needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+    defer hang_up(move lines)
+
+    fn send(ready: Ready) -> str fails { Undelivered } { to_server(lines, server, ready)? }
+}
+
+priv fn to_server(lines: std.sync.Mutex<Vec<Line>>, server: Server, ready: Ready) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let kept: Option<Line> = std.sync.Mutex.with<Vec<Line>, Option<Line>>(lines, |mut all: Vec<Line>| -> Option<Line> { all.try_pop() })
+    let used = kept is .Some(_)
+    let line: Line = match move kept {
+        .Some(l) => freshen(move l, server, ready)?,
+        .None => dial(server, ready)?,
+    }
+    let sent: Result<str, Undelivered> = try { .Ok(pass(mut line, ready)?) } catch { e => .Err(e) }
+    // Many servers end a connection after some mails. This one wasn't handed over, so a new one may take it now.
+    let again = used && line.broken && !line.handed && sent is .Err(_)
+    put_back(lines, move line, server.idle)
+    if again {
+        let line = dial(server, ready)?
+        sent = try { .Ok(pass(mut line, ready)?) } catch { e => .Err(e) }
+        put_back(lines, move line, server.idle)
+    }
+    match move sent { .Ok(name) => name, .Err(e) => fail e }
+}
+
+/// An open connection to a mail server.
+priv linear struct Line {
+    wire: Wire,
+    /// What arrived and wasn't read yet.
+    rest: Vec<u8>,
+    /// What the server said it can do, in capitals.
+    skills: Vec<str>,
+    /// Nothing more can be said on it.
+    broken: bool,
+    /// The server may have the whole of the mail that is being sent.
+    handed: bool,
+    seconds: u64,
+}
+
+priv linear enum Wire { Clear { fd: std.os.Fd }, Secret { stream: http.TlsStream } }
+
+/// What the server answers: `250 OK`.
+priv struct Reply { code: u64, text: str, lines: Vec<str> }
+
+priv fn not_now(why: str) -> Undelivered { Undelivered.Later { why: why.clone() } }
+
+priv fn put_back(lines: std.sync.Mutex<Vec<Line>>, move line: Line, most: u64) needs { http.Tls, std.sys.Net } {
+    if line.broken { return close(move line) }
+    let extra: Option<Line> = std.sync.Mutex.with<Vec<Line>, Option<Line>>(lines, |mut all: Vec<Line>| -> Option<Line> {
+        if all.len() < most { all.push(move line); .None } else { .Some(move line) }
+    })
+    match move extra { .Some(l) => close(move l), .None => () }
+}
+
+priv fn hang_up(move lines: std.sync.Mutex<Vec<Line>>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for l in move std.sync.Mutex.into_inner<Vec<Line>>(move lines) {
+        let line = move l
+        // Only manners: the connection ends either way.
+        let _said = try { write(mut line, "QUIT\r\n")?; true } catch { Undelivered.Later { .. } | Undelivered.Never { .. } | Undelivered.Partly { .. } => false }
+        close(move line)
+    }
+}
+
+priv fn close(move line: Line) needs { http.Tls, std.sys.Net } {
+    let Line { wire, rest: _, skills: _, broken: _, seconds: _ } = move line
+    match move wire {
+        .Clear { fd } => std.sys.Net.close_quiet(move fd),
+        .Secret { stream } => http.Tls.close(move stream),
+    }
+}
+
+/// `line` if the server still listens on it, or a new one.
+priv fn freshen(move line: Line, server: Server, ready: Ready) -> Line needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let old = move line
+    let reply: Option<Reply> = try ask(mut old, "RSET")
+    if reply is .Some(r) && r.code == 250 { return old }
+    close(move old)
+    dial(server, ready)?
+}
+
+/// Connects, and signs in.
+priv fn dial(server: Server, ready: Ready) -> Line needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    if server.security == .Plain && !server.password.is_empty() && !is_here(server.host) {
+        fail not_now("a password for ${server.host} would travel unprotected. Use smtp:// or smtps://")
+    }
+    let fd = connect(server)?
+    let wire: Wire = if server.security == .Tls { secure(move fd, server)? } else {
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail not_now(std.text.show(e)) } }
+        Wire.Clear { fd: move fd }
+    }
+    let line = Line { wire: move wire, rest: [], skills: [], broken: false, handed: false, seconds: server.timeout_seconds }
+    let greeted: Option<Undelivered> = try {
+        let first = read_reply(mut line)?
+        if first.code != 220 { fail refusal("the greeting", first) }
+        say_hello(mut line, server, ready)?
+        .None
+    } catch { e => .Some(e) }
+    if greeted is .Some(e) { close(move line); fail e }
+    if server.security == .StartTls { line = start_tls(move line, server, ready)? }
+    let signed: Option<Undelivered> = try { sign_in(mut line, server)?; .None } catch { e => .Some(e) }
+    if signed is .Some(e) { close(move line); fail e }
+    line
+}
+
+priv fn is_here(host: str) -> bool { host == "localhost" || host == "::1" || host == "127.0.0.1" }
+
+/// A connection to the first address that answers.
+priv fn connect(server: Server) -> std.os.Fd needs { http.HostLookup, std.sys.Net } fails { Undelivered } {
+    let found: Vec<str> = http.HostLookup.resolve(server.host) catch { _ => fail not_now("${server.host} has no address") }
+    let why = "${server.host} has no address"
+    for ip in found {
+        let place: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(ip, server.port)
+        let .Some(addr) = place else { continue }
+        let wait = std.os.Timespec { sec: server.timeout_seconds.to_i64(), nsec: 0 }
+        try { return std.sys.Net.connect(addr, .Some(wait))? } catch { e => { why = "can't connect to ${server.host}:${server.port}: ${std.text.show(e.kind)}" } }
+    }
+    fail not_now(why)
+}
+
+/// Goes on with TLS on `fd`. The server has to prove that it's `server.host`.
+priv fn secure(move plain: std.os.Fd, server: Server) -> Wire needs { http.Tls, std.sys.Net } fails { Undelivered } {
+    let config = http.TlsConnectConfig { server_name: server.host.clone(), alpn_h2: false, timeout_ms: server.timeout_seconds * 1000 }
+    let stream: http.TlsStream = match http.Tls.connect_start(move plain, config) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let http.TlsConnectError { fd, error } = move e
+            std.sys.Net.close_quiet(move fd)
+            fail not_now("TLS with ${server.host}: ${std.text.show(error)}")
+        },
+    }
+    let trouble: Option<str> = try {
+        if http.Tls.handshake_within(stream, .Some(server.timeout_seconds * 1_000_000_000))? is .None { .Some("it took too long") } else { .None }
+    } catch { e => .Some(std.text.show(e)) }
+    if trouble is .Some(why) {
+        http.Tls.close(move stream)
+        fail not_now("TLS with ${server.host}: $why. Vein needs TLS 1.3")
+    }
+    Wire.Secret { stream: move stream }
+}
+
+priv fn start_tls(move clear: Line, server: Server, ready: Ready) -> Line needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let old = move clear
+    let asked: Option<Undelivered> = try {
+        if !old.skills.contains("STARTTLS") { fail not_now("${server.host} offers no encryption on port ${server.port}, so nothing was sent") }
+        let reply = ask(mut old, "STARTTLS")?
+        if reply.code != 220 { fail refusal("STARTTLS", reply) }
+        // Anything that came along unprotected could be from someone else, and would count as protected.
+        if !old.rest.is_empty() { fail not_now("${server.host} said something between STARTTLS and encryption") }
+        .None
+    } catch { e => .Some(e) }
+    if asked is .Some(e) { close(move old); fail e }
+    let Line { wire, rest: _, skills: _, broken: _, seconds } = move old
+    let fd: std.os.Fd = match move wire {
+        .Clear { fd } => fd,
+        .Secret { stream } => { http.Tls.close(move stream); fail not_now("TLS inside TLS") },
+    }
+    let line = Line { wire: secure(move fd, server)?, rest: [], skills: [], broken: false, handed: false, seconds }
+    // What the server can do may be something else now.
+    let hello: Option<Undelivered> = try { say_hello(mut line, server, ready)?; .None } catch { e => .Some(e) }
+    if hello is .Some(e) { close(move line); fail e }
+    line
+}
+
+priv fn say_hello(mut line: Line, server: Server, ready: Ready) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let sender: str = (wire_address(ready.from.email) ?? "a@localhost").split("@")[1].clone()
+    let reply = ask(mut line, "EHLO ${if server.hello.is_empty() { sender } else { server.hello.clone() }}")?
+    if reply.code != 250 { fail refusal("EHLO", reply) }
+    line.skills = [s.upper() for s in reply.lines]
+}
+
+priv fn sign_in(mut line: Line, server: Server) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    if server.user.is_empty() { return }
+    let ways: Vec<str> = []
+    for s in line.skills { if s.starts_with("AUTH ") { for w in s.split(" ") { ways.push(w.clone()) } } }
+    let reply = if ways.contains("PLAIN") {
+        ask(mut line, "AUTH PLAIN ${base64_of("\0${server.user}\0${server.password}")}")?
+    } else if ways.contains("LOGIN") {
+        let first = ask(mut line, "AUTH LOGIN")?
+        if first.code != 334 { fail not_now("${server.host} refused to let us sign in: ${first.code}") }
+        let second = ask(mut line, base64_of(server.user))?
+        if second.code != 334 { fail not_now("${server.host} refused the user: ${second.code}") }
+        ask(mut line, base64_of(server.password))?
+    } else { fail not_now("${server.host} knows no way to sign in that Vein knows") }
+    // Somebody will correct the password, so the mail waits.
+    if reply.code != 235 { fail not_now("${server.host} refused the user or the password: ${reply.code} ${reply.text}") }
+}
+
+priv fn base64_of(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+/// Hands `ready` over, and returns what the server said about it. If it takes one of the recipients only later,
+/// nobody gets the mail yet. One that it will never take doesn't keep the others from getting it.
+priv fn pass(mut line: Line, ready: Ready) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let source = ready.source()
+    line.handed = false
+    for s in line.skills {
+        let most: Option<u64> = if s.starts_with("SIZE ") { try std.num.parse_u64(s[5..s.len()]) } else { .None }
+        if most is .Some(n) && n > 0 && source.len() > n { fail Undelivered.Never { why: "the mail has ${source.len()} bytes, and the server takes $n" } }
+    }
+    let from = wire_address(ready.from.email) ?? ""
+    let first = pass_to(mut line, from, ready.recipients(), source, false)?
+    let why: Vec<str> = first.refused.clone()
+    let left: Vec<str> = first.left.clone()
+    // The server takes only so many at once. The first ones have the mail, so nothing from here on may make it start again.
+    while !left.is_empty() {
+        let next: Option<Batch> = try pass_to(mut line, from, left, source, true)
+        match next {
+            .Some(b) => { why.append_cloned(b.refused); left = b.left.clone() },
+            .None => { for to in left { why.push("the mail server didn't take the mail for $to, and it isn't tried again") }; left = [] },
+        }
+    }
+    if !why.is_empty() { fail Undelivered.Partly { answer: first.answer.clone(), why } }
+    first.answer.clone()
+}
+
+/// What became of the recipients of one transaction: who was refused, and who has to wait for the next one.
+priv struct Batch { answer: str, refused: Vec<str>, left: Vec<str> }
+
+/// One transaction. With `goes_on`, others have the mail already, and a recipient who'd have to wait is refused.
+priv fn pass_to(mut line: Line, from: str, all: [str], source: [u8], goes_on: bool) -> Batch needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let reply = ask(mut line, "MAIL FROM:<$from>")?
+    if reply.code != 250 { fail give_up(mut line, refusal("the sender $from", reply)) }
+    let refused: Vec<str> = []
+    let left: Vec<str> = []
+    let taken: u64 = 0
+    for i in 0..all.len() {
+        let reply = ask(mut line, "RCPT TO:<${all[i]}>")?
+        if reply.code == 250 || reply.code == 251 { taken += 1; continue }
+        // "Too many recipients": RFC 5321 has us send the mail to those, and begin again with the others.
+        if reply.code == 452 && taken > 0 { left = all[i..all.len()].to_vec(); break }
+        match refusal("the recipient ${all[i]}", reply) {
+            .Later { why } => { if !goes_on { fail give_up(mut line, not_now(why)) }; refused.push(why) },
+            .Never { why } => refused.push(why),
+            .Partly { .. } => (),
+        }
+    }
+    if taken == 0 {
+        let why: Undelivered = Undelivered.Never { why: if refused.is_empty() { "nobody gets it" } else { std.text.join(refused, "; ") } }
+        let whole = give_up(mut line, why)
+        if goes_on { return Batch { answer: "", refused, left } }
+        fail whole
+    }
+    let reply = ask(mut line, "DATA")?
+    if reply.code != 354 { fail give_up(mut line, refusal("DATA", reply)) }
+    line.handed = true
+    write_bytes(mut line, dotted(source))?
+    // It may still be reading, or looking for viruses. Giving up now would send the mail twice: RFC 5321, 4.5.3.2.6.
+    let reply = read_reply(mut line, 10)?
+    if reply.code != 250 { fail refusal("the mail", reply) }
+    Batch { answer: reply.text.clone(), refused, left }
+}
+
+/// Forgets the mail that was begun, so that the connection can be used for the next one.
+priv fn give_up(mut line: Line, move why: Undelivered) -> Undelivered needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply: Option<Reply> = try ask(mut line, "RSET")
+    if !(reply is .Some(r) && r.code == 250) { line.broken = true }
+    why
+}
+
+/// A line with only a dot ends the mail, so a dot at the start of any other is doubled.
+priv fn dotted(source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fresh = true
+    for c in source {
+        if fresh && c == '.' { out.push('.') }
+        out.push(c)
+        fresh = c == '\n'
+    }
+    if !fresh { out.push('\r'); out.push('\n') }
+    for c in [46u8, 13, 10] { out.push(c) }
+    out
+}
+
+/// A `5xx` is for good, and everything else may be different later.
+priv fn refusal(what: str, r: Reply) -> Undelivered {
+    let why = "the mail server refused $what: ${r.code} ${r.text}"
+    // `530` and its like are about our signing in, which somebody can correct.
+    let ours = r.code == 530 || r.code == 534 || r.code == 535 || r.code == 538
+    if r.code >= 500 && r.code < 600 && !ours { .Never { why } } else { .Later { why } }
+}
+
+priv fn ask(mut line: Line, command: str) -> Reply needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    write(mut line, "$command\r\n")?
+    read_reply(mut line)?
+}
+
+priv fn write(mut line: Line, text: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    write_bytes(mut line, std.bytes.of_str(text))?
+}
+
+priv fn write_bytes(mut line: Line, bytes: [u8]) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let most = line.seconds * 1_000_000_000
+    let at: u64 = 0
+    try {
+        // A large mail may take as long as it takes, as long as some of it gets through.
+        while at < bytes.len() { at += write_some(line.wire, bytes[at..bytes.len()], std.sys.Clock.now() + most)? }
+        // What TLS still holds back.
+        if line.wire is .Secret { .. } { let _ = write_some(line.wire, [], std.sys.Clock.now() + most)? }
+    } catch { e => { line.broken = true; fail e } }
+}
+
+priv fn time_left(ends: u64) -> u64 needs { std.sys.Clock } fails { Undelivered } {
+    let now = std.sys.Clock.now()
+    if now >= ends { fail not_now("the mail server took too long") }
+    ends - now
+}
+
+priv fn write_some(wire: Wire, bytes: [u8], ends: u64) -> u64 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    match wire {
+        .Secret { stream } => {
+            let left = time_left(ends)?
+            let done: Option<u64> = http.Tls.write_some_within(stream, bytes, .Some(left)) catch { e => fail not_now("the connection broke: ${std.text.show(e)}") }
+            done ?? fail not_now("the mail server took too long")
+        },
+        .Clear { fd } => loop {
+            let none: [u8; 0] = []
+            try { return std.sys.Net.send_vectored2(fd, bytes, none)? } catch {
+                e => if !is_busy(e) { fail not_now("the connection broke: ${std.text.show(e.kind)}") },
+            }
+            await_ready(fd, .Writable, time_left(ends)?)?
+        },
+    }
+}
+
+priv fn is_busy(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.is_interrupted() }
+
+/// The most that an answer may have. Real ones take a few hundred bytes.
+priv const MOST: u64 = 65_536
+
+/// The next answer. The server gets `patience` times as long as usual.
+priv fn read_reply(mut line: Line, patience: u64 = 1) -> Reply needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    let ends = std.sys.Clock.now() + patience * line.seconds * 1_000_000_000
+    let lines: Vec<str> = []
+    let total: u64 = 0
+    try {
+        loop {
+            let one = read_line(mut line, ends)?
+            total += one.len()
+            if total > MOST || one.len() < 3 { fail not_now("the mail server's answer makes no sense") }
+            let code: Option<u64> = try std.num.parse_u64(one[0..3])
+            let .Some(number) = code else { fail not_now("the mail server's answer makes no sense") }
+            lines.push(if one.len() > 4 { one[4..one.len()].clone() } else { "" })
+            if one.len() > 3 && one.byte(3) == '-' { continue }
+            // The server closes the connection after this one.
+            if number == 421 { line.broken = true }
+            return Reply { code: number, text: std.text.join(lines, " "), lines }
+        }
+    } catch { e => { line.broken = true; fail e } }
+}
+
+/// A line without its end, in which anything that isn't plain text is a `?`.
+priv fn read_line(mut line: Line, ends: u64) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    loop {
+        for i in 0..line.rest.len() {
+            if line.rest[i] != '\n' { continue }
+            let text: str = ""
+            for c in line.rest.slice(0, i) { if c != '\r' { text.push(if c >= 32 && c < 127 { std.text.from_utf8_lossy([c]) } else { "?" }) } }
+            line.rest = line.rest.slice(i + 1, line.rest.len())
+            return text
+        }
+        if line.rest.len() > MOST { fail not_now("the mail server's answer makes no sense") }
+        let more = read_some(line.wire, ends)?
+        if more.is_empty() { fail not_now("the mail server hung up") }
+        for c in more { line.rest.push(c) }
+    }
+}
+
+priv fn read_some(wire: Wire, ends: u64) -> Vec<u8> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Undelivered } {
+    match wire {
+        .Secret { stream } => {
+            let left = time_left(ends)?
+            let got: Option<Vec<u8>> = http.Tls.read_within(stream, 16_384, .Some(left)) catch { e => fail not_now("the connection broke: ${std.text.show(e)}") }
+            got ?? fail not_now("the mail server took too long")
+        },
+        .Clear { fd } => loop {
+            let into = std.bytes.Bytes.new()
+            try {
+                let _ = std.sys.Net.recv_upto(fd, mut into, 16_384)?
+                return into.view_of().to_vec()
+            } catch { e => if !is_busy(e) { fail not_now("the connection broke: ${std.text.show(e.kind)}") } }
+            await_ready(fd, .Readable, time_left(ends)?)?
+        },
+    }
+}
+
+priv fn await_ready(fd: std.os.Fd, what: std.sys.InterestFlag, most: u64) needs { std.sys.Poll } fails { Undelivered } {
+    try {
+        let poll = std.sys.Poll.open()?
+        let waited: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what))?
+            let events: Vec<std.sys.PollEvent> = []
+            .Ok(std.sys.Poll.wait(mut poll, mut events, .Some(most))?)
+        } catch { e => .Err(e) }
+        std.sys.Poll.close(mut poll)?
+        if waited is .Err(e) { fail e }
+    } catch { e => fail not_now("the connection broke: ${std.text.show(e.kind)}") }
+}
+
+test "a server's address holds everything to reach it" {
+    let .Some(a) = server("smtp://ada%40x.example:p%3Aw@smtp.example.com") else { assert false; return }
+    assert a.host == "smtp.example.com" && a.port == 587 && a.user == "ada@x.example" && a.password == "p:w" && a.security == .StartTls
+    let .Some(b) = server("smtps://smtp.example.com:2465/") else { assert false; return }
+    assert b.port == 2465 && b.security == .Tls && b.user.is_empty()
+    let .Some(c) = server("smtp+plain://localhost:1025") else { assert false; return }
+    assert c.port == 1025 && c.security == .Plain
+    for bad in ["", "smtp.example.com", "http://a", "smtp://", "smtp://a:0", "smtp://a:99999", "smtp://a:b:c@d", "smtp://a@b@c"] { assert server(bad) is .None }
+}
+
+test "a dot can't end a mail early" {
+    assert std.text.from_utf8_lossy(dotted(std.bytes.of_str(".a\r\n.\r\nb."))) == "..a\r\n..\r\nb.\r\n.\r\n"
+}

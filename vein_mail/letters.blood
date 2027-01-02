@@ -1,0 +1,225 @@
+/// An app's mails: what they are, and sending them now or in the background.
+namespace vein_mail
+
+/// A kind of mail. Its fields are what it's about, and have to be JSON:
+///
+///     @derive(std.Json)
+///     pub struct Welcome { pub user_id: i64 }
+///
+///     impl vein_mail.Letter for Welcome { fn name() -> str { "welcome" } }
+///
+/// Like a job, it has ids instead of records. What they say is read when the mail is made.
+pub trait Letter {
+    /// What a stored mail calls it, so keep it.
+    fn name() -> str
+    /// How it's sent in the background.
+    fn settings(_letter: Self) -> Settings { Settings {} }
+}
+
+/// How a kind of mail is sent in the background.
+pub struct Settings {
+    pub queue: str = "mail",
+    /// The lowest number goes first: a password reset shouldn't wait for a newsletter.
+    pub priority: i64 = 0,
+    /// How often to try while the mail server is away. With 10, the last one is after about four hours.
+    pub attempts: u64 = 10,
+}
+
+/// When and how one mail is sent: `vein_mail.later(Welcome { user_id: 7 }, after: 3600)?`.
+pub struct Options {
+    /// Seconds from now.
+    pub after: u64 = 0,
+    /// Not before this moment. It wins over `after`.
+    pub at: Option<vein.DateTime> = .None,
+    /// The reader's language, such as `de`. The app finds it in `Envelope.locale`.
+    pub locale: str = "",
+}
+
+/// A letter on its way to being written, as [[Mails]] gets it.
+pub struct Envelope {
+    /// The name of the kind: what [[Letter.name]] says.
+    pub name: str,
+    /// The language it was asked for in, or empty.
+    pub locale: str,
+    /// Whether it's only shown to a developer, and not sent.
+    pub is_preview: bool,
+    priv args: str,
+}
+
+/// The letter itself. It's given up if the stored fields don't fit `T` any more.
+pub fn Envelope.letter<T: std.Json>(e: Envelope) -> T fails { Undelivered } {
+    std.json.decode<T>(e.args) catch { x => fail Undelivered.Never { why: "the stored fields of ${e.name} don't fit: ${x.format()}" } }
+}
+
+/// The failure for a letter nobody writes: the last arm of the `match`.
+pub fn Envelope.unknown(e: Envelope) -> Undelivered { Undelivered.Never { why: "no mail is called ${e.name}" } }
+
+/// What all mails of an app have in common, unless one says something else.
+pub struct Defaults {
+    /// Who sends them: `vein_mail.parse_address(vein.env("MAIL_FROM", "Shop <hello@shop.example>"))`.
+    pub from: Address,
+    pub reply_to: Vec<Address> = [],
+    pub headers: Vec<(str, str)> = [],
+    pub theme: Theme = Theme {},
+}
+
+/// The app's mails: what a controller's `call` is to requests.
+pub service Mails {
+    /// Writes the letter in `e`. Look up what it's about here. If a record is gone, `vein.Error.NotFound`
+    /// means that nobody needs the mail any more.
+    fn write(e: Envelope) -> Mail fails { Undelivered, vein.Error, sql.Error }
+    /// What all mails have in common. It can depend on the letter.
+    fn defaults(e: Envelope) -> Defaults
+    /// Sees every mail before it's sent and may change it, as Rails' interceptors do. With `false` it isn't sent.
+    /// See [[redirect]] for sending all of them to yourself.
+    fn before_send(_e: Envelope, mut _mail: Mail) -> bool { true }
+    /// Sees every mail that was sent, and what the server said, as Rails' observers do. It can't fail, because the
+    /// mail is gone.
+    fn after_send(_e: Envelope, _sent: Ready, _answer: str) { }
+    /// After a mail turned out to be undeliverable, such as to an address that doesn't exist. If a mail has several
+    /// recipients and the server refused some of them, this is called for each of those, and then [[Mails.after_send]].
+    fn refused(_e: Envelope, _why: str) { }
+    /// One letter of each kind, with made-up fields, to look at in development: see [[samples]].
+    fn samples() -> Vec<Envelope> { [] }
+}
+
+/// Runs the jobs that send mails, and passes all others on to the `vein_pulse.Jobs` it wraps:
+///
+///     Work, vein_mail.MailJobs, vein_pulse.Workers(.{}),
+pub layer MailJobs: vein_pulse.Jobs needs { vein_pulse.Jobs, Mails, Post, std.sys.Clock } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } { if run.name == "vein_mail" { perform(mut run)? } else { vein_pulse.Jobs.perform(mut run)? } }
+    fn repeats() -> Vec<vein_pulse.Repeat> { vein_pulse.Jobs.repeats() }
+    fn failed(run: vein_pulse.Run, why: str) fails { vein.Error, sql.Error } { vein_pulse.Jobs.failed(run, why)? }
+    fn discarded(run: vein_pulse.Run, why: str) fails { vein.Error, sql.Error } { vein_pulse.Jobs.discarded(run, why)? }
+}
+
+/// The job that sends a mail. [[MailJobs]] runs it.
+@derive(std.Json, Eq, Show)
+pub struct Delivery {
+    priv letter: str,
+    priv args: str,
+    priv locale: str = "",
+    /// When it was asked for. It makes the mail's id different from those of any other app.
+    priv asked: i64,
+    priv queue: str = "mail",
+    priv priority: i64 = 0,
+    priv attempts: u64 = 10,
+}
+
+impl vein_pulse.Job for Delivery {
+    /// Not one that an app would give a job of its own.
+    fn name() -> str { "vein_mail" }
+    fn settings(d: Delivery) -> vein_pulse.Settings { vein_pulse.Settings { queue: d.queue.clone(), priority: d.priority, attempts: d.attempts, wait: .Growing } }
+}
+
+priv fn delivery<L: Letter + std.Json>(letter: L, options: Options) -> Delivery needs { std.sys.Clock } {
+    let s: Settings = Letter.settings(letter)
+    Delivery { letter: Letter.name<L>(), args: std.json.encode(letter), locale: options.locale.clone(), asked: vein.DateTime.now().micros, queue: s.queue, priority: s.priority, attempts: s.attempts }
+}
+
+/// Sends `letter` in the background, and returns the id of its job: Rails' `deliver_later`. In a transaction, it's
+/// sent only if the transaction commits.
+///
+///     let _ = vein_mail.later(Welcome { user_id: user.id })?
+pub fn later<L: Letter + std.Json>(letter: L, options: Options = Options {}) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    vein_pulse.later(delivery(letter, options), vein_pulse.Options { after: options.after, at: options.at })?
+}
+
+/// Sends many of one kind in the background, with few statements, and returns how many.
+pub fn later_all<L: Letter + std.Json>(letters: [L], options: Options = Options {}) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let all: Vec<Delivery> = []
+    for l in letters { all.push(delivery(l, options)) }
+    vein_pulse.later_all(all, vein_pulse.Options { after: options.after, at: options.at })?
+}
+
+/// Sends `letter` at once, and returns what the server said: Rails' `deliver_now`. `.None` if [[Mails.before_send]]
+/// said no. It can take seconds, so a request better uses [[later]].
+pub fn now<L: Letter + std.Json>(letter: L, options: Options = Options {}) -> Option<str> needs { Mails, Post, std.sys.Clock } fails { Undelivered, vein.Error, sql.Error } {
+    let d = delivery(letter, options)
+    send(envelope_of(d), "now ${d.letter} ${d.args} ${d.asked}")?
+}
+
+priv fn envelope_of(d: Delivery) -> Envelope { Envelope { name: d.letter.clone(), locale: d.locale.clone(), is_preview: false, args: d.args.clone() } }
+
+/// Sends the mail of one job, for an app that doesn't use [[MailJobs]]. What may work later is tried again, and what can't is kept as a failed job.
+pub fn perform(mut run: vein_pulse.Run) needs { Mails, Post, std.sys.Clock } fails { vein_pulse.Failure, sql.Error, vein.Error } {
+    let d = run.job<Delivery>()?
+    let e = envelope_of(d)
+    // The id of the job is the same each time it runs, so the mail's is too.
+    try { let _ = send(e, "job ${run.id} ${d.asked}")? } catch {
+        Undelivered.Later { why } => fail vein_pulse.again(why),
+        Undelivered.Never { why } => { Mails.refused(e, why); fail vein_pulse.Failure.Stop { why: why.clone() } },
+        // `send` has seen to those, so this is from the app's own `write`, where nothing was sent.
+        Undelivered.Partly { answer, .. } => fail vein_pulse.Failure.Stop { why: answer.clone() },
+        vein.Error.NotFound { detail } => fail vein_pulse.Failure.Discard { why: "what ${d.letter} is about is gone: $detail" },
+        x => fail x,
+    }
+}
+
+priv fn send(e: Envelope, seed: str) -> Option<str> needs { Mails, Post, std.sys.Clock } fails { Undelivered, vein.Error, sql.Error } {
+    let mail: Mail = Mails.write(e)?
+    if !Mails.before_send(e, mut mail) { return .None }
+    let whole = ready(mail, Mails.defaults(e), seed)?
+    let answer: str = try { Post.send(whole)? } catch {
+        // It's out, so trying again would send it twice.
+        Undelivered.Partly { answer, why } => { for w in why { Mails.refused(e, w) }; answer.clone() },
+        Undelivered.Later { why } => fail Undelivered.Later { why: why.clone() },
+        Undelivered.Never { why } => fail Undelivered.Never { why: why.clone() },
+    }
+    Mails.after_send(e, whole, answer)
+    .Some(answer)
+}
+
+/// The mail that `letter` makes, complete and not sent: for a test, or to store it.
+pub fn draft<L: Letter + std.Json>(letter: L, options: Options = Options {}) -> Ready needs { Mails, std.sys.Clock } fails { Undelivered, vein.Error, sql.Error } {
+    let d = delivery(letter, options)
+    let e = envelope_of(d)
+    ready(Mails.write(e)?, Mails.defaults(e), "draft ${d.asked}")?
+}
+
+/// A letter to look at, for [[Mails.samples]]: `[vein_mail.sample(Welcome { user_id: 1 })]`.
+pub fn sample<L: Letter + std.Json>(letter: L, options: Options = Options {}) -> Envelope {
+    Envelope { name: Letter.name<L>(), locale: options.locale.clone(), is_preview: true, args: std.json.encode(letter) }
+}
+
+/// Sends a mail to `to` only, and says in a header who would have got it. For a server that isn't the real one:
+///
+///     fn before_send(_e: vein_mail.Envelope, mut mail: vein_mail.Mail) -> bool {
+///         if !staging.is_empty() { vein_mail.redirect(mut mail, vein_mail.address(staging)) }
+///         true
+///     }
+pub fn redirect(mut mail: Mail, to: Address) {
+    let all: Vec<str> = []
+    for list in [mail.to.clone(), mail.cc.clone(), mail.bcc.clone()] { for a in list { all.push(a.email.clone()) } }
+    mail.headers.push(("X-Redirected-From", std.text.join(all, ", ")))
+    mail.to = [to.clone()]
+    mail.cc = []
+    mail.bcc = []
+}
+
+/// What [[Post.Memory]] kept. For tests:
+///
+///     provide { vein_mail.Post.Memory, ShopMails } {
+///         let _ = vein_mail.now(Welcome { user_id: 1 })?
+///         assert vein_mail.Outbox.sent()[0].mail.subject == "Welcome"
+///     }
+pub service Outbox {
+    /// Everything sent so far, the oldest first.
+    fn sent() -> Vec<Ready>
+    fn clear()
+}
+
+/// What was sent to `email`.
+pub fn Outbox.sent_to(email: str) -> Vec<Ready> needs { Outbox } { Outbox.sent().filter { r => r.recipients().contains(email) } }
+
+/// Sends nothing and keeps every mail for [[Outbox]].
+pub layer Post.Memory: Post, Outbox {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Ready>>> = std.sync.Shared.new_mutex<Vec<Ready>>([])
+
+    fn send(ready: Ready) -> str fails { Undelivered } {
+        std.sync.Shared.with_mutex<Vec<Ready>, ()>(all, |mut v: Vec<Ready>| { v.push(ready.clone()) })
+        "kept"
+    }
+    fn sent() -> Vec<Ready> { std.sync.Shared.with_mutex<Vec<Ready>, Vec<Ready>>(all, |mut v: Vec<Ready>| -> Vec<Ready> { v.clone() }) }
+    fn clear() { std.sync.Shared.with_mutex<Vec<Ready>, ()>(all, |mut v: Vec<Ready>| { v.clear() }) }
+}

@@ -59,6 +59,7 @@ blood lint
 vein g scaffold post title:str 'subtitle:str?' author:references
 vein g model|controller|migration ...  # see: vein help
 vein g job send_welcome user_id:int    # a background job: see docs/jobs.md in Vein's repository
+vein g mail welcome user_id:int        # a mail, with a preview and a test: see docs/mail.md there
 vein g scaffold user name:str avatar:attachment photos:attachments   # files: see docs/storage.md there
 blood run {{app}}.main -- db:rollback  # undo the last migration
 blood run {{app}}.main -- db:seed      # run App.seed, if main.blood has one
@@ -422,6 +423,86 @@ impl vein_pulse.Job for {{model}} {
 /// It can run twice when a process dies at the wrong moment, so let the second time do no harm.
 priv fn {{name}}(run: vein_pulse.Run) needs { sql.Db, std.sys.Clock } fails { vein_pulse.Failure, vein.Error, sql.Error } {
     let _job = run.job<{{model}}>()?
+}
+"##
+
+/// The layers for mail, for `vein:services` in `main.blood`.
+pub const MAIL_LAYERS: str = r##"                // MAIL_URL says how mails leave: smtp://user:password@host, resend://KEY, folder:mails and so on.
+                vein_mail.Deliver(vein_mail.from_env()), Letters(vein.env("APP_HOST", "http://localhost:3000"), vein.env("MAIL_FROM", "{{app}} <from@example.com>")),
+"##
+
+/// What sending mail adds to `PACKAGE` on SQLite. An app on PostgreSQL has all but the first.
+pub const MAIL_DEPS: str = r##"        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+"##
+
+pub const MAILS: str = r##"/// The mails: which there are, and what they have in common. `vein g mail` adds them.
+namespace {{app}}
+
+/// Hands each letter to its function. `host` is where links lead.
+pub layer Letters(host: str, from: str): vein_mail.Mails needs { sql.Db } {
+    fn write(e: vein_mail.Envelope) -> vein_mail.Mail fails { vein_mail.Undelivered, vein.Error, sql.Error } {
+        match e.name {
+            // vein:mails
+            _ => fail e.unknown(),
+        }
+    }
+
+    fn defaults(_e: vein_mail.Envelope) -> vein_mail.Defaults {
+        vein_mail.Defaults {
+            from: vein_mail.parse_address(from),
+            // The look of all mails: a logo, colours, the font, dark mode.
+            theme: vein_mail.Theme { name: "{{title}}", url: host.clone(), accent: "#b3122a", footer: [.Small("{{title}}")] },
+        }
+    }
+
+    /// What http://localhost:3000/vein/mails shows when the server runs with MAIL_PREVIEWS=true.
+    fn samples() -> Vec<vein_mail.Envelope> {
+        [
+            // vein:samples
+        ]
+    }
+}
+"##
+
+pub const MAIL: str = r##"/// The mail `{{name}}`. Send one with `vein_mail.later({{model}} { .. })?`.
+namespace {{app}}
+
+@derive(std.Json)
+pub struct {{model}} {{{fields}}}
+
+impl vein_mail.Letter for {{model}} { fn name() -> str { "{{name}}" } }
+
+priv fn {{name}}(e: vein_mail.Envelope, host: str) -> vein_mail.Mail needs { sql.Db } fails { vein_mail.Undelivered, vein.Error, sql.Error } {
+    // Load what it's about by the ids in here.
+    let _letter = e.letter<{{model}}>()?
+    vein_mail.Mail {
+        to: [vein_mail.address("to@example.com")],
+        subject: "{{title}}",
+        body: [
+            .Heading("{{title}}"),
+            .Text("Find me in mails/{{name}}.blood"),
+            .Button("Open {{app}}", host.clone()),
+        ],
+    }
+}
+"##
+
+pub const MAIL_TEST: str = r##"/// The mail `{{name}}`, tested without sending any.
+namespace {{app}}
+
+test "{{name}} is sent" {
+    provide { Fakes, sql.sqlite.MemoryWith(migrations: vein.for_sqlite(migrations())), vein_mail.Post.Memory, Letters("https://app.example", "from@example.com"), Work, vein_mail.MailJobs } {
+        let letter = std.json.decode<{{model}}>(r#"{{{sample}}}"#)?
+        assert vein_mail.later(letter)? is .Some(_)
+        assert vein_pulse.work_off()? == 1
+        let sent = vein_mail.Outbox.sent()
+        assert sent.len() == 1 && sent[0].mail.subject == "{{title}}" && sent[0].recipients() == ["to@example.com"]
+        assert sent[0].mail.text.contains("https://app.example")
+    }
 }
 "##
 

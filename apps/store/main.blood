@@ -17,7 +17,8 @@ pub layer App(admin_token: str): vein.Application needs { sql.Db, std.sys.Clock 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // AWS-LC encrypts the connection to the mail server.
+    provide { http.Client.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } {
         let path = vein.env("DATABASE_PATH", "store.db")
         let admin_token = vein.env("ADMIN_TOKEN", "")
         let cors = http.CorsConfig {
@@ -28,8 +29,10 @@ pub fn main() -> u8 {
             provide {
                 vein.Log(.{}),
                 sql.sqlite.Open(path, readers: vein.workers()),
+                vein_mail.Deliver(vein_mail.from_env()), Letters(vein.env("APP_HOST", "http://localhost:4000"), vein.env("MAIL_FROM", "Lamp store <hello@store.example>")),
                 vein.Extension.None,
-                App(admin_token), vein.Rack, NoStore, vein.Cors(move cors), vein.RequestLog,
+                Work, vein_mail.MailJobs, vein_pulse.Workers(.{ threads: vein_pulse.threads() }),
+                App(admin_token), vein.Rack, vein_mail.Previews(vein.env("MAIL_PREVIEWS", "") == "true"), NoStore, vein.Cors(move cors), vein.RequestLog,
             } {
                 vein.run(migrations(), vein.Config { port: 4000 })
             }

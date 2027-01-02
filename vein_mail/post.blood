@@ -1,0 +1,26 @@
+/// Handing mails to whoever delivers them.
+namespace vein_mail
+
+/// Sends one mail. Layers: [[Smtp]], [[Sendmail]], [[Folder]], the services on the web, and [[Post.Memory]]
+/// for tests. For another service, write a layer with this one function.
+pub service Post default Post.None {
+    /// Returns what the service calls the mail, if anything.
+    fn send(ready: Ready) -> str fails { Undelivered }
+}
+
+/// Why a mail wasn't sent. `why` is for the log, and never holds the mail or a password.
+@derive(Eq, Show)
+pub enum Undelivered {
+    /// Trying again may help: the server is away or busy, or refuses our password.
+    Later { why: str },
+    /// It won't ever work, as with an address that doesn't exist.
+    Never { why: str },
+    /// Some of the recipients got it, and the others never will: `why` has a line for each of those. `answer` is what
+    /// the server said about the mail. It counts as sent, and [[Mails.refused]] hears about the others.
+    Partly { answer: str, why: Vec<str> },
+}
+
+/// Nothing is set up to send mail, so it says so. A mail waits, and is sent once something is.
+pub layer Post.None: Post {
+    fn send(_ready: Ready) -> str fails { Undelivered } { fail Undelivered.Later { why: "no way to send mail is set up: provide vein_mail.Smtp or another layer" } }
+}

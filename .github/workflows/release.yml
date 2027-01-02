@@ -39,7 +39,7 @@ jobs:
           mkdir -p out dist
           blood build vein_cli.main -o out/vein
           test "$(out/vein version)" = "vein $version" || { echo "the tag is $version but the code says $(out/vein version)"; exit 1; }
-          for package in vein vein_pulse vein_storage; do
+          for package in vein vein_pulse vein_storage vein_mail; do
             grep -q "version: \"$version\"" $package/package.blood || { echo "$package/package.blood has another version"; exit 1; }
           done
           file out/vein

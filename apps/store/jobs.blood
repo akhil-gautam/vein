@@ -1,0 +1,11 @@
+/// The background jobs. So far there are only the mails, which `vein_mail.MailJobs` runs.
+namespace store
+
+pub layer Work: vein_pulse.Jobs {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } {
+        match run.name {
+            // vein:jobs
+            _ => fail run.unknown(),
+        }
+    }
+}

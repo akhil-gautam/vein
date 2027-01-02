@@ -43,7 +43,13 @@ A [background job](jobs.md) with its test, and a line in `jobs.blood`. The first
 
 Adds [file storage](storage.md): the package `vein_storage`, its tables, routes and jobs, and `storage.blood` with the settings. A field of type `attachment` does it too.
 
-After the first job or file, run `blood pkg lock` and `db:migrate`, as the command says.
+### `vein g mail NAME [FIELD ...]`
+
+A [mail](mail.md) in `mails/`, with a preview, a test and a line in `mails.blood`. The first one also adds the package `vein_mail`, and jobs if the app has none. `vein g mails` does only that.
+
+With more than one name, the first is the model they're about, as in Rails: `vein g mail user welcome reset_password` makes `user_welcome` and `user_reset_password`, each with a `user_id`.
+
+After the first job, mail or file, run `blood pkg lock` and `db:migrate`, as the command says.
 
 ### `vein g migration NAME ...`
 

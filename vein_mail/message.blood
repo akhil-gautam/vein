@@ -1,0 +1,426 @@
+/// A mail, and how it's written down for mail servers: RFC 5322 and MIME.
+namespace vein_mail
+
+/// A mail. An app's function returns one: `vein_mail.Mail { to: [..], subject: "..", body: [..] }`.
+pub struct Mail {
+    /// Empty for the address in the settings.
+    pub from: Option<Address> = .None,
+    pub to: Vec<Address> = [],
+    pub cc: Vec<Address> = [],
+    /// They get the mail, and nobody sees that.
+    pub bcc: Vec<Address> = [],
+    pub reply_to: Vec<Address> = [],
+    pub subject: str = "",
+    /// The line that a mailbox shows next to the subject. Without one, it shows how the mail begins.
+    pub preview: str = "",
+    /// What's in it. Vein makes the HTML from it, in the app's [[Theme]], and the plain text.
+    pub body: Vec<Part> = [],
+    /// A page of your own instead of `body`.
+    pub html: Option<html.Html> = .None,
+    /// Styles for that page, which are moved into its elements: see [[inline_css]].
+    pub css: str = "",
+    /// Plain text of your own. If it's empty, Vein makes it from the rest. A mail with nothing else is only text.
+    pub text: str = "",
+    /// Another look than that of the app's other mails.
+    pub theme: Option<Theme> = .None,
+    /// Where a reader ends the subscription: an `https://` address that does it on a `POST`, without asking again.
+    /// Mailboxes show a button for it. Gmail and Yahoo insist on it for newsletters.
+    pub unsubscribe: str = "",
+    pub attachments: Vec<Attachment> = [],
+    /// Others, such as `("X-Campaign", "spring")`.
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// A file in a mail. [[attach]] and [[inline]] make one.
+pub struct Attachment {
+    pub filename: str,
+    pub content_type: str,
+    pub bytes: Vec<u8>,
+    /// Shown inside the mail by `cid:`, and not in its list of files. Empty for an ordinary one.
+    pub cid: str = "",
+}
+
+/// What a file is, for [[attach]] and [[inline]]: `vein_mail.attach("a.bin", bytes, content_type: "audio/ogg")`.
+pub struct Kind { pub content_type: str = "" }
+
+/// A file for the reader to save. The ending says what it is, unless you do.
+pub fn attach(filename: str, move bytes: Vec<u8>, kind: Kind = Kind {}) -> Attachment {
+    Attachment { filename: filename.clone(), content_type: if kind.content_type.is_empty() { type_of_name(filename) } else { kind.content_type.clone() }, bytes }
+}
+
+/// An image that the mail itself shows. Its address is [[Attachment.url]].
+pub fn inline(filename: str, move bytes: Vec<u8>, kind: Kind = Kind {}) -> Attachment {
+    let cid = "${std.enc.hex_str(std.crypto.sha256(bytes)).clone()[0..32]}@vein"
+    Attachment { filename: filename.clone(), content_type: if kind.content_type.is_empty() { type_of_name(filename) } else { kind.content_type.clone() }, bytes, cid }
+}
+
+/// What the HTML has to name to show an [[inline]] image.
+pub fn Attachment.url(a: Attachment) -> html.Url {
+    let url: Option<html.Url> = try html.Url.from_cid(a.cid)
+    url ?? html.Url.invalid()
+}
+
+priv const TYPES: str = "pdf application/pdf png image/png jpg image/jpeg jpeg image/jpeg gif image/gif webp image/webp svg image/svg+xml txt text/plain csv text/csv html text/html ics text/calendar json application/json xml application/xml zip application/zip gz application/gzip docx application/vnd.openxmlformats-officedocument.wordprocessingml.document xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet pptx application/vnd.openxmlformats-officedocument.presentationml.presentation mp3 audio/mpeg mp4 video/mp4"
+
+priv fn type_of_name(filename: str) -> str {
+    let parts: Vec<str> = filename.lower().split(".")
+    let words: Vec<str> = TYPES.split(" ")
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        if parts.len() > 1 && words[i] == parts[parts.len() - 1] { return words[i + 1].clone() }
+        i += 2
+    }
+    "application/octet-stream"
+}
+
+/// A mail that's complete and checked, as [[Post]] gets it.
+pub struct Ready {
+    /// Stays the same when the mail is sent again, so that a mailbox can drop the second one.
+    pub id: str,
+    pub from: Address,
+    /// The mail itself. Its text is never empty if it has HTML.
+    pub mail: Mail,
+    pub date: vein.DateTime,
+    /// What signs it, if anything: see [[Dkim]].
+    priv signature: str = "",
+}
+
+/// Checks `m` and makes it complete, for handing it to [[Post.send]] without a [[Letter]]: with what `defaults`
+/// says, its HTML and its plain text. `id` tells it apart from all others. Fails if something is wrong with the
+/// mail, such as an address that can't be one.
+pub fn ready(move m: Mail, defaults: Defaults, id: str) -> Ready needs { std.sys.Clock } fails { Undelivered } {
+    let sender: Address = match m.from { .Some(a) => a.clone(), .None => defaults.from.clone() }
+    if m.reply_to.is_empty() { m.reply_to = defaults.reply_to.clone() }
+    for h in defaults.headers { if !(m.headers.any { o => o.0.lower() == h.0.lower() }) { m.headers.push(h.clone()) } }
+    m.unsubscribe = m.unsubscribe.trim()
+    if flaw(sender, m) is .Some(why) { fail Undelivered.Never { why: "this mail can't be sent: $why" } }
+    // A page of the app's own may bring its styles along. Those of ours are in place already.
+    let has_styles = match m.html { .Some(h) => h.as_str().to_owned().lower().contains("<style"), .None => false }
+    if m.html is .None && !m.body.is_empty() {
+        let theme: Theme = match m.theme { .Some(t) => t.clone(), .None => defaults.theme.clone() }
+        m.html = .Some(page(m.subject, m.preview, m.body, theme))
+        if m.text.is_empty() {
+            let end: str = parts_text(theme.footer)
+            m.text = if end.is_empty() { parts_text(m.body) } else { "${parts_text(m.body)}\n\n-- \n$end" }
+        }
+    }
+    let own: Option<html.Html> = m.html.clone()
+    if own is .Some(page) {
+        let styled = if has_styles || !m.css.is_empty() { inline_css(page, m.css) } else { page.clone() }
+        // After the styles, which may hide something.
+        if m.text.is_empty() { m.text = plain_text(styled) }
+        m.html = .Some(styled)
+    }
+    if !m.unsubscribe.is_empty() {
+        m.headers.push(("List-Unsubscribe", "<${m.unsubscribe}>"))
+        if m.unsubscribe.lower().starts_with("https://") { m.headers.push(("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")) }
+    }
+    let domain: str = (wire_address(sender.email) ?? "a@localhost").split("@")[1].clone()
+    Ready { id: "${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(id)))[0..32]}@$domain", from: sender, mail: m, date: vein.DateTime.now() }
+}
+
+/// Everyone who gets it, once each: `to`, `cc` and `bcc`.
+pub fn Ready.recipients(r: Ready) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in [r.mail.to.clone(), r.mail.cc.clone(), r.mail.bcc.clone()] {
+        for a in list {
+            let .Some(email) = wire_address(a.email) else { continue }
+            if !out.contains(email) { out.push(email) }
+        }
+    }
+    out
+}
+
+/// What's wrong with a mail, or `.None`. Nothing in it can add a header or a recipient.
+priv fn flaw(from: Address, m: Mail) -> Option<str> {
+    let sender: Vec<Address> = [from.clone()]
+    for list in [sender, m.to.clone(), m.cc.clone(), m.bcc.clone(), m.reply_to.clone()] {
+        for a in list {
+            if wire_address(a.email) is .None { return .Some("${quoted(a.email)} isn't an email address") }
+            if has_control(a.name) { return .Some("the name of ${a.email} has a line break or another control character") }
+        }
+    }
+    if m.to.is_empty() && m.cc.is_empty() && m.bcc.is_empty() { return .Some("nobody gets it: `to` is empty") }
+    if has_control(m.subject) { return .Some("the subject has a line break or another control character") }
+    if m.html is .None && m.body.is_empty() && m.text.is_empty() && m.attachments.is_empty() { return .Some("it's empty") }
+    if !m.unsubscribe.is_empty() && (safe_link(m.unsubscribe).is_empty() || has_control(m.unsubscribe) || is_one_of('>', m.unsubscribe)) { return .Some("`unsubscribe` isn't an address that a mail can link to") }
+    for h in m.headers {
+        if h.0.is_empty() || !is_token(h.0) { return .Some("${quoted(h.0)} isn't the name of a header") }
+        if has_control(h.1) { return .Some("the header ${h.0} has a line break or another control character") }
+        if OWN_HEADERS.split(" ").contains(h.0.lower()) { return .Some("${h.0} has a field of its own in `Mail`") }
+    }
+    for a in m.attachments {
+        if has_control(a.filename) || a.filename.is_empty() { return .Some("an attachment has no proper name") }
+        if has_control(a.cid) || a.cid.contains(" ") || a.cid.contains("<") || a.cid.contains(">") { return .Some("${quoted(a.cid)} can't be the id of an image") }
+        let parts: Vec<str> = a.content_type.split("/")
+        if parts.len() != 2 || !is_token(parts[0]) || !is_token(parts[1]) { return .Some("${quoted(a.content_type)} isn't a content type") }
+    }
+    .None
+}
+
+/// Those that `Mail` or Vein itself writes.
+priv const OWN_HEADERS: str = "from to cc bcc reply-to subject date message-id mime-version content-type content-transfer-encoding content-disposition content-id dkim-signature list-unsubscribe list-unsubscribe-post"
+
+/// Text in a message for the log, where a line break can't pretend to be another entry.
+priv fn quoted(text: str) -> str { "\"${text.replace("\n", "\\n").replace("\r", "\\r")}\"" }
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return true } }
+    false
+}
+
+priv fn is_token(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(is_alnum(c) || is_one_of(c, "!#$&'*+-.^_`|~")) { return false }
+    }
+    true
+}
+
+/// The whole mail as mail servers pass it on, without its `bcc`.
+pub fn Ready.source(r: Ready) -> Vec<u8> {
+    let out: str = r.signature.clone()
+    out.push(r.headers())
+    let seed = r.id.clone()
+    let inner = body_of(r.mail, seed)
+    out.push(inner.head)
+    out.push("\r\n")
+    out.push(inner.body)
+    std.bytes.of_str(out)
+}
+
+/// The headers that say who, when and what, in the order in which they're signed.
+priv fn Ready.headers(r: Ready) -> str {
+    let out: str = ""
+    push_header(mut out, "Date", mail_date(r.date))
+    push_header(mut out, "From", header_of(r.from))
+    for (name, list) in [("To", r.mail.to.clone()), ("Cc", r.mail.cc.clone()), ("Reply-To", r.mail.reply_to.clone())] {
+        if !list.is_empty() { push_header(mut out, name, std.text.join([header_of(a) for a in list], ", ")) }
+    }
+    push_header(mut out, "Message-ID", "<${r.id}>")
+    push_header(mut out, "Subject", text_header(r.mail.subject))
+    for h in r.mail.headers { push_header(mut out, h.0, text_header(h.1)) }
+    push_header(mut out, "MIME-Version", "1.0")
+    out
+}
+
+/// One part of a mail: its own headers and what's in it.
+priv struct Section { head: str, body: str }
+
+/// Text and HTML are alternatives. Images in the HTML go with it, and files next to both.
+priv fn body_of(m: Mail, seed: str) -> Section {
+    let words: Vec<Section> = []
+    if !m.text.is_empty() { words.push(text_part("plain", m.text)) }
+    if m.html is .Some(h) {
+        let page = text_part("html", h.as_str().to_owned())
+        let images: Vec<Section> = [page]
+        for a in m.attachments { if !a.cid.is_empty() { images.push(file_part(a)) } }
+        words.push(bundle("related", images, "$seed 1"))
+    }
+    let all: Vec<Section> = []
+    if !words.is_empty() { all.push(bundle("alternative", words, "$seed 2")) }
+    for a in m.attachments { if a.cid.is_empty() || m.html is .None { all.push(file_part(a)) } }
+    bundle("mixed", all, "$seed 3")
+}
+
+/// Several parts as one. A single one stays as it is.
+priv fn bundle(kind: str, parts: [Section], seed: str) -> Section {
+    if parts.len() == 1 { return Section { head: parts[0].head.clone(), body: parts[0].body.clone() } }
+    // From the id of the mail, so that it's the same when sent again. Nothing in the parts can begin with it:
+    // quoted-printable writes "=" as "=3D", and base64 has no "_".
+    let line = "=_${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(seed)))[0..32]}"
+    let body: str = ""
+    for p in parts { body.push("--$line\r\n${p.head}\r\n${p.body}\r\n") }
+    body.push("--$line--\r\n")
+    Section { head: "Content-Type: multipart/$kind;\r\n boundary=\"$line\"\r\n", body }
+}
+
+priv fn text_part(kind: str, text: str) -> Section {
+    Section { head: "Content-Type: text/$kind; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n", body: quoted_printable(text) }
+}
+
+priv fn file_part(a: Attachment) -> Section {
+    let head = "Content-Type: ${a.content_type}\r\nContent-Transfer-Encoding: base64\r\n"
+    head.push("Content-Disposition: ${if a.cid.is_empty() { "attachment" } else { "inline" }};\r\n ${file_name(a.filename)}\r\n")
+    if !a.cid.is_empty() { head.push("Content-ID: <${a.cid}>\r\n") }
+    let all = std.enc.base64_str(a.bytes, .Standard)
+    let body: str = ""
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + 76, all.len())
+        body.push("${all[at..end]}\r\n")
+        at = end
+    }
+    Section { head, body }
+}
+
+/// `filename="a.pdf"`, and for other letters also as RFC 2231 says, in pieces that fit on a line.
+priv fn file_name(name: str) -> str {
+    let plain = true
+    for i in 0..name.len() { if name.byte(i) > 126 || name.byte(i) == '"' || name.byte(i) == '\\' { plain = false } }
+    if plain && name.len() <= 60 { return "filename=\"$name\"" }
+    let pieces: Vec<str> = [""]
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let one: str = if is_alnum(c) || c == '-' || c == '.' || c == '_' { name[i..i + 1].clone() } else { "%${std.enc.hex_str_in([c], .Upper)}" }
+        if pieces[pieces.len() - 1].len() + one.len() > 50 { pieces.push("") }
+        let last = pieces.len() - 1
+        pieces[last].push(one)
+    }
+    let out: str = ""
+    for i in 0..pieces.len() {
+        if i > 0 { out.push(";\r\n ") }
+        out.push("filename*$i*=${if i == 0 { "UTF-8''" } else { "" }}${pieces[i]}")
+    }
+    out
+}
+
+/// Adds a header, folded so that lines stay under 78 characters where there's a space to fold at.
+priv fn push_header(mut out: str, name: str, value: str) {
+    let line = "$name:"
+    for word in value.split(" ") {
+        if line.len() + 1 + word.len() > 77 && line.len() > name.len() + 1 {
+            out.push("$line\r\n")
+            line = ""
+        }
+        line.push(" $word")
+    }
+    out.push("$line\r\n")
+}
+
+/// As it is if it's ASCII that fits on a line, otherwise as encoded words.
+priv fn text_header(text: str) -> str {
+    let longest: u64 = 0
+    for w in text.split(" ") { longest = std.num.max(longest, w.len()) }
+    for i in 0..text.len() { if text.byte(i) > 126 { return encoded_words(text) } }
+    if longest > 900 || text.contains("=?") || text != text.trim() || text.contains("  ") { encoded_words(text) } else { text.clone() }
+}
+
+/// RFC 2047: words of 64 characters at most, so that one fits next to the name of a header. None splits a letter.
+priv fn encoded_words(text: str) -> str {
+    let words: Vec<str> = []
+    let part: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        // The rest of a letter that takes several bytes.
+        while end < text.len() && text.byte(end) & 192 == 128 { end += 1 }
+        let letter = text[at..end]
+        at = end
+        if part.len() + letter.len() > 39 {
+            words.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+            part = ""
+        }
+        part.push(letter)
+    }
+    if !part.is_empty() { words.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=") }
+    std.text.join(words, " ")
+}
+
+/// Text as lines of at most 76 ASCII characters, with `\r\n` at the end of each.
+priv fn quoted_printable(text: str) -> str {
+    let out: str = ""
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let width: u64 = 0
+        for i in 0..raw.len() {
+            let c = raw.byte(i)
+            let last = i + 1 == raw.len()
+            let plain = c >= 33 && c <= 126 && c != '=' || (c == ' ' || c == '\t') && !last
+            let size: u64 = if plain { 1 } else { 3 }
+            // One is for the "=" that says the line goes on.
+            if width + size > (if last { 76u64 } else { 75u64 }) {
+                out.push("=\r\n")
+                width = 0
+            }
+            if plain { out.push(raw[i..i + 1]) } else { out.push("=${std.enc.hex_str_in([c], .Upper)}") }
+            width += size
+        }
+        out.push("\r\n")
+    }
+    // The text ended without a line of its own, or had one: either way one is enough.
+    if out.ends_with("\r\n\r\n") { out[0..out.len() - 2].clone() } else { out }
+}
+
+/// `Sat, 02 Jan 2027 15:04:05 +0000`.
+priv fn mail_date(t: vein.DateTime) -> str {
+    // `2027-01-02T15:04:05Z`, perhaps with a fraction.
+    let text = std.text.show(t)
+    let days = std.text.show(t.date())
+    let month: i64 = std.num.parse_i64(days[5..7]) ?? 1
+    let months: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let names: str = "ThuFriSatSunMonTueWed"
+    let m = (month.to_u64() - 1) * 3
+    // 1970 began on a Thursday.
+    let d = t.date().days.rem_floor(7).to_u64() * 3
+    "${names[d..d + 3]}, ${days[8..10]} ${months[m..m + 3]} ${days[0..4]} ${text[11..19]} +0000"
+}
+
+priv fn example() -> Ready {
+    Ready {
+        id: "1@shop.example", from: address("hello@shop.example", name: "Shop"), date: vein.DateTime { micros: 1_798_902_245_000_000 },
+        mail: Mail { to: [address("ada@example.org", name: "Ada")], bcc: [address("boss@shop.example"), address("ada@example.org")], subject: "Hi", text: "Hello Ada" },
+    }
+}
+
+priv fn text_of(r: Ready) -> str { std.text.from_utf8_lossy(r.source()) }
+
+test "a plain mail is one part, and nobody sees its bcc" {
+    let r = example()
+    assert text_of(r) == "Date: Sat, 02 Jan 2027 15:04:05 +0000\r\nFrom: Shop <hello@shop.example>\r\nTo: Ada <ada@example.org>\r\nMessage-ID: <1@shop.example>\r\nSubject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello Ada\r\n"
+    assert r.recipients() == ["ada@example.org", "boss@shop.example"]
+}
+
+test "text and HTML are alternatives, with images inside and files next to them" {
+    let r = example()
+    let logo = inline("logo.png", [1, 2, 3])
+    r.mail.html = .Some(html"<p>Hello</p><img src=\"${logo.url()}\">")
+    r.mail.attachments = [logo, attach("Rechnung für März.pdf", [4, 5, 6])]
+    let text = text_of(r)
+    let kinds: Vec<str> = [l.clone() for l in text.split("\r\n") if l.starts_with("Content-Type: ")]
+    let found: Vec<str> = [k.split(";")[0].clone() for k in kinds]
+    assert found == ["Content-Type: multipart/mixed", "Content-Type: multipart/alternative", "Content-Type: text/plain", "Content-Type: multipart/related", "Content-Type: text/html", "Content-Type: image/png", "Content-Type: application/pdf"]
+    assert text.contains("filename*0*=UTF-8''Rechnung%20f%C3%BCr%20M%C3%A4rz.pdf") && text.contains("Content-ID: <")
+    assert !text.contains("boss@shop.example")
+    // The same when it's sent again.
+    assert text == text_of(r)
+}
+
+test "no line is too long, whatever the text" {
+    let r = example()
+    let long: str = ""
+    for i in 0..400u64 { long.push(["ü", "=", "a", " ", "😀", ".", "\n", "\t"][i * 7 % 8]) }
+    r.mail.subject = "Grüße an alle, die schon lange auf diese eine Nachricht gewartet haben, und noch ein paar mehr 😀"
+    r.mail.text = long
+    r.mail.attachments = [attach("${"ß".repeat(200)}.pdf", [7u8; 1000].to_vec())]
+    for line in text_of(r).split("\r\n") {
+        assert line.len() <= 78 && !line.contains("\n") && !line.contains("\r")
+        for i in 0..line.len() { assert line.byte(i) < 128 }
+    }
+}
+
+test "nothing in a mail can add a header or a recipient" {
+    let from = address("hello@shop.example")
+    assert flaw(from, example().mail) is .None
+    let m = example().mail
+    m.subject = "Hi\r\nBcc: x@y.example"
+    assert flaw(from, m) is .Some(a) && a.contains("subject")
+    let m = example().mail
+    m.to = [address("a@b.example", name: "A\nBcc: x@y.example")]
+    assert flaw(from, m) is .Some(b) && b.contains("name")
+    let m = example().mail
+    m.headers = [("X-Note", "a\nBcc: x@y.example")]
+    assert flaw(from, m) is .Some(c) && c.contains("X-Note")
+    for name in ["Bcc", "X Note", "X:Note", "", "subject"] {
+        let m = example().mail
+        m.headers = [(name.clone(), "a")]
+        assert flaw(from, m) is .Some(_)
+    }
+    let m = example().mail
+    m.to = []
+    m.bcc = []
+    assert flaw(from, m) is .Some(d) && d.contains("nobody")
+    let m = example().mail
+    m.attachments = [attach("a.pdf", [1], content_type: "a/b\r\nX: y")]
+    assert flaw(from, m) is .Some(_)
+}

@@ -17,6 +17,7 @@ New here? Follow [Getting started](getting-started.md). Coming from Rails? Keep 
 - [Migrations](migrations.md)
 - [Column types](types.md)
 - [Background jobs](jobs.md)
+- [Mail](mail.md)
 - [Files](storage.md)
 - [Encryption and passwords](encryption.md)
 - [Several databases](databases.md)
@@ -31,6 +32,7 @@ New here? Follow [Getting started](getting-started.md). Coming from Rails? Keep 
 - [Vein for Rails developers](rails.md)
 - [ActiveRecord, section by section](activerecord.md)
 - [Active Storage, section by section](activestorage.md)
+- [Action Mailer, section by section](actionmailer.md)
 - [How Vein works](architecture.md)
 - [The whole API in one file, for AI agents](agents.md)
 

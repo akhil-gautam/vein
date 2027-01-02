@@ -8,6 +8,8 @@ pub struct Order {
     pub product_id: i64,
     pub email: str,
     pub quantity: i64,
+    /// The language of the mails about it.
+    pub locale: str,
     pub created_at: vein.DateTime,
     pub updated_at: vein.DateTime,
 }
@@ -16,22 +18,24 @@ pub fn Order.product() -> vein.BelongsTo<Order, Product> { vein.belongs_to("prod
 
 impl vein.Model for Order {
     fn blank() -> Order {
-        Order { id: 0, product_id: 0, email: "", quantity: 1, created_at: vein.DateTime { micros: 0 }, updated_at: vein.DateTime { micros: 0 } }
+        Order { id: 0, product_id: 0, email: "", quantity: 1, locale: "en", created_at: vein.DateTime { micros: 0 }, updated_at: vein.DateTime { micros: 0 } }
     }
 
     /// `product_id` comes from the path, so a body can't set it.
     fn assign(mut order: Order, mut p: vein.Params) {
         p.set("email", mut order.email)
         p.set("quantity", mut order.quantity)
+        p.set("locale", mut order.locale)
     }
 
     fn validate(order: Order, mut errors: vein.Errors) {
         errors.email("email", order.email)
+        errors.inclusion("locale", order.locale, ["en", "de"])
         errors.range("quantity", order.quantity, min: 1, max: 100)
     }
 }
 
-/// Takes the stock and records the order together: if either fails, neither happens. `sql.InTx`
+/// Takes the stock, records the order and asks for its mail together: if one fails, none happens. `sql.InTx`
 /// sends every query below it through the open transaction, `vein.save` and `vein.create` included.
 pub fn place(order: Order) -> Order needs { sql.Db, std.sys.Clock } fails { vein.Error, sql.Error } {
     sql.tx_write { mut tx =>
@@ -45,5 +49,8 @@ priv fn take_and_record(order: Order) -> Order needs { sql.Db, std.sys.Clock } f
     // would sell the last one twice when two buyers read it at the same time.
     let taken = sql"UPDATE products SET stock = stock - ${order.quantity} WHERE id = ${product.id} AND stock >= ${order.quantity}".exec()?
     if taken == 0 { fail vein.Error.Conflict { detail: "Only ${product.stock} left" } }
-    vein.create(order)?
+    let placed = vein.create(order)?
+    // Part of the transaction, so there's no mail about an order that didn't happen.
+    let _ = vein_mail.later(OrderPlaced { order_id: placed.id }, locale: placed.locale.clone())?
+    placed
 }

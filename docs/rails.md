@@ -96,7 +96,7 @@ This page has what you look up most. [ActiveRecord, section by section](activere
 | `transaction do ... end` | [`sql.tx_write` with `sql.InTx`](models.md#transactions) |
 | `before_save`, `after_create` and so on | [the same names](models.md#callbacks) |
 
-## Jobs and files
+## Jobs, mail and files
 
 | Rails | Vein |
 |---|---|
@@ -105,6 +105,8 @@ This page has what you look up most. [ActiveRecord, section by section](activere
 | `retry_on`, `discard_on` | `attempts` and `wait` in `settings`, or fail with a `vein_pulse.Failure` |
 | `config/recurring.yml` | `vein_pulse.cron("0 3 * * *", Cleanup {})` in `repeats` |
 | `bin/jobs` | `shop jobs`. The server runs jobs too |
+| `UserMailer.welcome(user).deliver_later` | [`vein_mail.later(UserWelcome { user_id: user.id })?`](mail.md). [Action Mailer, section by section](actionmailer.md) has the rest |
+| `/rails/mailers` | `/vein/mails`, with `MAIL_PREVIEWS=true` |
 | `has_one_attached :avatar` | [`vein_storage.one("avatar")`](storage.md) in `files` |
 | `user.avatar.attach(file)` | `vein_storage.attach(user, "avatar", file)?` |
 | `url_for(user.avatar)` | `vein_storage.url(user, "avatar")?` |

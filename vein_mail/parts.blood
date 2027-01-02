@@ -1,0 +1,351 @@
+/// What mails are made of. Each part knows how it looks in mail programs, Outlook included, and what it is as
+/// plain text, so that one list makes both.
+namespace vein_mail
+
+/// A piece of a mail's `body`:
+///
+///     body: [
+///         .Heading("Welcome, ${user.name}"),
+///         .Text("Your account is ready."),
+///         .Button("Open it", "https://shop.example/account"),
+///     ]
+///
+/// Text is shown as it is: a name with `<b>` in it can't change the mail.
+pub enum Part {
+    Heading(str),
+    /// A line break stays one, and an empty line begins a new paragraph.
+    Text(str),
+    /// Less important, in small letters.
+    Small(str),
+    /// Text with `**bold**`, lists, links and so on. Only for what you write yourself: a name inside it could
+    /// add a link. Put that in a [[Part.Text]], or around it [[escape_markdown]].
+    Markdown(str),
+    /// The label, and where it leads: `https:`, `http:`, `mailto:` or `tel:`.
+    Button(str, str),
+    /// Something to copy, such as a code to sign in with.
+    Code(str),
+    Image(Image),
+    /// Lines of cells: see [[Table]].
+    Table(Table),
+    /// Next to each other, and below each other on a phone.
+    Columns(Vec<Vec<Part>>),
+    /// Set apart from the rest, in a box.
+    Box(Vec<Part>),
+    Divider,
+    /// Empty space, in pixels.
+    Space(u64),
+    /// A template of your own. Its plain text is made from it.
+    Html(html.Html),
+}
+
+/// An image in a mail. Give it a `width`, because Outlook shows it in its full size otherwise, and an `alt`,
+/// because many programs show images only when asked.
+pub struct Image {
+    /// `https://..`, or what [[Attachment.url]] says.
+    pub src: str,
+    pub alt: str,
+    /// In pixels. 0 for as wide as there's room.
+    pub width: u64 = 0,
+    /// Where it leads, if anywhere.
+    pub url: str = "",
+}
+
+/// Rows of text, such as an order.
+pub struct Table {
+    /// The names of the columns. Empty for none.
+    pub head: Vec<str> = [],
+    pub rows: Vec<Vec<str>> = [],
+    /// Shown in bold under the rows.
+    pub total: Vec<str> = [],
+    /// The columns that end at the same place, as amounts should: `numbers: [1, 2]`. The first is 0.
+    pub numbers: Vec<u64> = [],
+}
+
+/// `text` for the inside of a [[Part.Markdown]], where nothing in it means anything.
+pub fn escape_markdown(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' || c == '\r' { out.push(text[from..i]); out.push(" "); from = i + 1 }
+        // Addresses become links without any sign around them, and a `:`, `@` or `.` is what makes one.
+        else if c == '@' { out.push(text[from..i]); out.push("&#64;"); from = i + 1 }
+        else if is_one_of(c, "\\`*_{}[]()<>#+-.!|~&:=\"'/") { out.push(text[from..i]); out.push("\\"); from = i }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// `url` if a mail may link to it, and empty if not. `javascript:` and its like aren't links.
+priv fn safe_link(url: str) -> str {
+    let u: str = url.trim()
+    let low: str = u.lower()
+    for i in 0..u.len() { if u.byte(i) <= 32 || u.byte(i) == 127 { return "" } }
+    for start in ["https://", "http://", "mailto:", "tel:"] { if low.starts_with(start) { return u } }
+    ""
+}
+
+priv fn safe_image(src: str) -> str {
+    let low: str = src.lower()
+    for i in 0..src.len() { if src.byte(i) <= 32 || src.byte(i) == 127 { return "" } }
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("cid:") { src.clone() } else { "" }
+}
+
+/// Text in HTML, with its line breaks.
+priv fn shown(text: str) -> str { html.escape_text(text).replace("\r\n", "\n").replace("\n", "<br>") }
+
+/// `parts` as HTML, without a layout around them: for a layout of your own.
+pub fn parts_html(parts: [Part], theme: Theme) -> html.Html { html.Html.raw_trusted(rows(parts, checked(theme))) }
+
+/// A table whose rows are the parts. Outlook knows no other way to keep a distance.
+priv fn rows(parts: [Part], t: Theme) -> str {
+    let out: str = "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\">"
+    for i in 0..parts.len() {
+        let gap: u64 = if i + 1 == parts.len() { 0 } else { match parts[i] { .Heading(_) => 12, .Space(_) => 0, _ => 20 } }
+        out.push("<tr><td align=\"${start_of(t)}\" style=\"padding:0 0 ${gap}px\">${part_html(parts[i], t)}</td></tr>")
+    }
+    "$out</table>"
+}
+
+priv fn start_of(t: Theme) -> str { if is_rtl(t) { "right" } else { "left" } }
+priv fn end_of(t: Theme) -> str { if is_rtl(t) { "left" } else { "right" } }
+
+/// The styles of text: Outlook takes them only from the element itself.
+priv fn letters(t: Theme, size: u64, line: u64, colour: str) -> str { "margin:0;font-family:${t.font};font-size:${size}px;line-height:${line}px;color:$colour" }
+
+priv fn part_html(part: Part, t: Theme) -> str {
+    match part {
+        .Heading(s) => "<h1 class=\"v-text\" style=\"${letters(t, 22, 30, t.text)};font-weight:700\">${shown(s)}</h1>",
+        .Text(s) => paragraphs(s, "v-text", letters(t, 16, 25, t.text)),
+        .Small(s) => paragraphs(s, "v-muted", letters(t, 13, 20, t.muted)),
+        .Markdown(s) => markdown(s, t),
+        .Button(label, url) => button(label, url, t),
+        .Code(s) => "<div class=\"v-box v-text\" style=\"${letters(t, 26, 36, t.text)};font-family:Menlo,Consolas,'Courier New',monospace;letter-spacing:4px;font-weight:700;text-align:center;background-color:${t.background};border-radius:${t.radius}px;padding:14px 12px\">${shown(s)}</div>",
+        .Image(i) => image(i, t),
+        .Table(x) => table(x, t),
+        .Columns(all) => columns(all, t),
+        .Box(parts) => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\"><tr><td class=\"v-box\" bgcolor=\"${t.background}\" style=\"background-color:${t.background};border-radius:${t.radius}px;padding:18px 20px\">${rows(parts, t)}</td></tr></table>",
+        .Divider => "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"v-line\" style=\"border-top:1px solid ${t.border};font-size:0;line-height:0\">&nbsp;</td></tr></table>",
+        .Space(n) => "<div style=\"height:${n}px;line-height:${n}px;font-size:1px\">&nbsp;</div>",
+        .Html(h) => h.as_str().to_owned(),
+    }
+}
+
+priv fn paragraphs(text: str, class: str, style: str) -> str {
+    let out: str = ""
+    for p in text.replace("\r\n", "\n").split("\n\n") {
+        if p.trim().is_empty() { continue }
+        out.push("<p class=\"$class\" style=\"$style${if out.is_empty() { "" } else { ";padding-top:14px" }}\">${shown(p.trim())}</p>")
+    }
+    out
+}
+
+/// A table again, because Outlook ignores the padding of a link. The whole of it can be pressed elsewhere.
+priv fn button(label: str, url: str, t: Theme) -> str {
+    let to: str = safe_link(url)
+    if to.is_empty() { return paragraphs(label, "v-text", letters(t, 16, 25, t.text)) }
+    "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:separate\"><tr><td class=\"v-button\" align=\"center\" bgcolor=\"${t.accent}\" style=\"background-color:${t.accent};border-radius:${t.radius}px;mso-padding-alt:13px 26px\"><a href=\"${html.escape_attr(to)}\" target=\"_blank\" style=\"display:inline-block;padding:13px 26px;font-family:${t.font};font-size:16px;line-height:20px;font-weight:600;color:${t.on_accent};text-decoration:none;border-radius:${t.radius}px\">${shown(label)}</a></td></tr></table>"
+}
+
+priv fn image(i: Image, t: Theme) -> str {
+    let src: str = safe_image(i.src)
+    if src.is_empty() { return paragraphs(i.alt, "v-text", letters(t, 16, 25, t.text)) }
+    let most = t.width - 64
+    let width = if i.width == 0 || i.width > most { most } else { i.width }
+    let whole = "<img src=\"${html.escape_attr(src)}\" alt=\"${html.escape_attr(i.alt)}\" width=\"$width\" border=\"0\" style=\"display:block;width:100%;max-width:${width}px;height:auto;border:0;font-family:${t.font};font-size:14px;color:${t.muted}\">"
+    let to: str = safe_link(i.url)
+    if to.is_empty() { whole } else { "<a href=\"${html.escape_attr(to)}\" target=\"_blank\">$whole</a>" }
+}
+
+priv fn table(x: Table, t: Theme) -> str {
+    let out: str = "<table class=\"v-table\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:collapse\">"
+    if !x.head.is_empty() { out.push("<tr>${cells(x.head, x, t, "th")}</tr>") }
+    for row in x.rows { out.push("<tr>${cells(row, x, t, "td")}</tr>") }
+    if !x.total.is_empty() { out.push("<tr>${cells(x.total, x, t, "total")}</tr>") }
+    "$out</table>"
+}
+
+priv fn cells(row: [str], x: Table, t: Theme, kind: str) -> str {
+    let out: str = ""
+    for i in 0..row.len() {
+        let side = if x.numbers.contains(i) { end_of(t) } else { start_of(t) }
+        // No space at the outer edges, so that the table is in line with the text.
+        let (before, after): (u64, u64) = (if i == 0 { 0 } else { 8 }, if i + 1 == row.len() { 0 } else { 8 })
+        let (left, right) = if is_rtl(t) { (after, before) } else { (before, after) }
+        let looks = if kind == "th" { "${letters(t, 13, 18, t.muted)};font-weight:600" } else { "${letters(t, 15, 22, t.text)};font-weight:${if kind == "total" { "700" } else { "400" }}" }
+        let line = if kind == "total" { "" } else { ";border-bottom:1px solid ${t.border}" }
+        let tag = if kind == "th" { "th" } else { "td" }
+        // An amount stays next to its currency, on a narrow phone too.
+        let whole = if kind != "th" && x.numbers.contains(i) { ";white-space:nowrap" } else { "" }
+        out.push("<$tag class=\"${if kind == "th" { "v-muted" } else { "v-text" }} v-line\" align=\"$side\" valign=\"top\" style=\"$looks;text-align:$side;padding:10px ${right}px 10px ${left}px$line$whole\">${shown(row[i])}</$tag>")
+    }
+    out
+}
+
+priv fn columns(all: [Vec<Part>], t: Theme) -> str {
+    if all.is_empty() { return "" }
+    let out: str = "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>"
+    let share = 100 / all.len()
+    for i in 0..all.len() {
+        let (before, after): (u64, u64) = (if i == 0 { 0 } else { 10 }, if i + 1 == all.len() { 0 } else { 10 })
+        let (left, right) = if is_rtl(t) { (after, before) } else { (before, after) }
+        out.push("<td class=\"v-column${if i + 1 == all.len() { " v-last" } else { "" }}\" width=\"$share%\" valign=\"top\" style=\"padding:0 ${right}px 0 ${left}px\">${rows(all[i], t)}</td>")
+    }
+    "$out</tr></table>"
+}
+
+/// Not in GitHub's flavour, which makes a link of an email address even if it's escaped.
+priv fn from_markdown(source: str) -> str { md.to_html_with(source, md.Options { flavor: .Document, unsafe_html: false, heading_ids: false }) }
+
+/// Markdown's own HTML, with a style in each element.
+priv fn markdown(source: str, t: Theme) -> str {
+    let made: str = from_markdown(source)
+    let side = start_of(t)
+    let plain = letters(t, 16, 25, t.text)
+    let css: str = ""
+    css.push("p { $plain; margin: 0 0 14px } li { $plain; margin: 0 0 6px } ul, ol { margin: 0 0 14px; padding-$side: 24px } ")
+    css.push("h1 { ${letters(t, 22, 30, t.text)}; font-weight: 700; margin: 0 0 12px } h2 { ${letters(t, 19, 26, t.text)}; font-weight: 700; margin: 8px 0 10px } h3, h4, h5, h6 { ${letters(t, 16, 24, t.text)}; font-weight: 700; margin: 8px 0 8px } ")
+    css.push("a { color: ${t.accent}; text-decoration: underline } img { max-width: 100%; height: auto; border: 0 } ")
+    css.push("blockquote { margin: 0 0 14px; padding: 0 14px; border-$side: 3px solid ${t.border} } hr { border: 0; border-top: 1px solid ${t.border}; margin: 6px 0 20px } ")
+    css.push("code { font-family: Menlo, Consolas, 'Courier New', monospace; font-size: 14px } pre { ${letters(t, 14, 21, t.text)}; background-color: ${t.background}; border-radius: ${t.radius}px; padding: 12px 14px; margin: 0 0 14px; white-space: pre-wrap } ")
+    css.push("table { border-collapse: collapse; width: 100%; margin: 0 0 14px } th, td { ${letters(t, 15, 22, t.text)}; text-align: $side; padding: 8px; border-bottom: 1px solid ${t.border} }")
+    let styled: str = inline_styles(made, css).page
+    // The classes change the colours on a dark device.
+    "<div class=\"v-markdown\">$styled</div>"
+}
+
+/// `parts` as plain text.
+priv fn parts_text(parts: [Part]) -> str {
+    let out: str = ""
+    for p in parts {
+        let one: str = match p {
+            .Heading(s) => s.trim(),
+            .Text(s) => s.trim(),
+            .Small(s) => s.trim(),
+            .Markdown(s) => plain_text(html.Html.raw_trusted(from_markdown(s))),
+            .Button(label, url) => if safe_link(url).is_empty() { label.clone() } else { "$label: ${url.trim()}" },
+            .Code(s) => s.clone(),
+            .Image(i) => i.alt.clone(),
+            .Table(x) => table_text(x),
+            .Columns(all) => std.text.join([parts_text(c) for c in all], "\n\n"),
+            .Box(inner) => parts_text(inner),
+            .Divider => "---",
+            .Space(_) => "",
+            .Html(h) => plain_text(h),
+        }
+        if one.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(one)
+    }
+    out
+}
+
+/// Cells under each other.
+priv fn table_text(x: Table) -> str {
+    let all: Vec<Vec<str>> = []
+    if !x.head.is_empty() { all.push(x.head.clone()) }
+    for row in x.rows { all.push([c.replace("\n", " ") for c in row]) }
+    if !x.total.is_empty() { all.push(x.total.clone()) }
+    let widths: Vec<u64> = []
+    for row in all { for i in 0..row.len() {
+        if i == widths.len() { widths.push(0) }
+        widths[i] = std.num.max(widths[i], row[i].char_count())
+    } }
+    let lines: Vec<str> = []
+    for row in all {
+        let line: str = ""
+        for i in 0..row.len() {
+            let gap = " ".repeat(widths[i] - row[i].char_count())
+            if i > 0 { line.push("  ") }
+            line.push(if x.numbers.contains(i) { "$gap${row[i]}" } else { "${row[i]}$gap" })
+        }
+        trim_end(mut line)
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// A whole mail: the theme's head, `parts` on their card, and the footer. `preview` is the line that a mailbox
+/// shows next to the subject.
+pub fn page(subject: str, preview: str, parts: [Part], theme: Theme) -> html.Html {
+    let t: Theme = checked(theme)
+    let head: str = ""
+    let home: str = safe_link(t.url)
+    if !safe_image(t.logo).is_empty() { head = image(Image { src: t.logo.clone(), alt: t.name.clone(), width: t.logo_width, url: home.clone() }, t) }
+    else if !t.name.is_empty() {
+        let name = "<span class=\"v-text\" style=\"${letters(t, 18, 26, t.text)};font-weight:700\">${shown(t.name)}</span>"
+        head = if home.is_empty() { name } else { "<a href=\"${html.escape_attr(home)}\" target=\"_blank\" style=\"text-decoration:none\">$name</a>" }
+    }
+    let out: str = "<!DOCTYPE html>\n<html lang=\"${html.escape_attr(t.locale)}\" dir=\"${if is_rtl(t) { "rtl" } else { "ltr" }}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"format-detection\" content=\"telephone=no, date=no, address=no, email=no\">\n"
+    if t.dark is .Some(_) { out.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"supported-color-schemes\" content=\"light dark\">\n") }
+    out.push("<title>${html.escape_text(subject)}</title>\n<!--[if mso]><xml><o:OfficeDocumentSettings xmlns:o=\"urn:schemas-microsoft-com:office:office\"><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->\n<style>\n${sheet(t)}</style>\n</head>\n")
+    out.push("<body class=\"v-page\" bgcolor=\"${t.background}\" style=\"margin:0;padding:0;width:100%;background-color:${t.background};-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%\">\n")
+    if !preview.is_empty() {
+        // The signs after it keep mailboxes from going on with the first lines of the mail.
+        out.push("<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:${t.background}\">${html.escape_text(preview)}${"&#847;&zwnj;&nbsp;".repeat(60)}</div>\n")
+    }
+    out.push("<table role=\"presentation\" class=\"v-page\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"${t.background}\" style=\"background-color:${t.background}\"><tr><td align=\"center\" style=\"padding:28px 12px\">\n")
+    out.push("<!--[if mso]><table role=\"presentation\" width=\"${t.width}\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td><![endif]-->\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:${t.width}px;border-collapse:separate\">\n")
+    if !head.is_empty() { out.push("<tr><td align=\"${start_of(t)}\" style=\"padding:0 8px 18px\">$head</td></tr>\n") }
+    out.push("<tr><td class=\"v-card\" bgcolor=\"${t.card}\" style=\"background-color:${t.card};border:1px solid ${t.border};border-radius:${t.radius}px;padding:32px\">${rows(parts, t)}</td></tr>\n")
+    if !t.footer.is_empty() { out.push("<tr><td class=\"v-footer\" style=\"padding:20px 8px 0\">${rows(t.footer, t)}</td></tr>\n") }
+    out.push("</table>\n<!--[if mso]></td></tr></table><![endif]-->\n</td></tr></table>\n</body>\n</html>\n")
+    html.Html.raw_trusted(out)
+}
+
+/// What can't stand in an element: other widths and dark devices.
+priv fn sheet(t: Theme) -> str {
+    let out = "@media (max-width: 480px) {\n  .v-card { padding: 22px 18px !important }\n  .v-column { display: block !important; width: 100% !important; box-sizing: border-box !important; padding: 0 0 20px 0 !important }\n  .v-last { padding-bottom: 0 !important }\n}\n"
+    if t.dark is .Some(d) {
+        out.push("@media (prefers-color-scheme: dark) {\n  .v-page, .v-box { background-color: ${d.background} !important }\n  .v-card { background-color: ${d.card} !important; border-color: ${d.border} !important }\n  .v-text, .v-markdown p, .v-markdown li, .v-markdown h1, .v-markdown h2, .v-markdown h3, .v-markdown h4, .v-markdown h5, .v-markdown h6, .v-markdown td, .v-markdown th { color: ${d.text} !important }\n  .v-muted { color: ${d.muted} !important }\n  .v-line { border-color: ${d.border} !important }\n  .v-markdown a { color: ${d.accent} !important }\n  .v-markdown pre { background-color: ${d.background} !important; color: ${d.text} !important }\n}\n")
+    }
+    out
+}
+
+test "one list makes the HTML and the plain text" {
+    let parts: Vec<Part> = [
+        .Heading("Hi <b>Ada</b>"), .Text("One\ntwo\n\nThree & four"), .Button("Open it", "https://shop.example/?a=1&b=2"), .Code("493 021"),
+        .Table(Table { head: ["Item", "Price"], rows: [["Tea", "€ 3.00"], ["Oat milk", "€ 12.50"]], total: ["Total", "€ 15.50"], numbers: [1] }),
+        .Columns([[.Text("Left")], [.Text("Right")]]), .Box([.Small("Keep this.")]), .Divider, .Space(20),
+        .Image(Image { src: "https://a.example/cat.png", alt: "A cat", width: 200 }), .Markdown("Some **bold** and [a link](https://b.example)"), .Html(html"<i>${"<raw>"}</i>"),
+    ]
+    assert parts_text(parts) == "Hi <b>Ada</b>\n\nOne\ntwo\n\nThree & four\n\nOpen it: https://shop.example/?a=1&b=2\n\n493 021\n\nItem        Price\nTea        € 3.00\nOat milk  € 12.50\nTotal     € 15.50\n\nLeft\n\nRight\n\nKeep this.\n\n---\n\nA cat\n\nSome bold and a link (https://b.example)\n\n<raw>"
+    let page: str = parts_html(parts, Theme {}).as_str().to_owned()
+    assert page.contains("Hi &lt;b&gt;Ada&lt;/b&gt;</h1>") && page.contains("One<br>two</p>") && page.contains("href=\"https://shop.example/?a=1&amp;b=2\"")
+    assert page.contains("width=\"200\"") && page.contains("&lt;raw&gt;") && page.contains(">a link</a>") && page.contains("<strong>bold</strong>")
+}
+
+test "nothing from a stranger becomes a link, a tag or a style" {
+    for url in ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "//evil.example", "https://a.example/ x", "https://a.example\nx", ""] {
+        assert !parts_html([.Button("Go", url.clone())], Theme {}).as_str().contains("<a ") && parts_text([.Button("Go", url.clone())]) == "Go"
+    }
+    let t = Theme { name: "<i>", url: "javascript:x", logo: "data:x", accent: "red;}", locale: "\"><script>", footer: [.Small("</style><script>")] }
+    let whole: str = page("</title><script>", "<script>", [.Text("<script>"), .Markdown("<script>x</script> [x](javascript:alert(1))")], t).as_str().to_owned()
+    assert !whole.contains("<script")
+    assert !whole.contains("href=\"javascript:") && !whole.contains("red;}")
+    let name = "[x](https://evil.example) https://evil.example www.evil.example <b> **a** a@evil.example"
+    let made = from_markdown("Hi ${escape_markdown(name)}!")
+    assert !made.contains("<a ") && !made.contains("<b>") && !made.contains("<strong>") && plain_text(html.Html.raw_trusted(made)) == "Hi $name!"
+}
+
+test "a page has what mail programs need" {
+    let whole: str = page("Hi", "Look", [.Heading("Hi")], Theme { name: "Shop", url: "https://shop.example", locale: "ar", footer: [.Small("Shop, Berlin")] }).as_str().to_owned()
+    assert whole.contains("dir=\"rtl\"") && whole.contains("align=\"right\"") && whole.contains("prefers-color-scheme: dark") && whole.contains("Shop, Berlin") && whole.contains("<!--[if mso]>")
+    assert !page("Hi", "", [], Theme { dark: .None }).as_str().contains("color-scheme")
+    // Gmail cuts a mail off at 102 KB.
+    assert whole.len() < 8000
+}
+
+test "Markdown has lists, tables and links" {
+    let made: str = from_markdown("# One\n\n- a\n- ~~b~~\n\n| x | y |\n|---|--:|\n| 1 | 2 |\n\n[c](https://c.example) and <d@d.example>")
+    for part in ["<h1>One</h1>", "<li>a</li>", "<del>b</del>", "<td>1</td>", "href=\"https://c.example\"", "href=\"mailto:d@d.example\""] { assert made.contains(part) || part == made }
+    let whole: str = parts_html([.Markdown("| x | y |\n|---|--:|\n| 1 | 2 |")], Theme {}).as_str().to_owned()
+    assert whole.contains("text-align: right") && whole.contains("border-bottom: 1px solid #e1e4e8")
+}
+
+test "on a dark device, every colour of a text has a dark one" {
+    let whole: str = page("x", "", [.Markdown("# a\n\n#### b\n\n###### c\n\n> d\n\n`e`")], Theme {}).as_str().to_owned()
+    let dark: str = whole.split("prefers-color-scheme: dark")[1].clone()
+    for n in 1u64..7 { assert dark.contains(".v-markdown h$n") }
+    assert !(page("x", "", [.Text("a")], Theme { dark: .None }).as_str().to_owned().contains("prefers-color-scheme: dark"))
+}

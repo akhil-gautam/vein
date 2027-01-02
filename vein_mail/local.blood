@@ -1,0 +1,162 @@
+/// Mail that stays on this machine, or leaves it through its own mail program.
+namespace vein_mail
+
+/// Writes every mail into `folder` as a file, which mail programs open: for development. Nobody gets one.
+pub layer Folder(folder: str): Post needs { std.sys.Fs, std.sys.Clock } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_folder(folder, ready)? }
+}
+
+priv fn to_folder(folder: str, r: Ready) -> str needs { std.sys.Fs, std.sys.Clock } fails { Undelivered } {
+    // In the order they were sent.
+    let path = "$folder/${vein.DateTime.now().micros}-${r.id[0..8]}.eml"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(path, r.source())?
+    } catch { e => fail not_now("can't write $path: ${std.text.show(e.kind)}") }
+    path
+}
+
+/// Hands every mail to `program`, such as `/usr/sbin/sendmail`, as Rails' `:sendmail` does. Postfix, Exim and others
+/// have one that answers to this name.
+pub layer Sendmail(program: str): Post needs { std.sys.Process } {
+    fn send(ready: Ready) -> str fails { Undelivered } { to_sendmail(program, ready)? }
+}
+
+priv fn to_sendmail(program: str, r: Ready) -> str needs { std.sys.Process } fails { Undelivered } {
+    let command = std.sys.command(program)
+    // `-i`: a line with only a dot doesn't end the mail. After `--`, nothing is an option.
+    let args: Vec<str> = ["-i", "-f", wire_address(r.from.email) ?? "", "--"]
+    for to in r.recipients() { args.push(to.clone()) }
+    command.args = args
+    command.timeout_ns = 60_000_000_000
+    let cut = false
+    let out = try {
+        let child = std.sys.spawn_stdin(command)?
+        let wrote: Option<std.sys.IoError> = try { child.write_all(r.source())?; .None } catch { e => .Some(e) }
+        // One that refuses the mail may not read all of it. Then its exit code says why.
+        if wrote is .Some(e) && !(e.kind is .BrokenPipe) { child.abort(); fail e.clone() }
+        cut = wrote is .Some(_)
+        child.close()?
+    } catch { e => fail not_now("$program: ${std.text.show(e.kind)}") }
+    let code: i64 = if out.status is .Code { code } { code.to_i64() } else { -1 }
+    if code == 0 && !cut { return "" }
+    let why = "$program failed with $code: ${std.text.from_utf8_lossy(out.stderr).trim()}"
+    // From sysexits.h: 65 for bad input, 67 for a user and 68 for a host that doesn't exist.
+    if code == 65 || code == 67 || code == 68 { fail Undelivered.Never { why } }
+    fail not_now(why)
+}
+
+/// How mails leave the app, as one setting says it: see [[way]].
+pub enum Way {
+    Smtp(Server),
+    Ses(SesAccess),
+    Resend(Api),
+    SendGrid(Api),
+    Postmark(Api),
+    Sendmail(str),
+    Folder(str),
+    /// Mails wait until there's another.
+    Nothing,
+}
+
+/// Reads a way to send mail, such as an environment variable holds it:
+///
+/// | Setting | Sends with |
+/// |---|---|
+/// | `smtp://user:password@smtp.example.com:587` | a mail server, and TLS from `STARTTLS` on |
+/// | `smtps://user:password@smtp.example.com:465` | a mail server, with TLS from the start |
+/// | `smtp+plain://localhost:1025` | a mail server without encryption, such as Mailpit in development |
+/// | `mailgun://user:password@us` or `@eu` | Mailgun |
+/// | `ses://eu-west-1` | Amazon SES, with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` |
+/// | `resend://KEY` | Resend |
+/// | `sendgrid://KEY`, `sendgrid+eu://KEY` | SendGrid |
+/// | `postmark://TOKEN` | Postmark |
+/// | `sendmail:/usr/sbin/sendmail` | a program of this machine |
+/// | `folder:tmp/mails` | nobody: it writes files |
+/// | `none:` | nobody: mails wait |
+///
+/// Write `%40` for an `@` in a user or password, and the like for other signs. `.None` if it's none of these.
+pub fn way(setting: str) -> Option<Way> needs { std.sys.Env } {
+    if setting.starts_with("smtp") { return match server(setting) { .Some(s) => .Some(.Smtp(s.clone())), .None => .None } }
+    if setting == "none:" { return .Some(.Nothing) }
+    let colon: Option<u64> = try setting.find(":")
+    let .Some(at) = colon else { return .None }
+    let kind: str = setting[0..at].clone()
+    let rest: str = setting[at + 1..setting.len()].clone()
+    if kind == "folder" { return if rest.is_empty() { .None } else { .Some(.Folder(rest)) } }
+    if kind == "sendmail" { return .Some(.Sendmail(if rest.is_empty() { "/usr/sbin/sendmail" } else { rest })) }
+    if !rest.starts_with("//") || rest.len() == 2 { return .None }
+    let value: str = rest[2..rest.len()].clone()
+    match kind {
+        "mailgun" => {
+            let whole: Option<Server> = server("smtp://$value.example")
+            let .Some(s) = whole else { return .None }
+            if s.user.is_empty() || (s.host != "us.example" && s.host != "eu.example") { return .None }
+            .Some(.Smtp(mailgun(s.user, s.password, s.host == "eu.example")))
+        },
+        "ses" => .Some(.Ses(SesAccess {
+            access_key_id: vein.env("AWS_ACCESS_KEY_ID", ""), secret_access_key: vein.env("AWS_SECRET_ACCESS_KEY", ""),
+            session_token: vein.env("AWS_SESSION_TOKEN", ""), region_name: value, endpoint: vein.env("AWS_ENDPOINT_URL_SESV2", ""),
+        })),
+        "resend" => .Some(.Resend(Api { key: value })),
+        "sendgrid" => .Some(.SendGrid(Api { key: value })),
+        "sendgrid+eu" => .Some(.SendGrid(Api { key: value, endpoint: "https://api.eu.sendgrid.com" })),
+        "postmark" => .Some(.Postmark(Api { key: value })),
+        _ => .None,
+    }
+}
+
+/// The [[way]] in the environment variable `MAIL_URL`. Without one that's understood, it says so once, and mails wait
+/// as jobs until there is one: none is lost.
+pub fn from_env() -> Way needs { std.sys.Env, std.sys.Stdio } {
+    let setting = vein.env("MAIL_URL", "none:")
+    let found: Option<Way> = way(setting)
+    match found {
+        .Some(w) => w.clone(),
+        .None => {
+            // Without the setting itself, which may have a password in it.
+            std.sys.Stdio.eprintln("error: MAIL_URL isn't a way to send mail, such as smtp://user:password@host or folder:mails. Mails wait until it is.")
+            .Nothing
+        },
+    }
+}
+
+/// Sends as `way` says. An app that only ever uses one of them is smaller with that one's own layer.
+pub layer Deliver(move way: Way): Post needs { http.Client, http.Tls, http.HostLookup, crypto.Crypto, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+    defer hang_up(move lines)
+
+    fn send(ready: Ready) -> str fails { Undelivered } {
+        match way {
+            .Smtp(server) => to_server(lines, server, ready)?,
+            .Ses(access) => to_ses(access, ready)?,
+            .Resend(api) => to_resend(api, ready)?,
+            .SendGrid(api) => to_sendgrid(api, ready)?,
+            .Postmark(api) => to_postmark(api, ready)?,
+            .Sendmail(program) => to_sendmail(program, ready)?,
+            .Folder(folder) => to_folder(folder, ready)?,
+            .Nothing => fail not_now("MAIL_URL isn't set, so mails wait. To write them to a folder: MAIL_URL=folder:mails"),
+        }
+    }
+}
+
+test "one setting says how mails leave" {
+    provide { std.sys.Env.Empty } {
+        assert way("smtp://u:p@h") is .Some(.Smtp(a)) && a.host == "h" && a.security == .StartTls
+        assert way("mailgun://post%40mg.example:p@eu") is .Some(.Smtp(b)) && b.host == "smtp.eu.mailgun.org" && b.user == "post@mg.example" && b.port == 587
+        assert way("resend://re_1") is .Some(.Resend(c)) && c.key == "re_1"
+        assert way("sendgrid+eu://SG.a_b") is .Some(.SendGrid(d)) && d.endpoint == "https://api.eu.sendgrid.com"
+        assert way("ses://eu-west-1") is .Some(.Ses(e)) && e.region_name == "eu-west-1"
+        assert way("folder:tmp/mails") is .Some(.Folder(f)) && f == "tmp/mails"
+        assert way("sendmail:") is .Some(.Sendmail(g)) && g == "/usr/sbin/sendmail"
+        assert way("none:") is .Some(.Nothing)
+        for bad in ["", "smtp:", "resend:", "resend://", "mailgun://a:b@mars", "mailgun://eu", "pigeon://x", "folder:"] { assert way(bad) is .None }
+    }
+}
+
+test "a folder keeps mails as files" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Folder("/mails") } {
+        let path: str = Post.send(example())?
+        assert path.starts_with("/mails/") && std.text.from_utf8_lossy(std.sys.Fs.read(path)?).contains("Hello Ada")
+    }
+}

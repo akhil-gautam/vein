@@ -5,3 +5,6 @@
 *.db-shm
 /storage/
 /apps/*/storage/
+/mails/*.eml
+/apps/*/mails/*.eml
+__pycache__/

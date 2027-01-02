@@ -2,6 +2,20 @@
 
 Vein follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version may break your code.
 
+## 0.4.0 - unreleased
+
+Mail: what Action Mailer does in Rails, and how mails look.
+
+- **Capillary:** [mail](docs/mail.md) sent by jobs, so a mail goes out only if its transaction commits. With retries, languages, files, previews at `/vein/mails`, and hooks before and after. `vein g mail` adds it. [Action Mailer, section by section](docs/actionmailer.md) lists what's there and what's missing.
+- **Looks:** headings, buttons, tables, columns and more that hold up in mail programs, with one theme for all mails and dark mode. Or write your own HTML and CSS, which moves into the elements. The plain text is made by itself.
+- **Sending:** SMTP, Amazon SES, Resend, SendGrid, Postmark, Mailgun, `sendmail`, or a folder in development. `MAIL_URL` says which.
+- **`vein.Catalog.text`:** any text in the reader's language, not only messages of validations.
+- **Example:** [`apps/store`](apps/store) sends order mails in two languages.
+
+### Upgrading
+
+In `package.blood`, change the tag to `v0.4.0`. Run `blood pkg lock`.
+
 ## 0.3.0 - 2027-01-02
 
 Background jobs, and files: what Active Job with Solid Queue and Active Storage do in Rails.

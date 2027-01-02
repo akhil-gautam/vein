@@ -1,0 +1,211 @@
+namespace vein_mail
+
+@derive(std.Json)
+struct Welcome { user: str, times: i64 = 1 }
+
+impl Letter for Welcome {
+    fn name() -> str { "welcome" }
+    fn settings(w: Welcome) -> Settings { Settings { priority: if w.user == "vip@example.org" { -5 } else { 0 } } }
+}
+
+@derive(std.Json)
+struct Odd { kind: str }
+
+impl Letter for Odd { fn name() -> str { "odd" } }
+
+fn write_welcome(w: Welcome, e: Envelope) -> Mail {
+    Mail {
+        to: [address(w.user)], subject: if e.locale == "de" { "Willkommen" } else { "Welcome" },
+        body: [.Heading("Hi ${w.user}"), .Button("Open", "https://shop.example/${w.times}")],
+    }
+}
+
+/// What the hooks saw.
+service Seen {
+    fn add(what: str)
+    fn all() -> Vec<str>
+}
+
+layer Notes: Seen {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn add(what: str) { std.sync.Shared.with_mutex<Vec<str>, ()>(notes, |mut v: Vec<str>| { v.push(what.clone()) }) }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(notes, |mut v: Vec<str>| -> Vec<str> { v.clone() }) }
+}
+
+layer ShopMails(staging: str): Mails needs { Seen } {
+    fn write(e: Envelope) -> Mail fails { Undelivered, vein.Error, sql.Error } {
+        match e.name {
+            "welcome" => write_welcome(e.letter<Welcome>()?, e),
+            "odd" => match e.letter<Odd>()?.kind {
+                "gone" => fail vein.Error.NotFound { detail: "no user 7" },
+                "silent" => Mail { to: [address("silent@example.org")], text: "x" },
+                _ => Mail { to: [address("no address")], text: "x" },
+            },
+            _ => fail e.unknown(),
+        }
+    }
+    fn defaults(_e: Envelope) -> Defaults {
+        Defaults { from: address("shop@shop.example", name: "Shop"), reply_to: [address("help@shop.example")], headers: [("X-App", "shop")], theme: Theme { footer: [.Small("Shop, Berlin")] } }
+    }
+    fn before_send(_e: Envelope, mut mail: Mail) -> bool {
+        if !staging.is_empty() { redirect(mut mail, address(staging)) }
+        mail.to[0].email != "silent@example.org"
+    }
+    fn after_send(e: Envelope, sent: Ready, answer: str) { Seen.add("${e.name} to ${std.text.join(sent.recipients(), ",")}: $answer") }
+    fn refused(e: Envelope, why: str) { Seen.add("${e.name} refused: $why") }
+}
+
+/// The app's own jobs, which mails leave alone.
+layer Others: vein_pulse.Jobs needs { Seen } {
+    fn perform(mut run: vein_pulse.Run) fails { vein_pulse.Failure, vein.Error, sql.Error } { Seen.add("job ${run.name}") }
+    fn repeats() -> Vec<vein_pulse.Repeat> { [vein_pulse.every(60, Other {})] }
+}
+
+@derive(std.Json, Copy)
+struct Other {}
+
+impl vein_pulse.Job for Other { fn name() -> str { "other" } }
+
+/// A server that's away the first time.
+layer Shaky: Post needs { Post, Outbox } {
+    fn send(ready: Ready) -> str fails { Undelivered } {
+        let _ = Post.send(ready)?
+        if Outbox.sent().len() == 1 { fail Undelivered.Later { why: "away" } }
+        "250"
+    }
+}
+
+test "a letter becomes a whole mail, now" {
+    provide { std.sys.Clock.Test, Post.Memory, Notes, ShopMails("") } {
+        assert now(Welcome { user: "ada@example.org", times: 3 })? == .Some("kept")
+        assert now(Odd { kind: "silent" })? is .None
+        let sent = Outbox.sent()
+        assert sent.len() == 1 && Outbox.sent_to("ada@example.org").len() == 1 && Outbox.sent_to("bob@example.org").is_empty()
+        let m = sent[0].mail.clone()
+        assert m.subject == "Welcome" && m.text == "Hi ada@example.org\n\nOpen: https://shop.example/3\n\n-- \nShop, Berlin" && m.html is .Some(_)
+        assert sent[0].from.name == "Shop" && m.reply_to[0].email == "help@shop.example" && m.headers == [("X-App", "shop")]
+        assert Seen.all() == ["welcome to ada@example.org: kept"]
+        assert draft(Welcome { user: "ada@example.org" }, locale: "de")?.mail.subject == "Willkommen"
+        Outbox.clear()
+        assert Outbox.sent().is_empty()
+    }
+}
+
+test "on staging, every mail goes to one address" {
+    provide { std.sys.Clock.Test, Post.Memory, Notes, ShopMails("dev@shop.example") } {
+        let _ = now(Welcome { user: "ada@example.org" })?
+        assert Outbox.sent()[0].recipients() == ["dev@shop.example"] && Outbox.sent()[0].mail.headers.contains(("X-Redirected-From", "ada@example.org"))
+    }
+}
+
+test "in the background, a mail waits for its server and keeps its id" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([vein_pulse.migration(1)])), Post.Memory, Shaky, Notes, ShopMails(""), Others, MailJobs } {
+        let _ = later(Welcome { user: "ada@example.org" }, locale: "de")?
+        assert Outbox.sent().is_empty()
+        let _ = vein_pulse.work_off()?
+        assert Outbox.sent().len() == 1 && Seen.all().is_empty()
+        std.sys.Clock.sleep(std.time.seconds(60))
+        let _ = vein_pulse.work_off()?
+        let sent = Outbox.sent()
+        assert sent.len() == 2 && sent[0].id == sent[1].id && sent[0].id.ends_with("@shop.example") && sent[1].mail.subject == "Willkommen"
+        assert Seen.all() == ["welcome to ada@example.org: 250"]
+        assert vein.from<vein_pulse.Entry>().count()? == 0
+    }
+}
+
+test "a mail that can't be sent isn't tried again, and one that nobody needs is forgotten" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([vein_pulse.migration(1)])), Post.Memory, Notes, ShopMails(""), Others, MailJobs } {
+        let _ = later(Odd { kind: "wrong" })?
+        let _ = later(Odd { kind: "gone" })?
+        let _ = later(Odd { kind: "silent" })?
+        let _ = vein_pulse.work_off()?
+        assert std.text.join(Seen.all(), "; ") == "odd refused: this mail can't be sent: \"no address\" isn't an email address"
+        assert Outbox.sent().is_empty()
+        let left = vein.from<vein_pulse.Entry>().all()?
+        assert left.len() == 1 && left[0].state == "failed"
+        let _ = vein_pulse.later(Other {})?
+        let _ = vein_pulse.work_off()?
+        assert Seen.all().contains("job other") && vein_pulse.Jobs.repeats().len() == 1
+        // All or nothing, and the important one goes first.
+        assert later_all([Welcome { user: "a@example.org" }, Welcome { user: "vip@example.org" }])? == 2
+        let _ = vein_pulse.work_off()?
+        assert [r.recipients()[0].clone() for r in Outbox.sent()] == ["vip@example.org", "a@example.org"]
+    }
+}
+
+layer Plain: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } { }
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(200, "the app") }
+}
+
+layer Shown: Mails {
+    fn write(e: Envelope) -> Mail fails { Undelivered, vein.Error, sql.Error } {
+        let w = e.letter<Welcome>()?
+        if w.user == "gone" { fail vein.Error.NotFound { detail: "<user>" } }
+        let cat = inline("cat.png", [1, 2, 3])
+        Mail {
+            to: [address(w.user, name: "<Ada>")], subject: "<script>", body: [.Text("Hi"), .Image(Image { src: cat.url().as_str().to_owned(), alt: "" }), .Button("x", "http://localhost:3000/")],
+            attachments: [cat, attach("<a>.html", std.bytes.of_str("<script>"))],
+        }
+    }
+    fn defaults(_e: Envelope) -> Defaults { Defaults { from: address("shop@shop.example") } }
+    fn samples() -> Vec<Envelope> { [sample(Welcome { user: "ada@example.org" }), sample(Welcome { user: "gone" }, locale: "de")] }
+}
+
+test "mails can be looked at, if that's turned on" {
+    provide { std.sys.Clock.Test, Shown, Plain } {
+        provide { Previews(false) } { assert vein.body_text(vein.request(.Get, "/vein/mails")) == "the app" }
+        provide { Previews(true) } {
+            assert vein.body_text(vein.request(.Get, "/")) == "the app" && vein.body_text(vein.request(.Post, "/vein/mails")) == "the app" && vein.body_text(vein.request(.Get, "/vein/mailsx")) == "the app"
+            let first = vein.request(.Get, "/vein/mails")
+            let text: str = vein.body_text(first)
+            assert first.status == 200 && text.contains("welcome</a>") && text.contains("welcome (de)</a>")
+            assert text.contains("&lt;Ada&gt;")
+            assert !text.contains("<script")
+            assert text.contains("APP_HOST")
+            assert text.contains("sandbox=")
+            assert (first.header("Content-Security-Policy") ?? "").starts_with("default-src 'none'")
+            let alone = vein.request(.Get, "/vein/mails/0/page?dark=1")
+            assert vein.body_text(alone).contains("src=\"data:image/png;base64,AQID\"") && !vein.body_text(alone).contains("prefers-color-scheme") && (alone.header("Content-Security-Policy") ?? "").starts_with("sandbox")
+            assert vein.body_text(vein.request(.Get, "/vein/mails/0?view=text")).contains("<pre>Hi") && vein.body_text(vein.request(.Get, "/vein/mails/0?view=source")).contains("Message-ID: &lt;")
+            let file = vein.request(.Get, "/vein/mails/0/files/1")
+            assert file.content_type == "application/octet-stream" && file.header("X-Content-Type-Options") == .Some("nosniff")
+            assert vein.body_text(vein.request(.Get, "/vein/mails/1")).contains("there: &lt;user&gt;</p>")
+            for gone in ["/vein/mails/2", "/vein/mails/x", "/vein/mails/-1", "/vein/mails/0/files/2", "/vein/mails/0/files/x"] { assert vein.request(.Get, gone).status == 404 }
+        }
+    }
+}
+
+/// A server that doesn't know one of two people.
+layer Picky: Post {
+    fn send(_ready: Ready) -> str fails { Undelivered } { fail Undelivered.Partly { answer: "250 mostly", why: ["no b@example.org", "no c@example.org"] } }
+}
+
+test "a mail that only some got is sent, and the app hears who didn't get it" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(migrations: vein.for_sqlite([vein_pulse.migration(1)])), Picky, Notes, ShopMails(""), Others, MailJobs } {
+        let _ = later(Welcome { user: "a@example.org" })?
+        assert vein_pulse.work_off()? == 1 && vein.from<vein_pulse.Entry>().count()? == 0
+        assert std.text.join(Seen.all(), "; ") == "welcome refused: no b@example.org; welcome refused: no c@example.org; welcome to a@example.org: 250 mostly"
+        assert now(Welcome { user: "a@example.org" })? == .Some("250 mostly")
+    }
+}
+
+test "nothing in a mail adds a header, and a page's own styles are moved" {
+    provide { std.sys.Clock.Test } {
+        let d = Defaults { from: address("shop@example.org") }
+        let m = Mail { to: [address("a@example.org")], text: "x", unsubscribe: " https://a.example/u\r\n\r\n" }
+        assert std.text.from_utf8_lossy(ready(m.clone(), d, "1")?.source()).contains("\r\nList-Unsubscribe: <https://a.example/u>\r\n")
+        m.unsubscribe = "https://a.example/\r\nX-Evil: 1"
+        assert (try ready(m.clone(), d, "1")).is_err()
+        m.unsubscribe = ""
+        for cid in ["x>\r\nX-Evil: 1", "a b", "<a"] {
+            m.attachments = [Attachment { filename: "a.png", content_type: "image/png", bytes: [1], cid: cid.clone() }]
+            assert (try ready(m.clone(), d, "1")).is_err()
+        }
+        let styled = Mail { to: [address("a@example.org")], html: .Some(html.Html.raw_trusted("<style>.a { color: red } .b { display: none }</style><p class=\"a\">x</p><p class=\"b\">y</p>")) }
+        let r = ready(styled, d, "1")?
+        assert r.mail.text == "x"
+        let page = r.mail.html ?? html.Html.raw_trusted("")
+        assert page.as_str().to_owned().contains("<p class=\"a\" style=\"color: red\">")
+    }
+}

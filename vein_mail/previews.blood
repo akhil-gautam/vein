@@ -1,0 +1,137 @@
+/// Looking at mails in a browser, without sending any: Rails' mailer previews.
+namespace vein_mail
+
+/// Shows every mail of [[Mails.samples]] at `/vein/mails`: as HTML at two widths, in the dark, as text and as source.
+/// Put it after the `http.App` that it adds to. The pages show what your mails look up, and ask nobody who they are,
+/// so keep `on` false wherever others can reach the app:
+///
+///     App, vein.Rack, vein_mail.Previews(vein.env("MAIL_PREVIEWS", "") == "true"), vein.RequestLog,
+pub layer Previews(on: bool): http.App needs { http.App, Mails, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.text.from_utf8_lossy(req.path())
+        if !on || req.method() != .Get || !(path == "/vein/mails" || path.starts_with("/vein/mails/")) { return http.App.handle(mut req) }
+        answer(path, std.text.from_utf8_lossy(req.query()))
+            .with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store").with_header("Referrer-Policy", "no-referrer")
+    }
+}
+
+priv const STYLE: str = "body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1f2328;background:#f4f4f5;display:flex;min-height:100vh}nav{width:230px;flex:none;background:#fff;border-right:1px solid #e1e4e8;padding:18px 12px;box-sizing:border-box}nav h1{font-size:15px;margin:0 8px 12px}nav a{display:block;padding:7px 8px;border-radius:6px;color:inherit;text-decoration:none;overflow-wrap:anywhere}nav a.on{background:#b3122a;color:#fff}main{flex:1;min-width:0;padding:18px 22px;box-sizing:border-box;display:flex;flex-direction:column}dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:0 0 12px}dt{color:#656d76}dd{margin:0;overflow-wrap:anywhere}.tabs{margin:0 0 12px}.tabs a{display:inline-block;padding:5px 12px;border:1px solid #d0d7de;border-radius:6px;margin:0 4px 4px 0;color:inherit;text-decoration:none;background:#fff}.tabs a.on{border-color:#b3122a;color:#b3122a;font-weight:600}iframe{border:1px solid #d0d7de;border-radius:8px;background:#fff;width:100%;flex:1;min-height:640px}iframe.phone{width:375px}pre{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:16px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Menlo,Consolas,monospace}.note{background:#fff8e1;border:1px solid #f0d58c;border-radius:6px;padding:8px 12px;margin:0 0 12px}@media(max-width:700px){body{display:block}nav{width:auto;border:0}}"
+
+/// Only what these pages need, and nothing from a mail can run.
+priv const POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'"
+
+priv fn answer(path: str, query: str) -> http.Response needs { Mails, std.sys.Clock } {
+    let all: Vec<Envelope> = Mails.samples()
+    if all.is_empty() {
+        return shell("No mails yet", all, 0, "<p>Nothing to show: <code>samples</code> in your <code>Mails</code> lists the mails for this page.</p>")
+    }
+    let pieces: Vec<str> = path.split("/")
+    let given: Option<u64> = if pieces.len() > 3 && !pieces[3].is_empty() { try std.num.parse_u64(pieces[3]) } else { .Some(0) }
+    let .Some(n) = given else { return http.Response.text(404, "no such mail") }
+    if n >= all.len() { return http.Response.text(404, "no such mail") }
+    let e = all[n].clone()
+    let made: Result<Ready, str> = try { .Ok(ready(Mails.write(e)?, Mails.defaults(e), "preview")?) } catch {
+        Undelivered.Later { why } => .Err(why.clone()),
+        Undelivered.Partly { answer, .. } => .Err(answer.clone()),
+        Undelivered.Never { why } => .Err(why.clone()),
+        vein.Error.NotFound { detail } => .Err("what it's about isn't there: $detail"),
+        vein.Error.Invalid { errors } => .Err(std.text.join(errors.full_messages(), ", ")),
+        vein.Error.BadRequest { detail } | vein.Error.Unauthorized { detail } | vein.Error.Forbidden { detail } | vein.Error.Conflict { detail } | vein.Error.Unavailable { detail } => .Err(detail.clone()),
+        vein.Error.NoAction { name } => .Err("no action $name"),
+        _ => .Err("the database refused a query"),
+    }
+    let r: Ready = match made {
+        .Ok(r) => r.clone(),
+        .Err(why) => return shell(e.name, all, n, "<h2>${html.escape_text(e.name)}</h2><p class=\"note\">This mail can't be made: ${html.escape_text(why)}</p>"),
+    }
+    let dark = query.split("&").contains("dark=1")
+    if pieces.len() > 4 && pieces[4] == "page" { return page_alone(r, dark) }
+    if pieces.len() > 5 && pieces[4] == "files" {
+        let index: Option<u64> = try std.num.parse_u64(pieces[5])
+        let at: u64 = index ?? 1_000_000
+        if at >= r.mail.attachments.len() { return http.Response.text(404, "no such file") }
+        // As plain bytes, so that no browser runs what's in it.
+        return http.Response.bytes(200, r.mail.attachments[at].bytes.clone()).with_header("Content-Disposition", "attachment")
+    }
+    let view: str = "html"
+    for v in ["phone", "text", "source"] { if query.split("&").contains("view=$v") { view = v.clone() } }
+    if r.mail.html is .None && view != "source" { view = "text" }
+    shell(r.mail.subject, all, n, inside(r, n, view, dark))
+}
+
+/// The mail's own HTML, with its inline images in it.
+priv fn page_alone(r: Ready, dark: bool) -> http.Response {
+    let text: str = match r.mail.html { .Some(h) => h.as_str().to_owned(), .None => return http.Response.text(404, "this mail has no HTML") }
+    for a in r.mail.attachments {
+        if !a.cid.is_empty() && a.content_type.starts_with("image/") { text = text.replace("cid:${a.cid}", "data:${a.content_type};base64,${std.enc.base64_str(a.bytes, .Standard)}") }
+    }
+    if dark { text = text.replace("(prefers-color-scheme: dark)", "all") }
+    http.Response.html(200, html.Html.raw_trusted(text))
+        .with_header("Content-Security-Policy", "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline'; font-src https:; base-uri 'none'; form-action 'none'")
+}
+
+priv fn shell(title: str, all: [Envelope], n: u64, content: str) -> http.Response {
+    let links: str = ""
+    for i in 0..all.len() {
+        let locale: str = if all[i].locale.is_empty() { "" } else { " (${html.escape_text(all[i].locale)})" }
+        links.push("<a href=\"/vein/mails/$i\"${if i == n { " class=\"on\"" } else { "" }}>${html.escape_text(all[i].name)}$locale</a>")
+    }
+    let whole = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${html.escape_text(title)}</title><style>$STYLE</style></head><body><nav><h1>Mails</h1>$links</nav><main>$content</main></body></html>"
+    http.Response.html(200, html.Html.raw_trusted(whole)).with_header("Content-Security-Policy", POLICY)
+}
+
+priv fn people(list: [Address]) -> str { html.escape_text(std.text.join([if a.name.is_empty() { a.email.clone() } else { "${a.name} <${a.email}>" } for a in list], ", ")) }
+
+priv fn inside(r: Ready, n: u64, view: str, dark: bool) -> str {
+    let m = r.mail.clone()
+    let out: str = "<dl><dt>Subject</dt><dd><b>${html.escape_text(m.subject)}</b></dd><dt>From</dt><dd>${people([r.from.clone()])}</dd>"
+    for (name, all) in [("To", m.to.clone()), ("Cc", m.cc.clone()), ("Bcc", m.bcc.clone()), ("Reply to", m.reply_to.clone())] { if !all.is_empty() { out.push("<dt>$name</dt><dd>${people(all)}</dd>") } }
+    for h in m.headers { out.push("<dt>${html.escape_text(h.0)}</dt><dd>${html.escape_text(h.1)}</dd>") }
+    for i in 0..m.attachments.len() {
+        let a = m.attachments[i].clone()
+        if a.cid.is_empty() { out.push("<dt>File</dt><dd><a href=\"/vein/mails/$n/files/$i\" download=\"${html.escape_attr(a.filename)}\">${html.escape_text(a.filename)}</a>, ${a.bytes.len()} bytes</dd>") }
+    }
+    out.push("</dl>")
+    for note in notes(r) { out.push("<p class=\"note\">${html.escape_text(note)}</p>") }
+    out.push("<div class=\"tabs\">")
+    let shade = if dark { "&amp;dark=1" } else { "" }
+    for (key, label) in [("html", "HTML"), ("phone", "Phone"), ("text", "Text"), ("source", "Source")] {
+        if m.html is .None && (key == "html" || key == "phone") { continue }
+        out.push("<a href=\"?view=$key$shade\"${if key == view { " class=\"on\"" } else { "" }}>$label</a>")
+    }
+    if view == "html" || view == "phone" { out.push("<a href=\"?view=$view${if dark { "" } else { "&amp;dark=1" }}\"${if dark { " class=\"on\"" } else { "" }}>Dark</a>") }
+    out.push("</div>")
+    if view == "text" { out.push("<pre>${html.escape_text(m.text)}</pre>") }
+    else if view == "source" { out.push("<pre>${html.escape_text(std.text.from_utf8_lossy(r.source()))}</pre>") }
+    else { out.push("<iframe${if view == "phone" { " class=\"phone\"" } else { "" }} sandbox=\"allow-popups allow-popups-to-escape-sandbox\" title=\"The mail\" src=\"/vein/mails/$n/page${if dark { "?dark=1" } else { "" }}\"></iframe>") }
+    out
+}
+
+/// What somebody would rather know before sending.
+priv fn notes(r: Ready) -> Vec<str> {
+    let out: Vec<str> = []
+    let m = r.mail.clone()
+    if m.subject.trim().is_empty() { out.push("It has no subject.") }
+    let .Some(page) = m.html else { return out }
+    let text: str = page.as_str().to_owned()
+    if text.len() > 102_000 { out.push("The HTML has ${text.len() / 1000} KB. Gmail cuts it off after 102 KB.") }
+    let missing: u64 = 0
+    let local = false
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '<' { at += 1; continue }
+        let .Some(tag) = tag_at(text, at) else { at += 1; continue }
+        at = tag.end
+        if tag.name == "img" && attribute(tag.whole, "alt") is .None { missing += 1 }
+        for name in ["href", "src"] {
+            let to: str = attribute(tag.whole, name) ?? ""
+            if to.starts_with("http://localhost") || to.starts_with("http://127.0.0.1") { local = true }
+            if to.starts_with("/") { local = true }
+        }
+    }
+    if missing > 0 { out.push("$missing of its images say nothing where images are turned off: give them an alt.") }
+    if local { out.push("It links to this machine, or without a host. Set APP_HOST to where the app is before you send it to others.") }
+    out
+}

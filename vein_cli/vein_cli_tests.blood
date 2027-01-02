@@ -11,8 +11,8 @@ fn refusal(line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// `vein new blog && cd blog`: `MemFs` has no `cd`, so the app's files move here instead.
-fn new_blog() needs { std.sys.Fs } fails { vein_cli.Failed, std.sys.IoError } {
-    let _ = vein("new blog")?
+fn new_blog(options: str = "") needs { std.sys.Fs } fails { vein_cli.Failed, std.sys.IoError } {
+    let _ = vein("new blog$options")?
     std.sys.Fs.make_dir_all("db")?
     std.sys.Fs.make_dir_all("tests")?
     for file in ["package.blood", "main.blood", "routes.blood", "db/migrations.blood", "tests/fakes.blood"] {
@@ -178,5 +178,41 @@ test "storage is added to an app that has jobs, and to one whose main was change
         assert vein("g storage")?.contains("by hand main.blood: vein.run(migrations(), max_body:")
         let main = std.sys.Fs.read_text("main.blood")?
         assert main.find("vein_storage.Disk(")? < main.find("Work, vein_pulse.Workers(")?
+    }
+}
+
+test "the first mail brings Capillary and Pulse along" {
+    provide { std.sys.MemFs } {
+        new_blog()?
+        assert vein("g mail welcome user_id:int")?.contains("blood pkg lock")
+        let main = std.sys.Fs.read_text("main.blood")?
+        assert main.contains("provide { http.Client.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } {")
+        assert main.contains("vein_mail.Deliver(vein_mail.from_env()), Letters(") && main.contains("Work, vein_mail.MailJobs, vein_pulse.Workers(") && main.contains("App, vein.Rack, vein_mail.Previews(")
+        let package = std.sys.Fs.read_text("package.blood")?
+        for name in ["vein_mail", "vein_pulse", "http.tls", "crypto", "crypto.awslc", "tls", "tls.awslc"] { assert package.split("Dep { name: \"$name\"").len() == 2 }
+        let mail = std.sys.Fs.read_text("mails/welcome.blood")?
+        assert mail.contains("pub struct Welcome {\n    pub user_id: i64,\n") && mail.contains("subject: \"Welcome\"") && !mail.contains("{{")
+        let mails = std.sys.Fs.read_text("mails.blood")?
+        assert mails.contains("\"welcome\" => welcome(e, host)?,") && mails.contains("vein_mail.sample(Welcome { user_id: 0 }),") && !mails.contains("{{")
+        assert !vein("g mail goodbye")?.contains("blood pkg lock") && refusal("g mails")? == "mails.blood already exists"
+        assert refusal("g mail welcome")? == "mails/welcome.blood already exists" && refusal("g mail user_id:int")?.contains("usage") && refusal("g mail a b:int c")?.contains("before their fields")
+        assert refusal("g mail paint color:enum(red,blue)")?.contains("give it a str") && refusal("g mail paint scan:attachment")?.contains("the id of its record")
+        let _ = vein("g job tidy")?
+        assert refusal("g mail tidy")?.contains("another name") && refusal("g job welcome")?.contains("mails/welcome.blood already has") && refusal("g model welcome name:str")?.contains("another name")
+        for name in ["letters", "work", "option"] { assert refusal("g mail $name")?.contains("another name") && refusal("g job $name")?.contains("another name") && refusal("g scaffold $name a:str")? != "" }
+        assert refusal("g job vein_mail")?.contains("another name")
+    }
+}
+
+test "several mails about a model, as Rails names them" {
+    provide { std.sys.MemFs } {
+        new_blog(" --postgres")?
+        let _ = vein("g model user email:str --uuid")?
+        let _ = vein("g mail User welcome reset_password")?
+        assert std.sys.Fs.read_text("mails/user_welcome.blood")?.contains("pub user_id: vein.Uuid,") && std.sys.Fs.read_text("mails/user_reset_password.blood")?.contains("subject: \"User reset password\"")
+        assert std.sys.Fs.read_text("mails.blood")?.contains("\"user_reset_password\" => user_reset_password(e, host)?,")
+        let package = std.sys.Fs.read_text("package.blood")?
+        for name in ["http.tls", "crypto", "tls.awslc"] { assert package.split("Dep { name: \"$name\"").len() == 2 }
+        assert std.sys.Fs.read_text("main.blood")?.contains("tls.awslc.Live, http.tls.Live }")
     }
 }
